@@ -46,3 +46,11 @@ See [docs/building.md](docs/building.md) for build instructions, CMake integrati
 ### License
 
 Aurora is licensed under the [MIT License](LICENSE).
+
+### This copy
+
+This is a private copy of [patchzyy/aurora-wiicompiled](https://github.com/patchzyy/aurora-wiicompiled), the
+aurora fork used by WiiCompiled, which is based on [shibbo/aurora](https://github.com/shibbo/aurora) and
+[encounter/aurora](https://github.com/encounter/aurora) by Luke Street and contributors. The branch
+`wiicompiled-8player` adds the changes for WiiCompiled's 8-player split-screen mode on top of their work.
+All credit for aurora itself goes to its original authors; the MIT License and copyright notice above apply.
