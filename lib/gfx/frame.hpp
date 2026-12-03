@@ -7,8 +7,11 @@
 
 namespace aurora::gfx::detail {
 
-inline constexpr size_t FrameSlotCount = 2;
-inline constexpr size_t StagingBufferCount = FrameSlotCount + 3;
+// 3 frame slots (was 2): with frame interpolation the render worker holds a frame until its real
+// frame is presented, a retrace after the inserted one, so a third slot lets the next frame start
+// recording meanwhile. Slots are command lists; the large staging buffers stay at 5.
+inline constexpr size_t FrameSlotCount = 3;
+inline constexpr size_t StagingBufferCount = 5;
 inline constexpr uint64_t StagingBufferSize = UniformBufferSize + VertexBufferSize + IndexBufferSize +
                                               StorageBufferSize + (UseTextureBuffer ? TextureUploadSize : 0);
 

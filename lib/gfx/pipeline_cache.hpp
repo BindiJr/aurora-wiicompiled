@@ -42,6 +42,7 @@ PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTarge
 PipelineRef find_pipeline(const rmlui::PipelineConfig& config);
 
 bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline);
+uint32_t skipped_draw_count();
 
 // While alive, get_pipeline on this thread waits for pending pipelines instead of skipping the draw.
 struct RequireReadyPipelinesScope {

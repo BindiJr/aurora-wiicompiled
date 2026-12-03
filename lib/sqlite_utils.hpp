@@ -1,8 +1,14 @@
 #pragma once
 
 #include "internal.hpp"
+#include "io.hpp"
 
 #include <sqlite3.h>
+
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <system_error>
 
 namespace aurora::sqlite {
 
@@ -73,5 +79,63 @@ private:
   Module& m_log;
   bool m_active = false;
 };
+
+// True unless PRAGMA quick_check reports damage. A database that can't be checked for another
+// reason (busy, locked) counts as healthy here.
+inline bool passes_quick_check(sqlite3* db) {
+  sqlite3_stmt* stmt = nullptr;
+  int ret = sqlite3_prepare_v2(db, "PRAGMA quick_check", -1, &stmt, nullptr);
+  bool healthy = true;
+  if (ret == SQLITE_OK) {
+    ret = sqlite3_step(stmt);
+    if (ret == SQLITE_ROW) {
+      const auto* message = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+      healthy = message != nullptr && std::strcmp(message, "ok") == 0;
+    }
+  }
+  sqlite3_finalize(stmt);
+  const int primary = ret & 0xff;
+  if (primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB) {
+    healthy = false;
+  }
+  return healthy;
+}
+
+// Opens a cache database. If it is damaged, it is closed and moved aside with its -wal and -shm
+// files (to <name>.damaged), and a fresh one is opened in its place, so a damaged cache is rebuilt
+// instead of staying broken for good. If it can't be moved (another process has it open), the
+// damaged database is returned open and the caller's own handling applies.
+inline int open_cache_db(const std::string& path, sqlite3** db, Module& log) {
+  int ret = sqlite3_open(path.c_str(), db);
+  if (ret != SQLITE_OK || passes_quick_check(*db)) {
+    return ret;
+  }
+  sqlite3_close(*db);
+  *db = nullptr;
+  const auto file = io::fs_path_from_string(path);
+  auto aside = file;
+  aside += ".damaged";
+  std::error_code ec;
+  for (const char* suffix : {"", "-wal", "-shm"}) {
+    auto old = aside;
+    old += suffix;
+    std::filesystem::remove(old, ec);
+  }
+  std::filesystem::rename(file, aside, ec);
+  if (ec) {
+    log.warn("Cache database '{}' is damaged and could not be moved aside ({}); leaving it", path, ec.message());
+  } else {
+    for (const char* suffix : {"-wal", "-shm"}) {
+      auto from = file;
+      from += suffix;
+      auto to = aside;
+      to += suffix;
+      std::error_code sideEc;
+      std::filesystem::rename(from, to, sideEc);
+    }
+    log.warn("Cache database '{}' was damaged; moved it aside and starting a fresh one", path);
+  }
+  return sqlite3_open(path.c_str(), db);
+}
 
 } // namespace aurora::sqlite

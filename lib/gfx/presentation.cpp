@@ -1,4 +1,5 @@
 #include "presentation.hpp"
+#include "pipeline_cache.hpp"
 
 #include "render_worker.hpp"
 #include "resources.hpp"
@@ -274,6 +275,8 @@ bool aurora_get_skip_unready_pipelines() { return g_skipUnreadyPipelines.load(st
 
 uint32_t aurora_get_queued_pipeline_count() { return aurora_get_stats()->queuedPipelines; }
 
+uint32_t aurora_get_skipped_draw_count() { return aurora::gfx::skipped_draw_count(); }
+
 void aurora_set_disable_copy_filter(bool disabled) { aurora::g_config.disableCopyFilter = disabled; }
 
 bool aurora_get_disable_copy_filter() { return aurora::g_config.disableCopyFilter; }
@@ -286,7 +289,11 @@ void aurora_set_guest_write_hooks(AuroraGuestWriteGenerationCallback generation,
 
 void aurora_set_frame_interpolation_fps(uint32_t targetFps) { aurora::gx::set_frame_interpolation_fps(targetFps); }
 
-uint32_t aurora_get_frame_interpolation_fps() { return aurora::gx::frame_interpolation_fps(); }
+uint32_t aurora_get_frame_interpolation_fps() { return aurora::gx::configured_frame_interpolation_fps(); }
+
+void aurora_set_frame_interpolation_source_fps(uint32_t sourceFps) {
+  aurora::gx::set_frame_interpolation_source_fps(sourceFps);
+}
 
 void aurora_get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics* diagnostics) {
   if (diagnostics != nullptr) {

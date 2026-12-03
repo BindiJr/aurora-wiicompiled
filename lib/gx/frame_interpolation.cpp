@@ -178,7 +178,9 @@ struct Quaternion {
 
 struct PendingUniformInterpolation {
   size_t currentTransformIndex = 0;
-  const uint8_t* sourceUniformData = nullptr;
+  // Offset of the draw's source block in s_sourceUniforms (ordinary memory; the block in the
+  // mapped staging buffer is slow to read back). Resolved at seal time: the arena may grow.
+  size_t sourceUniformOffset = 0;
   uint8_t* uniformData = nullptr;
   size_t uniformSize = 0;
   size_t projectionOffset = 0;
@@ -192,6 +194,8 @@ struct PendingUniformInterpolation {
 
 std::vector<FrameTransformEntry> s_previousFrameTransforms;
 std::vector<FrameTransformEntry> s_currentFrameTransforms;
+// This frame's source uniform blocks for the staged interpolation tasks, one copy per draw.
+std::vector<uint8_t> s_sourceUniforms;
 std::unordered_map<HashType, std::vector<size_t>> s_previousTransformIndices;
 std::unordered_map<HashType, std::vector<size_t>> s_currentTransformIndices;
 std::unordered_map<HashType, std::vector<size_t>> s_previousStableTransformIndices;
@@ -276,12 +280,20 @@ constexpr uint32_t kPacingWindowFrames = 60; // ~1 second of guest frames
 constexpr uint32_t kPacingReducePercent = 75;
 constexpr uint32_t kPacingRestorePercent = 25;
 
+// The target the user picked, and the rate the guest produces frames at (60, or 30 when a game
+// draws every other retrace, as Mario Kart Wii does for 3-4 split screens). The effective target in
+// detail::g_frameInterpolationFps is the configured one when it is a multiple of the source rate
+// above it, otherwise 0 (nothing to insert, so recording is skipped too).
+std::atomic_uint32_t s_configuredInterpolationFps{0};
+std::atomic_uint32_t s_sourceFps{60};
+
 uint32_t maximum_interpolation_samples() noexcept {
   const uint32_t targetFps = frame_interpolation_fps();
-  if (targetFps == 0) {
+  const uint32_t sourceFps = s_sourceFps.load(std::memory_order_acquire);
+  if (targetFps == 0 || sourceFps == 0) {
     return 0;
   }
-  return std::min(targetFps / 60 - 1, MaxInterpolatedFrames);
+  return std::min(targetFps / sourceFps - 1, MaxInterpolatedFrames);
 }
 
 constexpr float kMinimumScale = 1.0e-5f;
@@ -728,14 +740,14 @@ float snapshot_match_distance_squared(const FrameTransformEntry& previousEntry,
   return static_cast<float>(distance / static_cast<double>(matchedMatrices));
 }
 
-void set_frame_interpolation_fps(uint32_t targetFps) noexcept {
-  if (targetFps != 120 && targetFps != 180 && targetFps != 240) {
-    targetFps = 0;
-  }
-  detail::g_frameInterpolationFps.store(targetFps, std::memory_order_release);
+namespace {
+void apply_frame_interpolation_rates() noexcept {
+  const uint32_t configured = s_configuredInterpolationFps.load(std::memory_order_acquire);
+  const uint32_t source = s_sourceFps.load(std::memory_order_acquire);
+  const uint32_t effective = configured > source && configured % source == 0 ? configured : 0;
+  detail::g_frameInterpolationFps.store(effective, std::memory_order_release);
   // Start at the configured quality; the controller only ever backs off from here.
-  s_interpolationSampleTarget.store(targetFps == 0 ? 0u : std::min(targetFps / 60 - 1, MaxInterpolatedFrames),
-                                    std::memory_order_release);
+  s_interpolationSampleTarget.store(maximum_interpolation_samples(), std::memory_order_release);
   s_dropInterpolationAtSeal.store(false, std::memory_order_release);
   s_pacingWindowFrames.store(0, std::memory_order_release);
   s_pacingWindowMisses.store(0, std::memory_order_release);
@@ -746,6 +758,31 @@ void set_frame_interpolation_fps(uint32_t targetFps) noexcept {
   s_diagSlotReductions.store(0, std::memory_order_relaxed);
   s_diagLateSealDrops.store(0, std::memory_order_relaxed);
 }
+} // namespace
+
+void set_frame_interpolation_fps(uint32_t targetFps) noexcept {
+  // 60 only does something while the source runs at 30 (see s_sourceFps).
+  if (targetFps != 60 && targetFps != 120 && targetFps != 180 && targetFps != 240) {
+    targetFps = 0;
+  }
+  s_configuredInterpolationFps.store(targetFps, std::memory_order_release);
+  apply_frame_interpolation_rates();
+}
+
+uint32_t configured_frame_interpolation_fps() noexcept {
+  return s_configuredInterpolationFps.load(std::memory_order_acquire);
+}
+
+void set_frame_interpolation_source_fps(uint32_t sourceFps) noexcept {
+  if (sourceFps != 30) {
+    sourceFps = 60;
+  }
+  if (s_sourceFps.exchange(sourceFps, std::memory_order_acq_rel) != sourceFps) {
+    apply_frame_interpolation_rates();
+  }
+}
+
+uint32_t frame_interpolation_source_fps() noexcept { return s_sourceFps.load(std::memory_order_acquire); }
 
 void report_producer_paced(bool paced) noexcept {
   const uint32_t maximumSamples = maximum_interpolation_samples();
@@ -819,6 +856,7 @@ void begin_frame_interpolation() noexcept {
   clear_index_map_keep_nodes(s_currentTransformIndices, s_previousFrameTransforms.size());
   clear_index_map_keep_nodes(s_currentStableTransformIndices, s_previousFrameTransforms.size());
   s_pendingUniformInterpolations.clear();
+  s_sourceUniforms.clear();
   s_perspectiveCandidates = 0;
   s_perspectiveMatchable = 0;
   s_perspectiveMatches = 0;
@@ -1311,7 +1349,7 @@ void finalize_frame_interpolation() noexcept {
       }
 
       const auto& current = s_currentFrameTransforms[task.currentTransformIndex].transform;
-      std::memcpy(task.uniformData, task.sourceUniformData, task.uniformSize);
+      std::memcpy(task.uniformData, s_sourceUniforms.data() + task.sourceUniformOffset, task.uniformSize);
       const auto& prepared = preparedTransforms[task.currentTransformIndex];
       if (task.indexedMatrices && !prepared.indexedValid) {
         return;
@@ -1519,11 +1557,16 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
   const uint32_t sampleCount = s_activeInterpolationSamples.load(std::memory_order_acquire);
   if (frame_interpolation_replay_safe() && stageInterpolation &&
       gfx::uniform_space_available(uniformLayout.uniformSize, sampleCount, UniformReserve)) {
+    const size_t sourceUniformOffset = s_sourceUniforms.size();
+    if (sampleCount != 0) {
+      s_sourceUniforms.insert(s_sourceUniforms.end(), uniformLayout.sourceUniformData,
+                              uniformLayout.sourceUniformData + uniformLayout.uniformSize);
+    }
     for (uint32_t sample = 0; sample < sampleCount; ++sample) {
       auto [interpolatedBuffer, interpolatedRange] = gfx::map_uniform(uniformLayout.uniformSize);
       s_pendingUniformInterpolations.push_back({
           .currentTransformIndex = currentTransformIndex,
-          .sourceUniformData = uniformLayout.sourceUniformData,
+          .sourceUniformOffset = sourceUniformOffset,
           .uniformData = interpolatedBuffer.data(),
           .uniformSize = uniformLayout.uniformSize,
           .projectionOffset = uniformLayout.projectionOffset,

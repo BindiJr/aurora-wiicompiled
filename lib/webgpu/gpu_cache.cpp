@@ -106,7 +106,7 @@ static bool cache_init_core() {
 
   std::string file = io::fs_path_to_string(cache_path());
   Log.debug("Using dawn cache at {}", file);
-  auto ret = sqlite3_open(file.c_str(), &db);
+  auto ret = sqlite::open_cache_db(file, &db, Log);
 
   if (ret != SQLITE_OK) {
     Log.error("Failed to open database: {}", sqlite3_errmsg(db));

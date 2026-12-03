@@ -25,6 +25,8 @@ struct FrameInterpolationDrawIdentity {
 // Where the transforms live inside a draw's staged uniform block. Offsets are
 // relative to the start of the mapped range.
 struct InterpolatedUniformLayout {
+  // The block's bytes in ordinary memory; only read during record_interpolation_draw, which
+  // keeps its own copy.
   const uint8_t* sourceUniformData = nullptr;
   size_t uniformSize = 0;
   size_t projectionOffset = 0;
@@ -48,6 +50,11 @@ inline uint32_t frame_interpolation_fps() noexcept {
 inline bool frame_interpolation_active() noexcept { return frame_interpolation_fps() != 0; }
 
 void set_frame_interpolation_fps(uint32_t targetFps) noexcept;
+// The target as configured (frame_interpolation_fps() is 0 while it isn't above the source rate).
+uint32_t configured_frame_interpolation_fps() noexcept;
+// The guest's frame rate, 60 (default) or 30; the slot count is target / source - 1.
+void set_frame_interpolation_source_fps(uint32_t sourceFps) noexcept;
+uint32_t frame_interpolation_source_fps() noexcept;
 
 // Interpolated slot being encoded on this thread, or -1 for the native frame.
 extern thread_local int g_interpolationEncodeSlot;

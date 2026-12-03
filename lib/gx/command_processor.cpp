@@ -483,8 +483,10 @@ static u32 calc_vtx_size(GXVtxFmt fmt) noexcept {
   return vtxSize;
 }
 
+// cpuVertices: the same bytes as vertRange, in ordinary memory (the command stream). Interpolation
+// hashes and scans them per draw; reading them back from the mapped staging buffer is very slow.
 static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange, gfx::Range idxRange,
-                         u32 numIndices) noexcept {
+                         u32 numIndices, const uint8_t* cpuVertices = nullptr) noexcept {
   auto& state = g_gxState;
   auto& cache = sDrawCache;
 
@@ -548,7 +550,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
   const uint8_t* vertices = nullptr;
   uint32_t vtxStride = 0;
   if (interpolate && vtxCount != 0) {
-    vertices = gfx::vertex_data(vertRange);
+    vertices = cpuVertices != nullptr ? cpuVertices : gfx::vertex_data(vertRange);
     vtxStride = vertRange.size / vtxCount;
     usage = pn_mtx_usage(vertices, vtxCount, vtxStride);
   }
@@ -561,7 +563,8 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
       const size_t projectionOffset = 16 + (cache.shaderInfo.lineMode != 0 ? 16 : 0);
       const size_t positionOffset = projectionOffset + sizeof(Mat4x4<float>);
       const size_t normalOffset = positionOffset + sizeof(Mat3x4<float>) * (MaxPnMtx + MaxTexMtx);
-      const uint8_t* uniformData = gfx::uniform_data(cache.uniformRange);
+      // build_uniform's own copy, not the staging buffer (see push_gx_draw).
+      const uint8_t* uniformData = last_built_uniform();
       Mat4x4<float> projection;
       std::memcpy(&projection, uniformData + projectionOffset, sizeof(projection));
 
@@ -633,7 +636,8 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
   });
 }
 
-static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange) noexcept {
+static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange,
+                                 const uint8_t* cpuVertices) noexcept {
   ZoneScoped;
   u32 numIndices = 0;
   gfx::Range idxRange;
@@ -646,7 +650,7 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, g
     idxBuf.clear();
   }
 
-  push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, numIndices);
+  push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, numIndices, cpuVertices);
 }
 
 static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& reader) noexcept {
@@ -728,7 +732,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     return;
   }
 
-  handle_draw_unmerged(prim, fmt, vtxCount, vertRange);
+  handle_draw_unmerged(prim, fmt, vtxCount, vertRange, vertexData.data());
 }
 
 static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
@@ -970,7 +974,7 @@ void handle_aurora(ByteReader& reader) noexcept {
     const auto vertexData = reader.take(totalVtxBytes);
     const gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
     if (indexCount != 0) {
-      push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, indexCount);
+      push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, indexCount, vertexData.data());
     }
   } else if (subCmd == GX_AURORA_DEBUG_GROUP_PUSH) {
     auto label = reader.read_string();

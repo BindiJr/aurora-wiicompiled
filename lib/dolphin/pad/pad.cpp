@@ -853,6 +853,8 @@ BOOL PADIsInputCaptured(const u32 port) {
   return port < PAD_CHANMAX && aurora::pad::detail::captured(port) ? TRUE : FALSE;
 }
 
+static void control_controller_motor(const aurora::gamepad::GameController& ctrl, Sint32 instance, u32 cmd);
+
 void PADControlMotor(const u32 chan, const u32 cmd) {
   const auto controller = aurora::gamepad::get_controller_for_player(chan);
   if (should_use_device_rumble(chan, controller)) {
@@ -877,7 +879,28 @@ void PADControlMotor(const u32 chan, const u32 cmd) {
     return;
   }
 
-  const auto instance = aurora::gamepad::get_instance_for_player(chan);
+  control_controller_motor(*controller, aurora::gamepad::get_instance_for_player(chan), cmd);
+}
+
+void PADControlMotorForIndex(const u32 index, const u32 cmd) {
+  const auto* controller = __PADGetControllerForIndex(index);
+  if (controller == nullptr) {
+    return;
+  }
+  control_controller_motor(*controller, controller->m_index, cmd);
+}
+
+void PADControlAllMotors(const u32* cmdArr) {
+  for (u32 i = 0; i < PAD_CHANMAX; ++i) {
+    PADControlMotor(i, cmdArr[i]);
+  }
+}
+
+// PADControlMotor for one controller (by SDL instance), shared with PADControlMotorForIndex: the
+// same GameCube on/off, per-controller intensity and stop handling whichever way it was found.
+static void control_controller_motor(const aurora::gamepad::GameController& ctrl, const Sint32 instance,
+                                     const u32 cmd) {
+  const auto* controller = &ctrl;
   if (controller->m_isGameCube) {
     if (cmd == PAD_MOTOR_STOP) {
       aurora::gamepad::controller_rumble(instance, 0, 0, 0);
@@ -895,12 +918,6 @@ void PADControlMotor(const u32 chan, const u32 cmd) {
     } else if (cmd == PAD_MOTOR_STOP_HARD) {
       aurora::gamepad::controller_rumble(instance, 0, 0, 0);
     }
-  }
-}
-
-void PADControlAllMotors(const u32* cmdArr) {
-  for (u32 i = 0; i < PAD_CHANMAX; ++i) {
-    PADControlMotor(i, cmdArr[i]);
   }
 }
 

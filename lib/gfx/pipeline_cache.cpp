@@ -768,7 +768,7 @@ static bool prepare_pipeline_cache_db() {
   }
 
   const auto path = io::fs_path_to_string(io::fs_path_from_string(g_config.cachePath) / "pipeline_cache.db");
-  auto ret = sqlite3_open(path.c_str(), &g_pipelineCacheDb);
+  auto ret = sqlite::open_cache_db(path, &g_pipelineCacheDb, Log);
   if (ret != SQLITE_OK) {
     Log.error("Failed to open pipeline cache database: {}", sqlite3_errmsg(g_pipelineCacheDb));
     pipeline_cache_abort();
@@ -1260,6 +1260,8 @@ void end_pipeline_frame() {
 }
 
 static thread_local bool t_requireReadyPipelines = false;
+// Draws dropped because their pipeline wasn't compiled yet (skip-unready mode), for diagnostics.
+static std::atomic<uint32_t> g_skippedDraws{0};
 
 RequireReadyPipelinesScope::RequireReadyPipelinesScope(bool enabled) noexcept : m_previous(t_requireReadyPipelines) {
   t_requireReadyPipelines = enabled;
@@ -1295,10 +1297,13 @@ bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline) {
 
   const auto it = g_pipelines.find(ref);
   if (it == g_pipelines.end() || !it->second.main) {
+    g_skippedDraws.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
   pipeline = it->second;
   return true;
 }
+
+uint32_t skipped_draw_count() { return g_skippedDraws.load(std::memory_order_relaxed); }
 
 } // namespace aurora::gfx

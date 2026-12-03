@@ -546,11 +546,18 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
   }
 }
 
+namespace {
+// The last block build_uniform made, in ordinary memory. The pushed copy lives in the mapped
+// staging buffer, which is write-combined on most backends: reading it back is very slow.
+ByteBuffer s_lastUniform;
+} // namespace
+
 gfx::Range build_uniform(const ShaderInfo& info) noexcept {
   ZoneScoped;
-  static ByteBuffer buf;
-  buf.clear();
-  fill_uniform(buf, info);
-  return gfx::push_uniform(buf.data(), buf.size());
+  s_lastUniform.clear();
+  fill_uniform(s_lastUniform, info);
+  return gfx::push_uniform(s_lastUniform.data(), s_lastUniform.size());
 }
+
+const uint8_t* last_built_uniform() noexcept { return s_lastUniform.data(); }
 } // namespace aurora::gx

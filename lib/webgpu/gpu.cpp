@@ -5,9 +5,12 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -816,6 +819,69 @@ static bool create_surface() {
   return true;
 }
 
+// Test: AURORA_TEST_BINDGROUP_STRESS=1 creates and frees bind groups with a new sampler each time on a
+// thread of its own while the game runs, so Dawn's sampler heap cache changes all the time alongside
+// the game's own bind groups (GX producer, render worker). Without the device lock this crashed
+// within seconds to minutes; with it, it should run on (AURORA_DEVICE_LOCK=0 to compare).
+static void start_bind_group_stress_test() {
+  const char* setting = std::getenv("AURORA_TEST_BINDGROUP_STRESS");
+  if (setting == nullptr || std::strcmp(setting, "0") == 0) {
+    return;
+  }
+  Log.warn("Bind group stress test running (AURORA_TEST_BINDGROUP_STRESS)");
+  std::thread([] {
+    const std::array layoutEntries{
+        wgpu::BindGroupLayoutEntry{
+            .binding = 0,
+            .visibility = wgpu::ShaderStage::Fragment,
+            .sampler = {.type = wgpu::SamplerBindingType::Filtering},
+        },
+        wgpu::BindGroupLayoutEntry{
+            .binding = 1,
+            .visibility = wgpu::ShaderStage::Fragment,
+            .texture = {.sampleType = wgpu::TextureSampleType::Float, .viewDimension = wgpu::TextureViewDimension::e2D},
+        },
+    };
+    const wgpu::BindGroupLayoutDescriptor layoutDescriptor{
+        .label = "Bind group stress test",
+        .entryCount = layoutEntries.size(),
+        .entries = layoutEntries.data(),
+    };
+    const auto layout = g_device.CreateBindGroupLayout(&layoutDescriptor);
+    const wgpu::TextureDescriptor textureDescriptor{
+        .label = "Bind group stress test",
+        .usage = wgpu::TextureUsage::TextureBinding,
+        .size = {1, 1, 1},
+        .format = wgpu::TextureFormat::RGBA8Unorm,
+    };
+    const auto texture = g_device.CreateTexture(&textureDescriptor);
+    const auto view = texture.CreateView();
+    for (uint64_t i = 0;; ++i) {
+      const wgpu::SamplerDescriptor samplerDescriptor{
+          .label = "Bind group stress test",
+          .magFilter = wgpu::FilterMode::Linear,
+          .minFilter = wgpu::FilterMode::Linear,
+          .lodMinClamp = 0.f,
+          .lodMaxClamp = static_cast<float>(1 + (i % 1000)), // a new sampler each time
+      };
+      const auto sampler = g_device.CreateSampler(&samplerDescriptor);
+      const std::array entries{
+          wgpu::BindGroupEntry{.binding = 0, .sampler = sampler},
+          wgpu::BindGroupEntry{.binding = 1, .textureView = view},
+      };
+      const wgpu::BindGroupDescriptor descriptor{
+          .layout = layout,
+          .entryCount = entries.size(),
+          .entries = entries.data(),
+      };
+      { const auto bindGroup = g_device.CreateBindGroup(&descriptor); }
+      if (i % 100000 == 0) {
+        Log.info("Bind group stress test: {} bind groups", i);
+      }
+    }
+  }).detach();
+}
+
 bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   if (!g_instance) {
     Log.info("Creating WebGPU instance");
@@ -1017,6 +1083,22 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
       }
 #endif
     }
+    // The device is used from several threads at once: the GX producer records (and creates bind
+    // groups, textures), the render worker encodes (and creates bind groups for EFB copies), and the
+    // pipeline threads create pipelines. Without this feature Dawn takes no lock: its device caches
+    // (e.g. the D3D12 sampler heap cache, added to and removed from by every bind group with samplers)
+    // were corrupted by two threads at once, a rare crash in CreateBindGroup on the render worker
+    // (WiiCompiled, Dec 2026). With it, Dawn locks the device in its API calls.
+    // AURORA_DEVICE_LOCK=0 leaves it off (for comparison).
+    {
+      const char* lockSetting = std::getenv("AURORA_DEVICE_LOCK");
+      const bool wantLock = lockSetting == nullptr || std::strcmp(lockSetting, "0") != 0;
+      if (wantLock && g_adapter.HasFeature(wgpu::FeatureName::ImplicitDeviceSynchronization)) {
+        requiredFeatures.push_back(wgpu::FeatureName::ImplicitDeviceSynchronization);
+      } else {
+        Log.warn("Device lock (ImplicitDeviceSynchronization) {}", wantLock ? "not supported" : "turned off");
+      }
+    }
     std::string featureList;
     for (auto featureName : requiredFeatures) {
       featureList += "\n  ";
@@ -1111,6 +1193,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
     g_device.SetLoggingCallback(wgpu_log);
   }
   g_queue = g_device.GetQueue();
+  start_bind_group_stress_test();
 
   const wgpu::Status status = g_surface.GetCapabilities(g_adapter, &g_surfaceCapabilities);
   if (status != wgpu::Status::Success) {

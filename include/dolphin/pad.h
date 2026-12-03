@@ -130,6 +130,8 @@ BOOL PADRecalibrate(u32 mask);
 void PADClamp(PADStatus* status);
 void PADClampCircle(PADStatus* status);
 void PADControlMotor(u32 chan, u32 cmd);
+/* PADControlMotor for a controller by index (PADGetSDLGamepadForIndex order) rather than by port. */
+void PADControlMotorForIndex(u32 index, u32 cmd);
 void PADSetSpec(u32 spec);
 void PADControlAllMotors(const u32* cmdArr);
 void PADSetAnalogMode(u32 mode);

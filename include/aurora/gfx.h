@@ -72,10 +72,15 @@ void aurora_get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnost
 // Supported targets are 0 (off), 120, 180 and 240. Guest simulation and VI timing are unchanged.
 void aurora_set_frame_interpolation_fps(uint32_t targetFps);
 uint32_t aurora_get_frame_interpolation_fps();
+// The guest's frame rate: 60 (default) or 30. At 30, a target of 60 inserts one frame between
+// consecutive guest frames, 120 three. A target of 60 does nothing while the source is 60.
+void aurora_set_frame_interpolation_source_fps(uint32_t sourceFps);
 
 // When enabled, draws whose pipeline is still compiling are skipped instead of stalling.
 void aurora_set_skip_unready_pipelines(bool enabled);
 bool aurora_get_skip_unready_pipelines();
+// Total draws dropped so far because their pipeline was still compiling.
+uint32_t aurora_get_skipped_draw_count();
 uint32_t aurora_get_queued_pipeline_count();
 
 // Controls whether display copies bypass the vertical copy filter.
