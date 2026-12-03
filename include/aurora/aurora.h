@@ -166,6 +166,10 @@ AuroraImguiFrame* aurora_end_frame_window();
 void aurora_end_frame_gx(AuroraImguiFrame* frame);
 // Frees a frame that will not be ended.
 void aurora_release_imgui_frame(AuroraImguiFrame* frame);
+// Saves the next frame that aurora_end_frame_gx ends as a 24-bit BMP at path (the image that is
+// presented, before upscaling to the window; ImGui overlays are not included). Call it before ending
+// that frame. Waits for the GPU once, so it's meant for tests, not every frame.
+void aurora_capture_next_frame(const char* path);
 
 typedef void (*AuroraFrameWorkerWaitCallback)();
 // Called from the producer thread at bounded intervals while Aurora blocks on rendering.

@@ -40,6 +40,11 @@
 #include "system_info.hpp"
 #include "tracy/Tracy.hpp"
 
+#include <cstdio>
+#include <mutex>
+#include <string>
+#include <vector>
+
 namespace aurora {
 AuroraConfig g_config;
 uint32_t g_sdlCustomEventsStart;
@@ -486,6 +491,115 @@ bool begin_frame_gx() noexcept {
 
 bool begin_frame() noexcept { return begin_frame_window() && begin_frame_gx(); }
 
+#ifdef AURORA_ENABLE_GX
+// aurora_capture_next_frame: the present source is copied into a buffer in the frame's own command
+// encoder, and read back and written as a BMP right after that encoder is submitted.
+namespace frame_capture {
+std::mutex g_mutex;
+std::string g_pendingPath;
+
+void request(const char* path) {
+  std::lock_guard lock{g_mutex};
+  g_pendingPath = path != nullptr ? path : "";
+}
+
+std::string take() {
+  std::lock_guard lock{g_mutex};
+  return std::exchange(g_pendingPath, {});
+}
+
+struct Readback {
+  std::string path;
+  wgpu::Buffer buffer;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t rowBytes = 0;
+  bool bgra = false;
+};
+
+// Records the copy; false if the format can't be written (logged).
+bool record(const wgpu::CommandEncoder& encoder, const webgpu::TextureWithSampler& source, std::string path,
+            Readback& out) {
+  using F = wgpu::TextureFormat;
+  const F format = source.format;
+  const bool bgra = format == F::BGRA8Unorm || format == F::BGRA8UnormSrgb;
+  if (!bgra && format != F::RGBA8Unorm && format != F::RGBA8UnormSrgb) {
+    Log.warn("Frame capture: unsupported format {}", magic_enum::enum_name(format));
+    return false;
+  }
+  out.path = std::move(path);
+  out.width = source.size.width;
+  out.height = source.size.height;
+  out.rowBytes = (out.width * 4u + 255u) & ~255u;
+  out.bgra = bgra;
+  const wgpu::BufferDescriptor descriptor{
+      .label = "Frame capture",
+      .usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst,
+      .size = static_cast<uint64_t>(out.rowBytes) * out.height,
+  };
+  out.buffer = g_device.CreateBuffer(&descriptor);
+  const wgpu::TexelCopyTextureInfo src{.texture = source.texture};
+  const wgpu::TexelCopyBufferInfo dst{
+      .layout = {.bytesPerRow = out.rowBytes, .rowsPerImage = out.height},
+      .buffer = out.buffer,
+  };
+  const wgpu::Extent3D extent{out.width, out.height, 1};
+  encoder.CopyTextureToBuffer(&src, &dst, &extent);
+  return true;
+}
+
+// After the encoder with the copy was submitted: waits for it and writes the file.
+void write(Readback& item) {
+  const uint64_t size = static_cast<uint64_t>(item.rowBytes) * item.height;
+  bool mapped = false;
+  const auto future = item.buffer.MapAsync(wgpu::MapMode::Read, 0, size, wgpu::CallbackMode::WaitAnyOnly,
+                                           [&mapped](wgpu::MapAsyncStatus status, wgpu::StringView) {
+                                             mapped = status == wgpu::MapAsyncStatus::Success;
+                                           });
+  if (webgpu::g_instance.WaitAny(future, 5000000000ull) != wgpu::WaitStatus::Success || !mapped) {
+    Log.warn("Frame capture: readback failed for {}", item.path);
+    return;
+  }
+  const auto* data = static_cast<const uint8_t*>(item.buffer.GetConstMappedRange(0, size));
+  const uint32_t bmpRow = (item.width * 3u + 3u) & ~3u;
+  const uint32_t imageBytes = bmpRow * item.height;
+  std::vector<uint8_t> file(54 + imageBytes, 0);
+  const auto put32 = [&file](size_t at, uint32_t v) {
+    for (int i = 0; i < 4; ++i) {
+      file[at + i] = static_cast<uint8_t>(v >> (8 * i));
+    }
+  };
+  file[0] = 'B';
+  file[1] = 'M';
+  put32(2, static_cast<uint32_t>(file.size()));
+  put32(10, 54);
+  put32(14, 40);
+  put32(18, item.width);
+  put32(22, item.height); // positive: rows bottom-up
+  file[26] = 1;
+  file[28] = 24;
+  put32(34, imageBytes);
+  for (uint32_t y = 0; y < item.height; ++y) {
+    const uint8_t* in = data + static_cast<size_t>(item.rowBytes) * y;
+    uint8_t* out = file.data() + 54 + static_cast<size_t>(bmpRow) * (item.height - 1u - y);
+    for (uint32_t x = 0; x < item.width; ++x, in += 4, out += 3) {
+      out[0] = item.bgra ? in[0] : in[2]; // B
+      out[1] = in[1];
+      out[2] = item.bgra ? in[2] : in[0]; // R
+    }
+  }
+  item.buffer.Unmap();
+  if (FILE* f = std::fopen(item.path.c_str(), "wb")) {
+    std::fwrite(file.data(), 1, file.size(), f);
+    std::fclose(f);
+    Log.info("Frame capture: {} ({}x{})", item.path, item.width, item.height);
+  } else {
+    Log.warn("Frame capture: can't write {}", item.path);
+  }
+}
+} // namespace frame_capture
+#endif
+
 void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
   ZoneScoped;
 #ifdef AURORA_ENABLE_GX
@@ -506,6 +620,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
     presentSource.format = displayCopy->format;
   }
   gx::g_gxState.displayCopyProduced = false;
+  std::string capturePath = frame_capture::take();
   const auto surfaceWidth = webgpu::g_graphicsConfig.surfaceConfiguration.width;
   const auto surfaceHeight = webgpu::g_graphicsConfig.surfaceConfiguration.height;
   float presentAspect = 0.f;
@@ -530,7 +645,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
   const float brightness = video::brightness();
   const bool metalfxEnabled = g_metalfxRequested.load();
   gfx::end_frame([black, brightness, metalfxEnabled, rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport, presentSource,
-                  displayCopy = std::move(displayCopy), schedule,
+                  displayCopy = std::move(displayCopy), schedule, capturePath = std::move(capturePath),
                   imguiDrawData = std::move(imguiDrawData)](
                      wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> afterSubmitCallbacks,
                      const gfx::InterpolationReplay& replay) {
@@ -655,11 +770,17 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       if (finalPresent) {
         webgpu::gpu_prof::frame_end(encoder);
       }
+      frame_capture::Readback capture;
+      const bool capturing = finalPresent && !capturePath.empty() && presentSource.texture &&
+                             frame_capture::record(encoder, presentSource, capturePath, capture);
       const wgpu::CommandBufferDescriptor cmdBufDescriptor{.label = "Redraw command buffer"};
       const auto buffer = encoder.Finish(&cmdBufDescriptor);
       {
         ZoneScopedN("Queue Submit");
         g_queue.Submit(1, &buffer);
+      }
+      if (capturing) {
+        frame_capture::write(capture);
       }
 
       if (g_metalfxPendingOutput) {
@@ -821,6 +942,14 @@ AuroraImguiFrame* aurora_end_frame_window() {
 }
 
 void aurora_release_imgui_frame(AuroraImguiFrame* frame) { delete frame; }
+
+void aurora_capture_next_frame(const char* path) {
+#ifdef AURORA_ENABLE_GX
+  aurora::frame_capture::request(path);
+#else
+  (void)path;
+#endif
+}
 
 void aurora_end_frame_gx(AuroraImguiFrame* frame) {
   std::unique_ptr<AuroraImguiFrame> owned{frame};
