@@ -15,6 +15,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -161,6 +163,43 @@ bool display_shows_interpolation(uint64_t intervalNanos) noexcept {
 }
 
 bool producer_paced() noexcept { return g_producerPaced.load(std::memory_order_acquire); }
+
+// Native frames used to present the moment the render worker finished them, so their spacing followed
+// each frame's render time: at 60 fps, 13-20 ms apart instead of 16.7 (Dec 3, 2026 trace, 6 screens),
+// which on a 240 Hz display shows frames for 3, 4 or 5 refreshes and reads as a constant slight
+// stutter. A frame limiter's job (the "even release" that PC frame-pacing guides stress) is done here:
+// every native frame presents at its schedule anchor plus one offset shared by all frames. The offset
+// follows how late frames are usually ready relative to their anchor (95th percentile of the last 120
+// frames, plus 0.5 ms), so the wait costs only the spread of render times, not a whole frame. A frame
+// later than that presents at once. AURORA_PRESENT_PACING=0 turns this off.
+uint64_t native_present_deadline(uint64_t anchorNanos, uint64_t intervalNanos) noexcept {
+  static const bool s_enabled = [] {
+    const char* v = std::getenv("AURORA_PRESENT_PACING");
+    return v == nullptr || *v == '\0' || std::strcmp(v, "0") != 0;
+  }();
+  if (!s_enabled || anchorNanos == 0 || intervalNanos == 0) {
+    return 0;
+  }
+  constexpr size_t Window = 120;
+  static std::array<int64_t, Window> s_ready{};
+  static size_t s_count = 0;
+  static size_t s_next = 0;
+  static int64_t s_offset = 0;
+  const uint64_t now = now_nanos();
+  s_ready[s_next] = static_cast<int64_t>(now) - static_cast<int64_t>(anchorNanos);
+  s_next = (s_next + 1) % Window;
+  s_count = std::min(s_count + 1, Window);
+  if (s_count >= 30 && s_next % 30 == 0) {
+    std::array<int64_t, Window> sorted{};
+    std::copy_n(s_ready.begin(), s_count, sorted.begin());
+    std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(s_count));
+    const int64_t p95 = sorted[(s_count - 1) * 95 / 100];
+    const int64_t interval = static_cast<int64_t>(intervalNanos);
+    s_offset = std::clamp<int64_t>(p95 + 500'000, -interval / 2, interval * 3 / 4);
+  }
+  const int64_t target = static_cast<int64_t>(anchorNanos) + s_offset;
+  return target > static_cast<int64_t>(now) ? static_cast<uint64_t>(target) : 0;
+}
 
 uint64_t now_nanos() noexcept {
   return static_cast<uint64_t>(

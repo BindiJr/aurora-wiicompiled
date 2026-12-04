@@ -26,6 +26,10 @@ bool admit_display_present(uint64_t atNanos) noexcept;
 void report_display_present_wait(uint64_t waitNanos) noexcept;
 // Whether the display refreshes fast enough to show frames between native frames `intervalNanos` apart.
 bool display_shows_interpolation(uint64_t intervalNanos) noexcept;
+// When to present a native frame (no interpolated slots) whose schedule anchor is `anchorNanos`, so
+// native frames reach the display at an even cadence instead of whenever each finished rendering.
+// 0: present now (no schedule, pacing off, or the frame is already past its time). Render worker only.
+uint64_t native_present_deadline(uint64_t anchorNanos, uint64_t intervalNanos) noexcept;
 
 // steady_clock time in nanoseconds, the clock present schedules are expressed in.
 uint64_t now_nanos() noexcept;

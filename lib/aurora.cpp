@@ -1,4 +1,4 @@
-#include <aurora/aurora.h>
+﻿#include <aurora/aurora.h>
 #include <aurora/time.hpp>
 #include "audio.hpp"
 #include "video.hpp"
@@ -6,6 +6,7 @@
 #ifdef AURORA_ENABLE_GX
 #include "gfx/resources.hpp"
 #include "gfx/presentation.hpp"
+#include "gfx/pipeline_cache.hpp"
 #include <dolphin/gx.h>
 #include <aurora/texture.hpp>
 #include "gfx/frame.hpp"
@@ -41,6 +42,7 @@
 #include "tracy/Tracy.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -600,6 +602,52 @@ void write(Readback& item) {
 } // namespace frame_capture
 #endif
 
+// AURORA_PRESENT_TRACE=<file>: one line per present attempt, for finding hitches and odd frames that
+// per-second averages hide. Off (one cached check per present) without the variable.
+// Columns: ms since the first line, ms since the previous shown present, kind (N native frame,
+// I interpolated slot), shown (1 presented, 0 not), source (X display copy, E EFB fallback),
+// black, brightness, draws skipped as unready since the previous line, surface wait in ms.
+namespace present_trace {
+std::FILE* file() {
+  static std::FILE* s_file = [] {
+    const char* path = std::getenv("AURORA_PRESENT_TRACE");
+    std::FILE* f = path != nullptr && *path != '\0' ? std::fopen(path, "w") : nullptr;
+    if (f != nullptr) {
+      std::fputs("t_ms\tinterval_ms\tkind\tshown\tsource\tblack\tbrightness\tskipped\twait_ms\n", f);
+    }
+    return f;
+  }();
+  return s_file;
+}
+
+void record(bool interpolated, bool shown, bool displayCopy, bool black, float brightness, uint64_t waitNanos) {
+  std::FILE* f = file();
+  if (f == nullptr) {
+    return;
+  }
+  static uint64_t s_first = 0;
+  static uint64_t s_lastShown = 0;
+  static uint32_t s_lastSkipped = gfx::skipped_draw_count();
+  const uint64_t now = gfx::presentation::now_nanos();
+  if (s_first == 0) {
+    s_first = now;
+  }
+  const double interval = shown && s_lastShown != 0 ? static_cast<double>(now - s_lastShown) / 1e6 : 0.0;
+  if (shown) {
+    s_lastShown = now;
+  }
+  const uint32_t skipped = gfx::skipped_draw_count();
+  std::fprintf(f, "%.3f\t%.3f\t%c\t%d\t%c\t%d\t%.2f\t%u\t%.3f\n", static_cast<double>(now - s_first) / 1e6, interval,
+               interpolated ? 'I' : 'N', shown ? 1 : 0, displayCopy ? 'X' : 'E', black ? 1 : 0, brightness,
+               skipped - s_lastSkipped, static_cast<double>(waitNanos) / 1e6);
+  s_lastSkipped = skipped;
+  static uint32_t s_lines = 0;
+  if (++s_lines % 120 == 0) {
+    std::fflush(f);
+  }
+}
+} // namespace present_trace
+
 void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
   ZoneScoped;
 #ifdef AURORA_ENABLE_GX
@@ -684,6 +732,10 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       }
 
       const bool canPresent = currentTexture && currentView;
+      if (!show) {
+        // Not admitted (blocking present modes): this frame never reaches the display.
+        present_trace::record(!finalPresent, false, static_cast<bool>(displayCopy), black, brightness, 0);
+      }
 
       if (canPresent) {
         wgpu::BindGroup presentBindGroup;
@@ -809,11 +861,13 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         if (status) {
           gfx::after_present();
           gfx::presentation::record_present(false);
+          present_trace::record(!finalPresent, true, static_cast<bool>(displayCopy), black, brightness, surfaceWaitNanos);
         } else {
           Log.warn("Surface present failed");
           webgpu::release_surface();
         }
       } else if (show && g_surface) {
+        present_trace::record(!finalPresent, false, static_cast<bool>(displayCopy), black, brightness, surfaceWaitNanos);
         switch (surfaceStatus) {
         case wgpu::SurfaceGetCurrentTextureStatus::Timeout:
           Log.warn("Surface texture acquisition timed out");
@@ -872,8 +926,12 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       gfx::presentation::wait_until(deadline(slot));
       present(slotEncoder, false, true);
     }
-    gfx::presentation::wait_until(deadline(slots));
-    present(encoder, true, admit(deadline(slots)));
+    // A native frame with no slots before it presents at an even cadence (presentation.cpp).
+    const uint64_t finalDeadline =
+        slots != 0 ? deadline(slots)
+                   : gfx::presentation::native_present_deadline(schedule.baseNanos, schedule.intervalNanos);
+    gfx::presentation::wait_until(finalDeadline);
+    present(encoder, true, admit(finalDeadline));
 
     for (auto& callback : afterSubmitCallbacks) {
       if (callback) {
