@@ -2,6 +2,7 @@
 
 #include "router.hpp"
 #include "../window.hpp"
+#include "../gamepad.hpp"
 #ifdef AURORA_ENABLE_GX
 #include "../imgui.hpp"
 #endif
@@ -242,8 +243,9 @@ void dispatch(const SDL_Event& event) noexcept {
 }
 
 void gamepad_added(SDL_JoystickID joystick) noexcept {
-  const char* name = SDL_GetGamepadNameForID(joystick);
-  detail::add_gamepad(joystick, name != nullptr ? name : "Controller", gamepad_state(joystick));
+  // The name aurora read at connect: SDL_GetGamepadNameForID takes SDL's controller lock.
+  const std::string name = gamepad::controller_name(joystick);
+  detail::add_gamepad(joystick, !name.empty() ? name.c_str() : "Controller", gamepad_state(joystick));
 }
 
 void gamepad_removed(SDL_JoystickID joystick) noexcept { detail::remove_gamepad(joystick); }

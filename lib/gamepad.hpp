@@ -48,6 +48,13 @@ struct GameController : ControllerMapping {
   // Stable identity for telling identical controllers apart across launches.
   std::string m_path;
   int32_t m_slot = -1;
+  // Fixed per device, read once at connect: asking SDL later takes its controller lock, which a
+  // device rescan after any plug or unplug holds for 100 ms or more.
+  std::string m_name;
+  std::string m_guid;
+  std::string m_serial; // normalized
+  Sint32 m_initialPlayerIndex = -1; // SDL's player index at connect
+
   // GC Pocket+ keeps vibrating after a hard stop; it needs an ordinary stop instead.
   bool m_gameCubeUseOrdinaryStop = false;
   constexpr bool operator==(const GameController& other) const {

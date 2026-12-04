@@ -372,6 +372,20 @@ bool is_alt_enter_event(const SDL_Event& event) noexcept {
   return event.key.key == SDLK_RETURN && (event.key.mod & altMask) != 0;
 }
 
+// Gamepads whose "added" event waits for the input thread to finish opening them.
+std::vector<SDL_JoystickID> g_heldGamepads;
+
+void gamepad_added(SDL_JoystickID which) {
+  auto instance = gamepad::add_controller(which);
+  if (instance != 0 && instance != static_cast<SDL_JoystickID>(-1)) {
+    input::sdl::gamepad_added(instance);
+  }
+  g_events.push_back(AuroraEvent{
+      .type = AURORA_CONTROLLER_ADDED,
+      .controller = instance,
+  });
+}
+
 void process_event(SDL_Event& event) {
   const bool primaryWindow = targets_primary_window(&event);
   switch (event.type) {
@@ -453,17 +467,22 @@ void process_event(SDL_Event& event) {
     break;
   }
   case SDL_EVENT_GAMEPAD_ADDED: {
-    auto instance = gamepad::add_controller(event.gdevice.which);
-    if (instance != 0 && instance != static_cast<SDL_JoystickID>(-1)) {
-      input::sdl::gamepad_added(instance);
+    // Held back while the input thread opens it (aurora/pad_cache.h); poll_events takes it up later.
+    if (aurora_pad_cache_opening(event.gdevice.which)) {
+      if (std::find(g_heldGamepads.begin(), g_heldGamepads.end(), event.gdevice.which) == g_heldGamepads.end()) {
+        g_heldGamepads.push_back(event.gdevice.which);
+      }
+      break;
     }
-    g_events.push_back(AuroraEvent{
-        .type = AURORA_CONTROLLER_ADDED,
-        .controller = instance,
-    });
+    gamepad_added(event.gdevice.which);
     break;
   }
   case SDL_EVENT_GAMEPAD_REMOVED: {
+    if (const auto held = std::find(g_heldGamepads.begin(), g_heldGamepads.end(), event.gdevice.which);
+        held != g_heldGamepads.end()) {
+      g_heldGamepads.erase(held); // gone before it was ever added
+      break;
+    }
     input::sdl::gamepad_removed(event.gdevice.which);
     gamepad::remove_controller(event.gdevice.which);
     g_events.push_back(AuroraEvent{
@@ -688,6 +707,15 @@ const AuroraEvent* poll_events() {
     } else {
       break;
     }
+  }
+  for (auto it = g_heldGamepads.begin(); it != g_heldGamepads.end();) {
+    if (aurora_pad_cache_opening(*it)) {
+      ++it;
+      continue;
+    }
+    const SDL_JoystickID which = *it;
+    it = g_heldGamepads.erase(it);
+    gamepad_added(which);
   }
   const uint64_t drained = SDL_GetTicksNS();
   input::reconcile();

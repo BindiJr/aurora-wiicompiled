@@ -422,7 +422,7 @@ const char* PADGetNameForControllerIndex(const u32 idx) {
     return nullptr;
   }
 
-  return SDL_GetGamepadName(ctrl->m_controller);
+  return ctrl->m_name.empty() ? nullptr : ctrl->m_name.c_str();
 }
 
 void PADSetPortForIndex(const u32 idx, const u32 port) {
@@ -492,9 +492,8 @@ constexpr std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_defaultButtonsWiiUPro
 // SDL's hidapi driver names the pad "Nintendo Wii U Pro Controller"; the Linux kernel driver's
 // "Nintendo Wii Remote Pro Controller" is only recognised by its USB id.
 static bool is_wii_u_pro(const aurora::gamepad::GameController& controller) {
-  const char* name = SDL_GetGamepadName(controller.m_controller);
-  const bool wiiUProId = SDL_GetGamepadVendor(controller.m_controller) == 0x057e &&
-                         SDL_GetGamepadProduct(controller.m_controller) == 0x0330;
+  const char* name = controller.m_name.empty() ? nullptr : controller.m_name.c_str();
+  const bool wiiUProId = controller.m_vid == 0x057e && controller.m_pid == 0x0330;
   return wiiUProId || (name != nullptr && SDL_strstr(name, "Wii U Pro Controller") != nullptr);
 }
 
@@ -1063,7 +1062,7 @@ const char* PADGetName(const u32 port) {
     return nullptr;
   }
 
-  return SDL_GetGamepadName(controller->m_controller);
+  return controller->m_name.empty() ? nullptr : controller->m_name.c_str();
 }
 
 void PADSetButtonMapping(const u32 port, const PADButtonMapping mapping) {
@@ -1720,7 +1719,7 @@ BOOL PADSetSensorEnabled(const u32 port, const PADSensorType sensor, const BOOL 
   const auto* ctrl = aurora::gamepad::get_controller_for_player(port);
 
   if (controller_has_sensor(ctrl, sensor)) {
-    return SDL_SetGamepadSensorEnabled(ctrl->m_controller, static_cast<SDL_SensorType>(sensor), enabled ? true : false)
+    return aurora_SetGamepadSensorEnabled(ctrl->m_controller, static_cast<SDL_SensorType>(sensor), enabled ? true : false)
                ? TRUE
                : FALSE;
   }
@@ -1855,7 +1854,7 @@ PADBatteryState PADGetBatteryState(const u32 port, f32* perc) {
   }
 
   int tmp = 0;
-  const auto ret = SDL_GetGamepadPowerInfo(ctrl->m_controller, &tmp);
+  const auto ret = aurora_GetGamepadPowerInfo(ctrl->m_controller, &tmp);
   if (tmp != -1) {
     *perc = static_cast<float>(tmp) / 100.f;
   } else {

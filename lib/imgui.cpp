@@ -135,6 +135,11 @@ void initialize() noexcept {
   ZoneScoped;
   SDL_Renderer* renderer = window::get_sdl_renderer();
   ImGui_ImplSDL3_InitForSDLRenderer(window::get_sdl_window(), renderer);
+  // No gamepads for ImGui (nothing here navigates it with one). In its default mode the backend closes
+  // and reopens every gamepad on the game thread after each plug or unplug, and reads their buttons
+  // every frame: all SDL calls that take the controller lock, which the device rescan after a plug-in
+  // holds for 100 ms or more.
+  ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_Manual, nullptr, 0);
   g_useSdlRenderer = renderer != nullptr;
   if (g_useSdlRenderer) {
     ImGui_ImplSDLRenderer3_Init(renderer);

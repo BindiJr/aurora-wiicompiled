@@ -104,10 +104,8 @@ bool serial_matches(const std::string& saved, const std::string& current) {
 
 ControllerIdentity controller_identity(const GameController& controller) {
   ControllerIdentity identity;
-  char guid[33] = {};
-  SDL_GUIDToString(SDL_GetGamepadGUIDForID(aurora_GetGamepadID(controller.m_controller)), guid, sizeof(guid));
-  identity.guid = guid;
-  identity.serial = normalize_serial(SDL_GetGamepadSerial(controller.m_controller));
+  identity.guid = controller.m_guid;
+  identity.serial = controller.m_serial;
   identity.path = controller.m_path;
   identity.slot = controller.m_slot;
   return identity;
@@ -267,16 +265,21 @@ int identity_score(const ControllerIdentity& saved, const ControllerIdentity& cu
 }
 
 void assign_player_index(GameController& controller, int32_t port) {
-  SDL_SetGamepadPlayerIndex(controller.m_controller, port);
+  // apply_port_preferences re-assigns every controller after each plug or unplug, nearly always to
+  // the port it already has. SDL's copy is set through the input thread (its setter takes the
+  // controller lock, held by the device rescan right then) and only when the port really changes.
+  if (controller.m_playerIndex != port) {
+    aurora_SetGamepadPlayerIndex(controller.m_controller, port);
+  }
   controller.m_playerIndex = port;
 }
 
-// SDL forgets the index for devices mapped after connect, so player_index() falls
-// back to the cached copy; both have to move together or a port looks doubly taken.
-int32_t effective_player_index(const GameController& controller) {
-  const int32_t player = SDL_GetGamepadPlayerIndex(controller.m_controller);
-  return player >= 0 ? player : controller.m_playerIndex;
-}
+// The port a controller is on: aurora's own copy, which every change of SDL's index goes through
+// (assign_player_index, set_player_index) and which takes SDL's index where SDL has one
+// (ensure_player_index, at connect and remap). Not asking SDL here matters: SDL_GetGamepadPlayerIndex
+// takes SDL's controller lock, which a device rescan after any plug-in holds for 100 ms or more, and
+// this runs for every port on every pad read (get_controller_for_player).
+int32_t effective_player_index(const GameController& controller) { return controller.m_playerIndex; }
 
 void apply_port_preferences() noexcept {
   ensure_port_preferences_loaded();
@@ -355,12 +358,16 @@ void apply_port_preferences() noexcept {
 // SDL only hands out a player index when the device already had a gamepad mapping
 // at connect time, so anything mapped later (the setup wizard) stays at -1.
 void ensure_player_index(GameController& controller) noexcept {
-  const int32_t player = SDL_GetGamepadPlayerIndex(controller.m_controller);
-  if (player >= 0) {
-    controller.m_playerIndex = player;
+  // Once aurora has a port for the controller it is the authority (assign_player_index keeps SDL's
+  // copy in step, possibly a moment later through the input thread, so SDL's could be stale here).
+  if (controller.m_playerIndex >= 0) {
     return;
   }
-  if (controller.m_playerIndex >= 0) {
+  // SDL's own index, as read at connect (or, for a remap, it was -1 then and SDL only gives one to
+  // devices mapped at connect, so it is still -1).
+  const int32_t player = controller.m_initialPlayerIndex;
+  if (player >= 0) {
+    controller.m_playerIndex = player;
     return;
   }
   ensure_port_preferences_loaded();
@@ -411,40 +418,63 @@ SDL_JoystickID add_controller(SDL_JoystickID which) noexcept {
   if (g_GameControllers.contains(which)) {
     return which;
   }
-  auto* ctrl = SDL_OpenGamepad(which);
-  if (ctrl != nullptr) {
+  // Normally the input thread already opened it and read what is needed here (aurora/pad_cache.h):
+  // every SDL call below would otherwise take SDL's controller lock, which the device rescan that
+  // follows a plug-in holds for 100 ms or more.
+  AuroraOpenedGamepad info{};
+  SDL_Gamepad* ctrl = aurora_TakeOpenedGamepad(which, &info);
+  if (ctrl == nullptr) {
+    ctrl = SDL_OpenGamepad(which);
+    if (ctrl == nullptr) {
+      return -1;
+    }
+    info.vendor = SDL_GetGamepadVendor(ctrl);
+    info.product = SDL_GetGamepadProduct(ctrl);
+    info.playerIndex = SDL_GetGamepadPlayerIndex(ctrl);
+    SDL_strlcpy(info.name, SDL_GetGamepadName(ctrl) != nullptr ? SDL_GetGamepadName(ctrl) : "", sizeof(info.name));
+    SDL_strlcpy(info.path, SDL_GetGamepadPath(ctrl) != nullptr ? SDL_GetGamepadPath(ctrl) : "", sizeof(info.path));
+    SDL_strlcpy(info.serial, SDL_GetGamepadSerial(ctrl) != nullptr ? SDL_GetGamepadSerial(ctrl) : "",
+                sizeof(info.serial));
+    SDL_GUIDToString(SDL_GetGamepadGUIDForID(which), info.guid, sizeof(info.guid));
+    const auto props = SDL_GetGamepadProperties(ctrl);
+    info.hasRumble = SDL_GetBooleanProperty(props, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, true);
+    info.hasRgbLed = SDL_GetBooleanProperty(props, SDL_PROP_GAMEPAD_CAP_RGB_LED_BOOLEAN, false);
+    info.instance = SDL_GetJoystickID(SDL_GetGamepadJoystick(ctrl));
+  }
+  {
     GameController controller;
     controller.m_controller = ctrl;
     controller.m_index = which;
-    controller.m_vid = SDL_GetGamepadVendor(ctrl);
-    controller.m_pid = SDL_GetGamepadProduct(ctrl);
+    controller.m_vid = info.vendor;
+    controller.m_pid = info.product;
     if (controller.m_vid == 0x05ac /* USB_VENDOR_APPLE */ && controller.m_pid == 3) {
       // Ignore Apple TV remote
-      SDL_CloseGamepad(ctrl);
+      aurora_CloseGamepad(ctrl);
       return -1;
     }
     controller.m_isGameCube = controller.m_vid == 0x057E && controller.m_pid == 0x0337;
-    if (const char* path = SDL_GetGamepadPath(ctrl); path != nullptr) {
-      controller.m_path = path;
-    }
+    controller.m_path = info.path;
     if (const auto slot = g_connectSlots.find(which); slot != g_connectSlots.end()) {
       controller.m_slot = slot->second;
       g_connectSlots.erase(slot);
     } else {
-      controller.m_slot = SDL_GetGamepadPlayerIndex(ctrl);
+      controller.m_slot = info.playerIndex;
     }
-    const char* serial = SDL_GetGamepadSerial(ctrl);
+    const char* serial = info.serial[0] != ' ' ? info.serial : nullptr;
     controller.m_gameCubeUseOrdinaryStop = controller.m_isGameCube && serial && "GCP+"sv == serial;
+    controller.m_serial = normalize_serial(serial);
+    controller.m_name = info.name;
+    controller.m_guid = info.guid;
+    controller.m_initialPlayerIndex = info.playerIndex;
     if (controller.m_isGameCube ||
         (aurora_GetGamepadType(ctrl) == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO && controller.m_pid == 0x2073)) {
       controller.m_deadZones.emulateTriggers = false;
     }
-    const auto props = SDL_GetGamepadProperties(ctrl);
-    controller.m_hasRumble = SDL_GetBooleanProperty(props, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, true);
-    controller.m_hasRgbLed = SDL_GetBooleanProperty(props, SDL_PROP_GAMEPAD_CAP_RGB_LED_BOOLEAN, false);
-    SDL_JoystickID instance = SDL_GetJoystickID(SDL_GetGamepadJoystick(ctrl));
+    controller.m_hasRumble = info.hasRumble;
+    controller.m_hasRgbLed = info.hasRgbLed;
+    SDL_JoystickID instance = info.instance;
     Log.info("Added controller '{}' (instance {}, vid {:04x}, pid {:04x}, type {})",
-             SDL_GetGamepadName(ctrl) != nullptr ? SDL_GetGamepadName(ctrl) : "unknown", instance, controller.m_vid,
+             !controller.m_name.empty() ? controller.m_name.c_str() : "unknown", instance, controller.m_vid,
              controller.m_pid, static_cast<int>(aurora_GetGamepadType(ctrl)));
     g_GameControllers[instance] = controller;
     ensure_player_index(g_GameControllers[instance]);
@@ -494,10 +524,9 @@ void remove_controller(Uint32 instance) noexcept {
   g_connectSlots.erase(instance);
   if (auto it = g_GameControllers.find(instance); it != g_GameControllers.end()) {
     Log.info("Removed controller '{}' (instance {})",
-             SDL_GetGamepadName(it->second.m_controller) != nullptr ? SDL_GetGamepadName(it->second.m_controller)
-                                                                    : "unknown",
-             instance);
-    SDL_CloseGamepad(it->second.m_controller);
+             !it->second.m_name.empty() ? it->second.m_name.c_str() : "unknown", instance);
+    // Closed on the input thread when it runs (SDL_CloseGamepad takes SDL's controller lock).
+    aurora_CloseGamepad(it->second.m_controller);
     g_GameControllers.erase(it);
     apply_port_preferences();
   }
@@ -512,25 +541,20 @@ bool is_gamecube(Uint32 instance) noexcept {
 
 int32_t player_index(Uint32 instance) noexcept {
   if (auto it = g_GameControllers.find(instance); it != g_GameControllers.end()) {
-    const int player = SDL_GetGamepadPlayerIndex(it->second.m_controller);
-    return player >= 0 ? player : it->second.m_playerIndex;
+    return effective_player_index(it->second);
   }
   return -1;
 }
 
 void set_player_index(Uint32 instance, Sint32 index) noexcept {
   if (auto it = g_GameControllers.find(instance); it != g_GameControllers.end()) {
-    SDL_SetGamepadPlayerIndex(it->second.m_controller, index);
-    it->second.m_playerIndex = index;
+    assign_player_index(it->second, index);
   }
 }
 
 std::string controller_name(Uint32 instance) noexcept {
   if (auto it = g_GameControllers.find(instance); it != g_GameControllers.end()) {
-    const auto* name = SDL_GetGamepadName(it->second.m_controller);
-    if (name != nullptr) {
-      return {name};
-    }
+    return it->second.m_name;
   }
   return {};
 }

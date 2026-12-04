@@ -16,11 +16,27 @@
 // AURORA_INPUT_THREAD=0 keeps SDL's own updates in the event pump instead.
 
 #include <SDL3/SDL_gamepad.h>
+#include <SDL3/SDL_guid.h>
+#include <SDL3/SDL_power.h>
 #include <SDL3/SDL_sensor.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+// What aurora reads about a gamepad at connect, read on the input thread right after it opened it.
+typedef struct AuroraOpenedGamepad {
+  Uint16 vendor;
+  Uint16 product;
+  int playerIndex;
+  SDL_JoystickID instance;
+  bool hasRumble;
+  bool hasRgbLed;
+  char name[128];
+  char path[260];
+  char serial[128];
+  char guid[33];
+} AuroraOpenedGamepad;
 
 // Starts the thread (aurora calls this once controllers are initialized). Idempotent.
 void aurora_pad_cache_start(void);
@@ -28,6 +44,10 @@ void aurora_pad_cache_start(void);
 void aurora_pad_cache_stop(void);
 // Whether the thread is running (SDL's own joystick updates in the event pump are off then).
 bool aurora_pad_cache_active(void);
+// Whether the input thread is still opening this newly connected gamepad. Opening one takes SDL's
+// lock for 100 ms or more (HIDAPI handshakes, DirectInput), so the event pump holds back its
+// "gamepad added" until this turns false: aurora's own open is then only a reference count.
+bool aurora_pad_cache_opening(SDL_JoystickID instance_id);
 
 bool aurora_GetGamepadButton(SDL_Gamepad* gamepad, SDL_GamepadButton button);
 Sint16 aurora_GetGamepadAxis(SDL_Gamepad* gamepad, SDL_GamepadAxis axis);
@@ -39,6 +59,26 @@ bool aurora_GetGamepadSensorData(SDL_Gamepad* gamepad, SDL_SensorType type, floa
 SDL_GamepadButtonLabel aurora_GetGamepadButtonLabel(SDL_Gamepad* gamepad, SDL_GamepadButton button);
 SDL_GamepadType aurora_GetGamepadType(SDL_Gamepad* gamepad);
 bool aurora_GamepadHasSensor(SDL_Gamepad* gamepad, SDL_SensorType type);
+// Queued for the input thread when it runs; true when the gamepad has the sensor (SDL's own answer
+// for a working sensor). Its data shows up in aurora_GetGamepadSensorData within a millisecond.
+bool aurora_SetGamepadSensorEnabled(SDL_Gamepad* gamepad, SDL_SensorType type, bool enabled);
+// SDL_GetGamepadGUIDForID(SDL_GetGamepadID(gamepad)), from the snapshot.
+SDL_GUID aurora_GetGamepadGUID(SDL_Gamepad* gamepad);
+Uint16 aurora_GetGamepadVendor(SDL_Gamepad* gamepad);
+Uint16 aurora_GetGamepadProduct(SDL_Gamepad* gamepad);
+// The gamepad's name, read once on the input thread; valid for the rest of the session.
+const char* aurora_GetGamepadName(SDL_Gamepad* gamepad);
+// Sets SDL's player index (which drives player LEDs): queued for the input thread when it runs.
+void aurora_SetGamepadPlayerIndex(SDL_Gamepad* gamepad, int player_index);
+// The gamepad the input thread opened for this newly connected device, handed over with its reference
+// (aurora closes it with aurora_CloseGamepad) and its details; nullptr when the thread isn't running
+// or couldn't open it (then SDL_OpenGamepad as before).
+SDL_Gamepad* aurora_TakeOpenedGamepad(SDL_JoystickID instance_id, AuroraOpenedGamepad* info);
+// Releases aurora's reference: queued for the input thread when it runs (SDL_CloseGamepad takes
+// SDL's controller lock), closed right away otherwise.
+void aurora_CloseGamepad(SDL_Gamepad* gamepad);
+// Battery state and percentage (-1 when unknown) as of the last update.
+SDL_PowerState aurora_GetGamepadPowerInfo(SDL_Gamepad* gamepad, int* percent);
 // Queued for the input thread, which sends it within a millisecond; returns true when queued.
 bool aurora_RumbleGamepad(SDL_Gamepad* gamepad, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble,
                           Uint32 duration_ms);
