@@ -7,6 +7,7 @@
 #endif
 
 #include <SDL3/SDL_gamepad.h>
+#include <aurora/pad_cache.h>
 #include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_mouse.h>
 #include <SDL3/SDL_timer.h>
@@ -46,17 +47,17 @@ InputEvent::PointerChanged::Phase finger_phase(Uint32 type) noexcept {
 
 SourceState gamepad_state(SDL_JoystickID joystick) noexcept {
   SourceState state;
-  SDL_Gamepad* gamepad = SDL_GetGamepadFromID(joystick);
+  SDL_Gamepad* gamepad = aurora_GetGamepadFromID(joystick);
   if (gamepad == nullptr) {
     return state;
   }
   for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; ++i) {
     const auto button = static_cast<SDL_GamepadButton>(i);
-    state.set_button(button, SDL_GetGamepadButton(gamepad, button));
+    state.set_button(button, aurora_GetGamepadButton(gamepad, button));
   }
   for (int i = 0; i < SDL_GAMEPAD_AXIS_COUNT; ++i) {
     const auto axis = static_cast<SDL_GamepadAxis>(i);
-    state.set_axis(axis, normalize_axis(axis, SDL_GetGamepadAxis(gamepad, axis)));
+    state.set_axis(axis, normalize_axis(axis, aurora_GetGamepadAxis(gamepad, axis)));
   }
   return state;
 }

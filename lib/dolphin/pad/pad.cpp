@@ -1,4 +1,5 @@
 #include "adapter.hpp"
+#include <aurora/pad_cache.h>
 #include "../../gamepad.hpp"
 #include "../../device.hpp"
 #include "../../internal.hpp"
@@ -357,7 +358,7 @@ static bool get_device_sensor_data(const PADSensorType sensor, f32* data, const 
 }
 
 static bool controller_has_sensor(const aurora::gamepad::GameController* controller, const PADSensorType sensor) {
-  return controller != nullptr && SDL_GamepadHasSensor(controller->m_controller, static_cast<SDL_SensorType>(sensor));
+  return controller != nullptr && aurora_GamepadHasSensor(controller->m_controller, static_cast<SDL_SensorType>(sensor));
 }
 
 static bool should_use_device_sensor(const u32 port, const aurora::gamepad::GameController* controller,
@@ -434,10 +435,10 @@ void PADSetPortForIndex(const u32 idx, const u32 port) {
     return;
   }
 
-  const auto instance = SDL_GetGamepadID(ctrl->m_controller);
+  const auto instance = aurora_GetGamepadID(ctrl->m_controller);
   const int32_t oldPort = aurora::gamepad::player_index(instance);
   if (const auto* dest = aurora::gamepad::get_controller_for_player(port); dest != nullptr && dest != ctrl) {
-    aurora::gamepad::set_player_index(SDL_GetGamepadID(dest->m_controller), -1);
+    aurora::gamepad::set_player_index(aurora_GetGamepadID(dest->m_controller), -1);
   }
   if (oldPort >= 0 && oldPort != port) {
     aurora::gamepad::persist_controller_for_player(oldPort, nullptr);
@@ -468,7 +469,7 @@ void PADClearPort(const u32 port) {
   if (ctrl == nullptr) {
     return;
   }
-  aurora::gamepad::set_player_index(SDL_GetGamepadID(ctrl->m_controller), -1);
+  aurora::gamepad::set_player_index(aurora_GetGamepadID(ctrl->m_controller), -1);
 }
 
 // SDL's hidapi Wii driver posts ZL/ZR as trigger axes, never as shoulder buttons, so L/R are
@@ -502,7 +503,7 @@ aurora::pad::detail::default_buttons(const gamepad::GameController& controller) 
   if (is_wii_u_pro(controller)) {
     return g_defaultButtonsWiiUPro;
   }
-  switch (SDL_GetGamepadType(controller.m_controller)) {
+  switch (aurora_GetGamepadType(controller.m_controller)) {
   case SDL_GAMEPAD_TYPE_XBOX360:
     return g_defaultButtonsXBox360;
   case SDL_GAMEPAD_TYPE_XBOXONE:
@@ -1739,7 +1740,7 @@ BOOL PADHasSensor(const u32 port, const PADSensorType sensor) {
 BOOL PADGetSensorData(const u32 port, const PADSensorType sensor, f32* data, const int nValues) {
   const auto* ctrl = aurora::gamepad::get_controller_for_player(port);
   if (controller_has_sensor(ctrl, sensor)) {
-    return SDL_GetGamepadSensorData(ctrl->m_controller, static_cast<SDL_SensorType>(sensor), data, nValues);
+    return aurora_GetGamepadSensorData(ctrl->m_controller, static_cast<SDL_SensorType>(sensor), data, nValues);
   }
 
   if (should_use_device_sensor(port, ctrl, sensor)) {
@@ -1869,7 +1870,7 @@ PADControllerType PADGetControllerType(const u32 port) {
     return PAD_TYPE_UNKNOWN;
   }
 
-  auto type = SDL_GetGamepadType(ctrl->m_controller);
+  auto type = aurora_GetGamepadType(ctrl->m_controller);
   return static_cast<PADControllerType>(type);
 }
 
@@ -1879,7 +1880,7 @@ PADControllerType PADGetControllerTypeForIndex(const u32 index) {
     return PAD_TYPE_UNKNOWN;
   }
 
-  auto type = SDL_GetGamepadType(ctrl->m_controller);
+  auto type = aurora_GetGamepadType(ctrl->m_controller);
   if (type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO && ctrl->m_pid == 0x2073) {
     return PAD_TYPE_NSO_GAMECUBE;
   }

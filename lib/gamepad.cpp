@@ -6,6 +6,7 @@
 #include "magic_enum.hpp"
 
 #include <SDL3/SDL_haptic.h>
+#include <aurora/pad_cache.h>
 #include <SDL3/SDL_properties.h>
 #include <SDL3/SDL.h>
 #include <absl/container/flat_hash_map.h>
@@ -104,7 +105,7 @@ bool serial_matches(const std::string& saved, const std::string& current) {
 ControllerIdentity controller_identity(const GameController& controller) {
   ControllerIdentity identity;
   char guid[33] = {};
-  SDL_GUIDToString(SDL_GetGamepadGUIDForID(SDL_GetGamepadID(controller.m_controller)), guid, sizeof(guid));
+  SDL_GUIDToString(SDL_GetGamepadGUIDForID(aurora_GetGamepadID(controller.m_controller)), guid, sizeof(guid));
   identity.guid = guid;
   identity.serial = normalize_serial(SDL_GetGamepadSerial(controller.m_controller));
   identity.path = controller.m_path;
@@ -435,7 +436,7 @@ SDL_JoystickID add_controller(SDL_JoystickID which) noexcept {
     const char* serial = SDL_GetGamepadSerial(ctrl);
     controller.m_gameCubeUseOrdinaryStop = controller.m_isGameCube && serial && "GCP+"sv == serial;
     if (controller.m_isGameCube ||
-        (SDL_GetGamepadType(ctrl) == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO && controller.m_pid == 0x2073)) {
+        (aurora_GetGamepadType(ctrl) == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO && controller.m_pid == 0x2073)) {
       controller.m_deadZones.emulateTriggers = false;
     }
     const auto props = SDL_GetGamepadProperties(ctrl);
@@ -444,7 +445,7 @@ SDL_JoystickID add_controller(SDL_JoystickID which) noexcept {
     SDL_JoystickID instance = SDL_GetJoystickID(SDL_GetGamepadJoystick(ctrl));
     Log.info("Added controller '{}' (instance {}, vid {:04x}, pid {:04x}, type {})",
              SDL_GetGamepadName(ctrl) != nullptr ? SDL_GetGamepadName(ctrl) : "unknown", instance, controller.m_vid,
-             controller.m_pid, static_cast<int>(SDL_GetGamepadType(ctrl)));
+             controller.m_pid, static_cast<int>(aurora_GetGamepadType(ctrl)));
     g_GameControllers[instance] = controller;
     ensure_player_index(g_GameControllers[instance]);
     apply_port_preferences();
@@ -551,7 +552,7 @@ void controller_rumble(uint32_t instance, uint16_t low_freq_intensity, uint16_t 
     if (it->second.m_gameCubeUseOrdinaryStop && low_freq_intensity == 0 && high_freq_intensity == 0) {
       high_freq_intensity = 1;
     }
-    SDL_RumbleGamepad(it->second.m_controller, low_freq_intensity, high_freq_intensity, duration_ms);
+    aurora_RumbleGamepad(it->second.m_controller, low_freq_intensity, high_freq_intensity, duration_ms);
   }
 }
 

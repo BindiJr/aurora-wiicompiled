@@ -36,6 +36,21 @@ void destroy_window();
 void show_window();
 AuroraWindowSize get_window_size();
 const AuroraEvent* poll_events();
+// AURORA_PUMP_PROFILE (window.cpp): the last poll_events' parts, in ms.
+bool pump_profile();
+extern double g_pumpJoysticksMs;
+extern double g_pumpMessagesMs;
+extern double g_pumpEventsMs;
+extern unsigned g_pumpSlowestMessage; // Windows message id (0: none, or not Windows)
+extern double g_pumpSlowestMessageMs;
+extern unsigned g_pumpMessageCount;
+extern unsigned g_pumpMouseEvents; // mouse motion events handled in the last poll_events
+extern double g_pumpCursorMs;      // input reconcile + cursor + mouse pointer updates
+// Time in the game window's procedure during the pump, sent messages included (Windows).
+extern double g_pumpWndProcMs;
+extern unsigned g_pumpWndProcCount;
+extern unsigned g_pumpWndProcSlowest;
+extern double g_pumpWndProcSlowestMs;
 SDL_Window* get_sdl_window();
 SDL_Renderer* get_sdl_renderer();
 bool is_paused() noexcept;

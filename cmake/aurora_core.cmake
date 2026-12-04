@@ -10,6 +10,7 @@ add_library(aurora_core STATIC
         lib/gamepad.hpp
         lib/input/binding.cpp
         lib/input/capture.cpp
+        lib/input/pad_cache.cpp
         lib/input/router.cpp
         lib/input/router.hpp
         lib/input/sdl_input.cpp

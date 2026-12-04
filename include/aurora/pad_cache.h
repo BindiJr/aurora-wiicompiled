@@ -1,0 +1,48 @@
+#pragma once
+
+// The controller input thread and its snapshot (lib/input/pad_cache.cpp).
+//
+// SDL guards every controller call with one lock, and its device scan holds that lock: with the
+// DirectInput backend on, every plug or unplug of any device re-enumerates DirectInput, about
+// 110-320 ms. Running that scan in SDL's event pump on the game thread froze races whenever a
+// controller connected or dropped out (Dec 3, 2026 trace: 120-320 ms stalls, a 1.2 s one on a connect).
+//
+// With the thread running, SDL's controllers are updated there (about 1000 times a second), new
+// controllers are opened there, and after each update every open gamepad's buttons, axes and
+// enabled sensors are copied into a snapshot. The functions below read that snapshot and never
+// take SDL's lock, so the game thread can't be held up by a device scan. Each one has the same
+// signature and meaning as the SDL function it is named after, and falls back to it when the
+// thread isn't running or the gamepad isn't in the snapshot yet (just opened on another thread).
+// AURORA_INPUT_THREAD=0 keeps SDL's own updates in the event pump instead.
+
+#include <SDL3/SDL_gamepad.h>
+#include <SDL3/SDL_sensor.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Starts the thread (aurora calls this once controllers are initialized). Idempotent.
+void aurora_pad_cache_start(void);
+// Stops and joins the thread. Idempotent.
+void aurora_pad_cache_stop(void);
+// Whether the thread is running (SDL's own joystick updates in the event pump are off then).
+bool aurora_pad_cache_active(void);
+
+bool aurora_GetGamepadButton(SDL_Gamepad* gamepad, SDL_GamepadButton button);
+Sint16 aurora_GetGamepadAxis(SDL_Gamepad* gamepad, SDL_GamepadAxis axis);
+SDL_Gamepad* aurora_GetGamepadFromID(SDL_JoystickID instance_id);
+SDL_JoystickID aurora_GetGamepadID(SDL_Gamepad* gamepad);
+// Sensor data as of the last update; false when the sensor isn't enabled (as SDL).
+bool aurora_GetGamepadSensorData(SDL_Gamepad* gamepad, SDL_SensorType type, float* data, int num_values);
+// Fixed per device; cached because they're asked for on every pad read.
+SDL_GamepadButtonLabel aurora_GetGamepadButtonLabel(SDL_Gamepad* gamepad, SDL_GamepadButton button);
+SDL_GamepadType aurora_GetGamepadType(SDL_Gamepad* gamepad);
+bool aurora_GamepadHasSensor(SDL_Gamepad* gamepad, SDL_SensorType type);
+// Queued for the input thread, which sends it within a millisecond; returns true when queued.
+bool aurora_RumbleGamepad(SDL_Gamepad* gamepad, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble,
+                          Uint32 duration_ms);
+
+#ifdef __cplusplus
+}
+#endif

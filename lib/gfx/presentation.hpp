@@ -30,6 +30,9 @@ bool display_shows_interpolation(uint64_t intervalNanos) noexcept;
 // native frames reach the display at an even cadence instead of whenever each finished rendering.
 // 0: present now (no schedule, pacing off, or the frame is already past its time). Render worker only.
 uint64_t native_present_deadline(uint64_t anchorNanos, uint64_t intervalNanos) noexcept;
+// The display's exact refresh rate from the desktop compositor (Windows: DwmGetCompositionTimingInfo's
+// rational rate, e.g. 239.958 Hz where the display settings round to 239), or 0 when unknown.
+double display_refresh_hz() noexcept;
 
 // steady_clock time in nanoseconds, the clock present schedules are expressed in.
 uint64_t now_nanos() noexcept;

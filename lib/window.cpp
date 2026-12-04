@@ -28,6 +28,11 @@
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_pixels.h>
+#include <SDL3/SDL_joystick.h>
+#include <SDL3/SDL_sensor.h>
+#include <SDL3/SDL_system.h>
+#include <aurora/pad_cache.h>
+#include <SDL3/SDL_timer.h>
 #include <tracy/Tracy.hpp>
 #if defined(_WIN32)
 #include <windows.h>
@@ -528,10 +533,128 @@ void process_event(SDL_Event& event) {
 }
 } // namespace
 
+// AURORA_PUMP_PROFILE=1: splits a slow event pump (over 12 ms) into SDL's controller update, the
+// window message pump and event handling, printed to stderr. Controller updates then run as their own
+// call before the message pump (SDL_HINT_AUTO_UPDATE_JOYSTICKS off), on the same thread and in the
+// same order. Off without the variable.
+#if defined(_WIN32)
+// Each window message's arrival time, so a slow pump can name the message that took the time
+// (from one message to the next, the last one to the end of the pump).
+struct PumpMessage {
+  UINT message;
+  uint64_t at;
+};
+std::vector<PumpMessage> g_pumpMessages;
+bool SDLCALL pump_message_hook(void*, MSG* msg) {
+  g_pumpMessages.push_back({msg->message, SDL_GetTicksNS()});
+  return true;
+}
+
+// The game window's procedure, wrapped: messages sent to it (from other threads or processes, run
+// inside PeekMessage) never pass the message hook above, so their time is only visible here.
+WNDPROC g_sdlWndProc = nullptr;
+double g_wndProcMs = 0.0;
+unsigned g_wndProcCount = 0;
+unsigned g_wndProcSlowest = 0;
+double g_wndProcSlowestMs = 0.0;
+LRESULT CALLBACK profiled_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  const uint64_t start = SDL_GetTicksNS();
+  const LRESULT result = ::CallWindowProcW(g_sdlWndProc, hwnd, msg, wParam, lParam);
+  const double ms = static_cast<double>(SDL_GetTicksNS() - start) / 1e6;
+  g_wndProcMs += ms;
+  ++g_wndProcCount;
+  if (ms > g_wndProcSlowestMs) {
+    g_wndProcSlowestMs = ms;
+    g_wndProcSlowest = msg;
+  }
+  return result;
+}
+void wrap_window_proc() {
+  if (g_sdlWndProc != nullptr || g_window == nullptr) {
+    return;
+  }
+  auto* hwnd = static_cast<HWND>(
+      SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+  if (hwnd != nullptr) {
+    g_sdlWndProc = reinterpret_cast<WNDPROC>(
+        ::SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&profiled_wnd_proc)));
+  }
+}
+#endif
+
+bool pump_profile() {
+  static const bool s_on = [] {
+    const char* v = SDL_getenv("AURORA_PUMP_PROFILE");
+    const bool on = v != nullptr && *v != '\0' && SDL_strcmp(v, "0") != 0;
+    if (on) {
+      SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");
+      SDL_SetHint(SDL_HINT_AUTO_UPDATE_SENSORS, "0");
+#if defined(_WIN32)
+      SDL_SetWindowsMessageHook(pump_message_hook, nullptr);
+#endif
+    }
+    return on;
+  }();
+  return s_on;
+}
+double g_pumpJoysticksMs = 0.0;
+double g_pumpMessagesMs = 0.0;
+double g_pumpEventsMs = 0.0;
+unsigned g_pumpSlowestMessage = 0;
+double g_pumpSlowestMessageMs = 0.0;
+unsigned g_pumpMessageCount = 0;
+unsigned g_pumpMouseEvents = 0;
+double g_pumpCursorMs = 0.0;
+double g_pumpWndProcMs = 0.0;
+unsigned g_pumpWndProcCount = 0;
+unsigned g_pumpWndProcSlowest = 0;
+double g_pumpWndProcSlowestMs = 0.0;
+
 const AuroraEvent* poll_events() {
   ZoneScoped;
   g_events.clear();
   g_eventStrings.clear();
+
+  if (pump_profile()) {
+    const uint64_t t0 = SDL_GetTicksNS();
+    if (!aurora_pad_cache_active()) {
+      SDL_UpdateJoysticks();
+    }
+    SDL_UpdateSensors();
+    const uint64_t t1 = SDL_GetTicksNS();
+#if defined(_WIN32)
+    g_pumpMessages.clear();
+    wrap_window_proc();
+    g_wndProcMs = 0.0;
+    g_wndProcCount = 0;
+    g_wndProcSlowest = 0;
+    g_wndProcSlowestMs = 0.0;
+#endif
+    SDL_PumpEvents();
+    const uint64_t t2 = SDL_GetTicksNS();
+    g_pumpJoysticksMs = static_cast<double>(t1 - t0) / 1e6;
+    g_pumpMessagesMs = static_cast<double>(t2 - t1) / 1e6;
+#if defined(_WIN32)
+    g_pumpWndProcMs = g_wndProcMs;
+    g_pumpWndProcCount = g_wndProcCount;
+    g_pumpWndProcSlowest = g_wndProcSlowest;
+    g_pumpWndProcSlowestMs = g_wndProcSlowestMs;
+#endif
+    g_pumpSlowestMessage = 0;
+    g_pumpSlowestMessageMs = 0.0;
+#if defined(_WIN32)
+    g_pumpMessageCount = static_cast<unsigned>(g_pumpMessages.size());
+    for (size_t i = 0; i < g_pumpMessages.size(); ++i) {
+      const uint64_t end = i + 1 < g_pumpMessages.size() ? g_pumpMessages[i + 1].at : t2;
+      const double ms = static_cast<double>(end - g_pumpMessages[i].at) / 1e6;
+      if (ms > g_pumpSlowestMessageMs) {
+        g_pumpSlowestMessageMs = ms;
+        g_pumpSlowestMessage = g_pumpMessages[i].message;
+      }
+    }
+#endif
+  }
+  const uint64_t eventsStart = SDL_GetTicksNS();
 
   SDL_Event event;
   // Clear out the previous scroll values to prevent ghost input
@@ -544,21 +667,34 @@ const AuroraEvent* poll_events() {
       Log.warn("SDL_WaitEvent failed: {}", SDL_GetError());
     }
   }
+  // Pump once, then take the queued events without pumping again. SDL_PollEvent runs the whole pump
+  // (the Windows message loop and SDL's maintenance) on every call, so a frame with 30 mouse events
+  // pumped 30 times over: 10-16 ms on the game thread whenever the mouse moved over the window
+  // (Dec 3, 2026 profile). Events pushed while handling these are taken in the same drain.
+  if (!pump_profile()) { // the profile already pumped above, timed
+    ZoneScopedN("SDL_PumpEvents");
+    SDL_PumpEvents();
+  }
+  g_pumpMouseEvents = 0;
   while (true) {
     bool hasEvent = false;
     {
-      ZoneScopedN("SDL_PollEvent");
-      hasEvent = SDL_PollEvent(&event);
+      ZoneScopedN("SDL_PeepEvents");
+      hasEvent = SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) == 1;
     }
     if (hasEvent) {
+      g_pumpMouseEvents += event.type == SDL_EVENT_MOUSE_MOTION ? 1u : 0u;
       process_event(event);
     } else {
       break;
     }
   }
+  const uint64_t drained = SDL_GetTicksNS();
   input::reconcile();
   input::sdl::update_cursor();
   update_mouse_pointer();
+  g_pumpCursorMs = static_cast<double>(SDL_GetTicksNS() - drained) / 1e6;
+  g_pumpEventsMs = static_cast<double>(drained - eventsStart) / 1e6;
   g_events.push_back(AuroraEvent{
       .type = AURORA_NONE,
   });

@@ -1,4 +1,5 @@
-﻿#include <aurora/aurora.h>
+#include <aurora/aurora.h>
+#include <aurora/pad_cache.h>
 #include <aurora/time.hpp>
 #include "audio.hpp"
 #include "video.hpp"
@@ -433,6 +434,7 @@ void shutdown() noexcept {
   gfx::shutdown();
   webgpu::shutdown();
 #endif
+  aurora_pad_cache_stop();
   gamepad::shutdown();
   window::shutdown();
 }
@@ -443,9 +445,28 @@ const AuroraEvent* update() noexcept {
   if (g_initialFrame) {
     g_initialFrame = false;
     gamepad::initialize();
+    // Controllers are updated and opened on their own thread from here (aurora/pad_cache.h).
+    aurora_pad_cache_start();
   }
+  const uint64_t start = gfx::presentation::now_nanos();
   const auto* events = window::poll_events();
+  const uint64_t polled = gfx::presentation::now_nanos();
   gamepad::update();
+  if (window::pump_profile()) {
+    const uint64_t done = gfx::presentation::now_nanos();
+    const double totalMs = static_cast<double>(done - start) / 1e6;
+    if (totalMs > 12.0) {
+      std::fprintf(stderr,
+                   "[pump] slow: %.1f ms = controllers+sensors %.1f + SDL pump %.1f (window procedure %.1f ms over "
+                   "%u calls, slowest 0x%04X %.1f ms; %u posted messages, slowest 0x%04X %.1f ms) + events %.1f "
+                   "(%u mouse motion) + cursor %.1f + aurora gamepads %.1f\n",
+                   totalMs, window::g_pumpJoysticksMs, window::g_pumpMessagesMs, window::g_pumpWndProcMs,
+                   window::g_pumpWndProcCount, window::g_pumpWndProcSlowest, window::g_pumpWndProcSlowestMs,
+                   window::g_pumpMessageCount, window::g_pumpSlowestMessage, window::g_pumpSlowestMessageMs,
+                   window::g_pumpEventsMs, window::g_pumpMouseEvents, window::g_pumpCursorMs,
+                   static_cast<double>(done - polled) / 1e6);
+    }
+  }
   return events;
 }
 
@@ -1039,6 +1060,11 @@ void aurora_set_display_mode(AuroraDisplayMode mode) { aurora::window::set_displ
 AuroraDisplayMode aurora_get_display_mode() { return aurora::window::get_display_mode(); }
 
 double aurora_get_display_refresh_rate() {
+  // The compositor's exact rate first: SDL's Windows display modes carry whole hertz and guess the
+  // 1000/1001 rates from them (239 -> 239.76), wrong for a display really at 239.958.
+  if (const double exact = aurora::gfx::presentation::display_refresh_hz(); exact > 0.0) {
+    return exact;
+  }
   const uint64_t period = aurora::window::refresh_period_nanos();
   return period != 0 ? 1e9 / static_cast<double>(period) : 0.0;
 }

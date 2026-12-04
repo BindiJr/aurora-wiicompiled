@@ -25,6 +25,7 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <dwmapi.h>
 #endif
 
 namespace aurora::gfx::presentation {
@@ -164,6 +165,25 @@ bool display_shows_interpolation(uint64_t intervalNanos) noexcept {
 
 bool producer_paced() noexcept { return g_producerPaced.load(std::memory_order_acquire); }
 
+double display_refresh_hz() noexcept {
+#if defined(_WIN32)
+  using GetTimingInfo = HRESULT(WINAPI*)(HWND, DWM_TIMING_INFO*);
+  static const GetTimingInfo s_get = [] {
+    HMODULE dwm = ::LoadLibraryW(L"dwmapi.dll");
+    return dwm != nullptr ? reinterpret_cast<GetTimingInfo>(::GetProcAddress(dwm, "DwmGetCompositionTimingInfo"))
+                          : nullptr;
+  }();
+  if (s_get != nullptr) {
+    DWM_TIMING_INFO info{};
+    info.cbSize = sizeof(info);
+    if (SUCCEEDED(s_get(nullptr, &info)) && info.rateRefresh.uiDenominator != 0 && info.rateRefresh.uiNumerator != 0) {
+      return static_cast<double>(info.rateRefresh.uiNumerator) / static_cast<double>(info.rateRefresh.uiDenominator);
+    }
+  }
+#endif
+  return 0.0;
+}
+
 // Native frames used to present the moment the render worker finished them, so their spacing followed
 // each frame's render time: at 60 fps, 13-20 ms apart instead of 16.7 (Dec 3, 2026 trace, 6 screens),
 // which on a 240 Hz display shows frames for 3, 4 or 5 refreshes and reads as a constant slight
@@ -197,6 +217,9 @@ uint64_t native_present_deadline(uint64_t anchorNanos, uint64_t intervalNanos) n
     const int64_t interval = static_cast<int64_t>(intervalNanos);
     s_offset = std::clamp<int64_t>(p95 + 500'000, -interval / 2, interval * 3 / 4);
   }
+  // (Snapping the target to halfway between display refreshes, from DWM's vblank time, was tried on
+  // Dec 3, 2026 and made the spacing worse: the vblank estimate wobbles by a few ms, so the snapped
+  // targets did too. With the VI clock locked to the display (vi.cpp) the phase holds steady anyway.)
   const int64_t target = static_cast<int64_t>(anchorNanos) + s_offset;
   return target > static_cast<int64_t>(now) ? static_cast<uint64_t>(target) : 0;
 }

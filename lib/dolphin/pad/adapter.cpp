@@ -3,6 +3,7 @@
 #include <aurora/binding.hpp>
 #include <aurora/input.hpp>
 #include <aurora/pad.hpp>
+#include <aurora/pad_cache.h>
 
 #include <algorithm>
 #include <array>
@@ -253,7 +254,7 @@ private:
   static bool has_native_triggers(const gamepad::GameController& controller) {
     return controller.m_isGameCube ||
            (controller.m_controller != nullptr &&
-            SDL_GetGamepadType(controller.m_controller) == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO &&
+            aurora_GetGamepadType(controller.m_controller) == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO &&
             controller.m_pid == 0x2073);
   }
 
