@@ -1,4 +1,6 @@
 #include "gx.hpp"
+
+#include <aurora/gfx.h>
 #include "__gx.h"
 
 #include "../../gfx/texture.hpp"
@@ -11,14 +13,17 @@
 #include "../vi/vi_internal.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
 
 namespace {
 // Color copies wait for compiling pipelines so bakes the guest keeps (icons, thumbnails) are never
-// missing draws. Only large copies that recur every frame, like post-processing, may skip.
+// missing draws. Only large copies that recur every frame, like post-processing, may skip, and
+// small ones too while aurora_set_small_copies_wait_for_pipelines(false) (menus).
 constexpr u32 CopyWarmupFrames = 8;
+std::atomic_bool sSmallCopiesWait = true;
 constexpr u32 SmallCopyAreaDivisor = 4;
 constexpr u32 ProbeMaxBytes = 256;
 constexpr size_t MaxProbes = 32;
@@ -178,7 +183,8 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
   const bool smallCopy = static_cast<u64>(std::max(src.width, 0)) * std::max(src.height, 0) * SmallCopyAreaDivisor <=
                          static_cast<u64>(fbWidth) * fbHeight;
   const bool persistent =
-      !is_depth_format(texCopyFmt) && (smallCopy || copy.consecutiveFrames < CopyWarmupFrames);
+      !is_depth_format(texCopyFmt) && ((smallCopy && sSmallCopiesWait.load(std::memory_order_relaxed)) ||
+                                     copy.consecutiveFrames < CopyWarmupFrames);
   gfx::resolve_pass_into(copy.handle, rect, clearColor, clearAlpha, clearDepth, g_gxState.clearColor,
                          clear_depth_value(), texCopyFmt, g_gxState.pixelFmt,
                          {
@@ -493,4 +499,8 @@ void GXReadBoundingBox(u16* left, u16* right, u16* top, u16* bottom) {
     *bottom = sBoundingBox[3];
   }
 }
+}
+
+void aurora_set_small_copies_wait_for_pipelines(bool enabled) {
+  sSmallCopiesWait.store(enabled, std::memory_order_relaxed);
 }

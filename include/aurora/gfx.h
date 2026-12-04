@@ -79,6 +79,11 @@ void aurora_set_frame_interpolation_source_fps(uint32_t sourceFps);
 // When enabled, draws whose pipeline is still compiling are skipped instead of stalling.
 void aurora_set_skip_unready_pipelines(bool enabled);
 bool aurora_get_skip_unready_pipelines();
+// Whether small color copies that recur every frame (menu model pictures) wait for compiling
+// pipelines like one-off bakes do (default true). With false they skip like the main view, so a
+// new model can be missing for a few frames instead of stalling the frame; a copy's first frames
+// still wait. The game turns it off in menus (pipeline_popin_log.cpp).
+void aurora_set_small_copies_wait_for_pipelines(bool enabled);
 // Total draws dropped so far because their pipeline was still compiling.
 uint32_t aurora_get_skipped_draw_count();
 uint32_t aurora_get_queued_pipeline_count();
