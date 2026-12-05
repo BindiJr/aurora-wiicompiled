@@ -14,8 +14,38 @@ using HashType = XXH32_hash_t;
 using HashType = XXH64_hash_t;
 #endif
 
+namespace detail {
+// XXH3_64bits_withSeed rebuilds a 192-byte secret from the seed for every input longer than 240
+// bytes (pipeline configs, bind group entry lists: about half of the FIFO thread's hashing time at
+// 8 screens). A secret made once per seed with XXH3_generateSecret_fromSeed gives exactly the same
+// hashes through XXH3_64bits_withSecretandSeed (xxhash.h's own contract), so persisted pipeline
+// cache keys don't change. A few recent seeds are kept per thread.
+inline XXH64_hash_t xxh3_long_seeded(const void* input, size_t len, XXH64_hash_t seed) {
+  struct Entry {
+    alignas(64) unsigned char secret[XXH3_SECRET_DEFAULT_SIZE];
+    XXH64_hash_t seed = 0;
+    bool valid = false;
+  };
+  thread_local Entry t_entries[4];
+  thread_local unsigned t_next = 0;
+  for (auto& entry : t_entries) {
+    if (entry.valid && entry.seed == seed) {
+      return XXH3_64bits_withSecretandSeed(input, len, entry.secret, sizeof(entry.secret), seed);
+    }
+  }
+  auto& entry = t_entries[t_next++ % 4];
+  XXH3_generateSecret_fromSeed(entry.secret, seed);
+  entry.seed = seed;
+  entry.valid = true;
+  return XXH3_64bits_withSecretandSeed(input, len, entry.secret, sizeof(entry.secret), seed);
+}
+} // namespace detail
+
 inline HashType xxh3_hash_s(const void* input, size_t len, HashType seed = 0) {
-  return static_cast<HashType>(XXH3_64bits_withSeed(input, len, seed));
+  if (seed == 0 || len <= XXH3_MIDSIZE_MAX) {
+    return static_cast<HashType>(XXH3_64bits_withSeed(input, len, seed));
+  }
+  return static_cast<HashType>(detail::xxh3_long_seeded(input, len, seed));
 }
 
 template <typename T>

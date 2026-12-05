@@ -506,11 +506,31 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
   const auto targetLayoutKey = gfx::get_render_target_layout().key;
   const bool pipelineValid = cache.hasPipeline && (state.dirty & DirtyPipeline) == 0 && cache.fmt == fmt &&
                              cache.lineMode == lineMode && cache.targetLayoutKey == targetLayoutKey;
-  if (!pipelineValid) {
+  // Games often re-send the same pipeline state between draws. When the rebuilt config is identical
+  // to the cached one for the same target layout, the cached pipeline and shader info stay valid,
+  // which skips hashing the config, the pipeline lookup and build_shader_info. The config is built
+  // on top of the cached one, exactly as before, so fields it leaves alone compare equal.
+  bool pipelineReused = false;
+  if (!pipelineValid && cache.hasPipeline && cache.targetLayoutKey == targetLayoutKey) {
+    static PipelineConfig sScratchConfig;
+    sScratchConfig = cache.config;
+    populate_pipeline_config(sScratchConfig, prim, fmt);
+    if (std::memcmp(&sScratchConfig, &cache.config, sizeof(PipelineConfig)) == 0) {
+      cache.fmt = fmt;
+      cache.lineMode = lineMode;
+      state.dirty = (state.dirty & ~DirtyPipeline) | DirtyUniform;
+      pipelineReused = true;
+    } else {
+      cache.config = sScratchConfig;
+    }
+  }
+  if (!pipelineValid && !pipelineReused) {
     const bool hadPipeline = cache.hasPipeline;
     const auto prevSampledTextures = cache.shaderInfo.sampledTextures;
     const auto prevSampledIndTextures = cache.shaderInfo.sampledIndTextures;
-    populate_pipeline_config(cache.config, prim, fmt);
+    if (!(cache.hasPipeline && cache.targetLayoutKey == targetLayoutKey)) {
+      populate_pipeline_config(cache.config, prim, fmt);
+    }
     cache.shaderInfo = build_shader_info(cache.config.shaderConfig);
     cache.pipelineRef = gfx::pipeline_ref(cache.config);
     cache.targetLayoutKey = targetLayoutKey;
