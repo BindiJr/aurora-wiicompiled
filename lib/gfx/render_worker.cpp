@@ -19,6 +19,8 @@ std::atomic_bool g_running = false;
 std::atomic_size_t g_pendingItems = 0;
 std::thread::id g_workerThreadId;
 std::atomic<ProducerWaitCallback> g_producerWaitCallback = nullptr;
+// Time spent running queue items (WiiCompiled MKW_PERF_STATS=2).
+std::atomic_uint64_t g_busyNs = 0;
 
 void complete_sync(const std::shared_ptr<SyncState>& sync) {
   if (!sync) {
@@ -45,11 +47,15 @@ void worker_main(std::stop_token token) {
       continue;
     }
 
+    const auto busyStart = std::chrono::steady_clock::now();
     if (item->work) {
       ZoneScopedN("QueueItem work");
       item->work();
     }
     complete_sync(item->sync);
+    g_busyNs.fetch_add(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - busyStart).count(),
+        std::memory_order_relaxed);
     g_pendingItems.fetch_sub(1, std::memory_order_acq_rel);
     if (item->type == ItemType::Shutdown) {
       break;
@@ -304,3 +310,8 @@ void service_producer_wait() noexcept {
 }
 
 } // namespace aurora::gfx::render_worker
+
+// Total time the render worker has spent running queue items, for per-thread profiling.
+extern "C" uint64_t aurora_get_render_worker_busy_ns() {
+  return aurora::gfx::render_worker::g_busyNs.load(std::memory_order_relaxed);
+}
