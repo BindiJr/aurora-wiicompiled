@@ -161,6 +161,11 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept { return {}; }
 ShaderInfo build_shader_info(const ShaderConfig& config) noexcept { return {}; }
 gfx::Range build_uniform(const ShaderInfo& info) noexcept { return {.size = 1}; }
+// Zeros, sized for the projection read push_gx_draw makes from it (WiiCompiled 8-player fork).
+const uint8_t* last_built_uniform() noexcept {
+  static const std::array<uint8_t, 4096> zeros{};
+  return zeros.data();
+}
 void resolve_sampled_textures(const ShaderInfo& info) noexcept {}
 } // namespace aurora::gx
 
