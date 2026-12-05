@@ -4,12 +4,15 @@
 #include "../internal.hpp"
 #include "../webgpu/gpu.hpp"
 #include "aurora/aurora.h"
+#include "aurora/gfx.h"
 #include "texture.hpp"
 #include "texture_convert.hpp"
 #include "../gx/gx_fmt.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <utility>
 
@@ -18,6 +21,9 @@
 #include <webgpu/webgpu_cpp.h>
 
 namespace aurora::gfx {
+namespace {
+std::atomic_bool g_forceAnisotropy = std::getenv("AURORA_FORCE_ANISO") != nullptr;
+} // namespace
 using webgpu::g_device;
 using webgpu::g_queue;
 
@@ -312,6 +318,11 @@ wgpu::SamplerDescriptor TextureBind::get_descriptor() const noexcept {
   float minLod = texObj.min_lod();
   float maxLod = texObj.max_lod();
   u16 maxAnisotropy = wgpu_aniso(texObj.max_aniso());
+  // aurora_set_force_texture_anisotropy / AURORA_FORCE_ANISO=1: every mipmapped texture gets the
+  // configured anisotropy, not only those the game asks it for (GX_ANISO_2/4).
+  if (g_forceAnisotropy.load(std::memory_order_relaxed)) {
+    maxAnisotropy = std::max<u16>(maxAnisotropy, webgpu::g_graphicsConfig.textureAnisotropy);
+  }
   if (ref && ref->isReplacement) {
     minLod = 0.f;
     maxLod = 1000.f;
@@ -343,3 +354,7 @@ wgpu::SamplerDescriptor TextureBind::get_descriptor() const noexcept {
   };
 }
 } // namespace aurora::gfx
+
+void aurora_set_force_texture_anisotropy(bool enabled) {
+  aurora::gfx::g_forceAnisotropy.store(enabled, std::memory_order_relaxed);
+}

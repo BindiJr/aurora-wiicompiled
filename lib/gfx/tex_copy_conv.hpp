@@ -40,6 +40,10 @@ void run(const wgpu::CommandEncoder& cmd, const ConvRequest& req);
 void blit(const wgpu::CommandEncoder& cmd, const ConvRequest& req);
 
 bool snapshot_depth_supported() noexcept;
+// Multisampled depth -> a single-sampled Depth32Float view (sample 0), valid until the next call;
+// empty when MSAA is off or depth copies are unsupported.
+wgpu::TextureView resolve_depth(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& msDepth,
+                                wgpu::Extent3D size);
 void snapshot_depth(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& srcDepth, uint32_t msaaSamples,
                     const wgpu::TextureView& dst);
 

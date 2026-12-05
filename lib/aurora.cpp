@@ -278,6 +278,13 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   if (g_config.msaa == 0) {
     g_config.msaa = 1;
   }
+  // AURORA_MSAA=2|4|8 (testing): multisample the game's frame buffer.
+  if (const char* msaa = std::getenv("AURORA_MSAA"); msaa != nullptr) {
+    const long samples = std::strtol(msaa, nullptr, 10);
+    if (samples == 1 || samples == 2 || samples == 4 || samples == 8) {
+      g_config.msaa = static_cast<uint32_t>(samples);
+    }
+  }
 
   if (g_config.maxTextureAnisotropy == 0) {
     g_config.maxTextureAnisotropy = 16;

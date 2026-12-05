@@ -255,9 +255,22 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
   render_pass(pass, frame, passInfo);
   pass.End();
 
+  // With MSAA, depth reads (peeks and depth copies) use a single-sampled resolve of the depth.
+  wgpu::TextureView depthView = passInfo.copySourceDepthView;
+  uint32_t depthSamples = passInfo.msaaSamples;
+  const auto single_sampled_depth = [&] {
+    if (depthSamples > 1) {
+      if (auto resolved = tex_copy_conv::resolve_depth(cmd, passInfo.copySourceDepthView,
+                                                       passInfo.colorAttachments[SceneColorAttachmentIndex].size)) {
+        depthView = std::move(resolved);
+        depthSamples = 1;
+      }
+    }
+  };
   if (passInfo.captureDepthSnapshot) {
-    depth_peek::encode_frame_snapshot(cmd, passInfo.copySourceDepthView,
-        passInfo.colorAttachments[SceneColorAttachmentIndex].size, passInfo.msaaSamples);
+    single_sampled_depth();
+    depth_peek::encode_frame_snapshot(cmd, depthView, passInfo.colorAttachments[SceneColorAttachmentIndex].size,
+                                      depthSamples);
   }
 
   if (passInfo.resolveTarget) {
@@ -266,13 +279,16 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
     const bool needsScaling = dstSize.width != static_cast<uint32_t>(passInfo.resolveRect.width) ||
                               dstSize.height != static_cast<uint32_t>(passInfo.resolveRect.height);
     const bool isDepth = gx::is_depth_format(passInfo.resolveFormat);
-    if (isDepth && passInfo.msaaSamples > 1) {
-      Log.fatal("Depth tex copies from multisampled EFB targets are not supported");
+    if (isDepth) {
+      single_sampled_depth();
+      if (depthSamples > 1) {
+        Log.fatal("Depth tex copies from multisampled EFB targets are not supported");
+      }
     }
     const tex_copy_conv::ConvRequest convReq{
         .fmt = passInfo.resolveFormat,
         .srcFmt = passInfo.resolveSourceFormat,
-        .srcView = isDepth ? passInfo.copySourceDepthView : passInfo.copySourceView,
+        .srcView = isDepth ? depthView : passInfo.copySourceView,
         .uniformRange = passInfo.resolveUniformRange,
         .dst = passInfo.resolveTarget,
         // Filter taps must land on exact source rows.
