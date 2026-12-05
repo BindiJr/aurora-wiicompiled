@@ -145,6 +145,7 @@ void set_logical_scissor(const gfx::ClipRect& scissor) noexcept {
 void set_render_scissor(const gfx::ClipRect& scissor) noexcept { g_gxState.renderScissor = scissor; }
 namespace detail {
 std::atomic_uint32_t g_frameInterpolationFps{0};
+std::atomic_bool g_frameInterpolationRecording{false};
 }
 std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
     const FrameInterpolationDrawIdentity&, const Mat4x4<float>&, uint16_t,
@@ -161,11 +162,7 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept { return {}; }
 ShaderInfo build_shader_info(const ShaderConfig& config) noexcept { return {}; }
 gfx::Range build_uniform(const ShaderInfo& info) noexcept { return {.size = 1}; }
-// Zeros, sized for the projection read push_gx_draw makes from it (WiiCompiled 8-player fork).
-const uint8_t* last_built_uniform() noexcept {
-  static const std::array<uint8_t, 4096> zeros{};
-  return zeros.data();
-}
+gfx::Range build_uniform(const ShaderInfo& info, ByteBuffer& scratch) noexcept { return {.size = 1}; }
 void resolve_sampled_textures(const ShaderInfo& info) noexcept {}
 } // namespace aurora::gx
 
@@ -186,13 +183,6 @@ static Range push_test_data(std::vector<uint8_t>& target, const uint8_t* data, s
 }
 Range push_uniform(const uint8_t* data, size_t length) { return push_test_data(testing::uniformData, data, length); }
 Range push_storage(const uint8_t* data, size_t length) { return push_test_data(testing::storageData, data, length); }
-const uint8_t* uniform_data(const Range& range) noexcept {
-  if (range.offset > testing::uniformData.size() || range.size > testing::uniformData.size() - range.offset) {
-    return nullptr;
-  }
-  return testing::uniformData.data() + range.offset;
-}
-const uint8_t* vertex_data(const Range&) noexcept { return nullptr; }
 
 Vec2<uint32_t> get_render_target_size() noexcept { return {640, 480}; }
 void set_viewport(const Viewport& viewport) noexcept {}

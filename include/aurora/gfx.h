@@ -44,9 +44,31 @@ typedef struct {
   double effectiveFramesPerSecond;
 } AuroraPresentTiming;
 
+typedef struct {
+  // steady_clock time of the present, in nanoseconds.
+  uint64_t presentedAtNanos;
+  // Time since the previous present.
+  float intervalMs;
+  // How long acquiring and presenting the surface blocked (display queue full or GPU behind).
+  float waitMs;
+  // Present time minus its scheduled deadline (0 when it had none); positive means late.
+  float lateMs;
+  // Deadline minus the time all its GPU work was submitted; negative means it was ready too late.
+  float slackMs;
+  // How far past the deadline the pacing wait woke up.
+  float wakeLateMs;
+  // Showed an interpolated slot rather than the native frame.
+  uint8_t interpolated;
+  uint8_t duplicated;
+} AuroraPresentSample;
+
 const AuroraStats* aurora_get_stats();
 float aurora_get_fps();
 void aurora_get_present_timing(AuroraPresentTiming* timing);
+// Copies up to `capacity` of the most recent presents, oldest first; returns how many were copied.
+uint32_t aurora_get_present_history(AuroraPresentSample* samples, uint32_t capacity);
+// Interpolated slots dropped (late or refused by the display pacer) since startup.
+uint64_t aurora_get_skipped_interpolation_slots();
 
 // Interpolation health: the per-frame fields describe the last frame, the counters accumulate
 // since it was configured.
@@ -57,6 +79,14 @@ typedef struct {
   uint32_t candidates;
   uint32_t matchable;
   uint32_t matches;
+  // Matched transforms the motion gate rejected; their draws repeat the end pose in every slot.
+  uint32_t frozen;
+  // Of those: moved past the teleport distance even after removing camera rotation, or turned more
+  // than 90 degrees in one frame. The rest had malformed matrices (non-finite, or collapsed to a point).
+  uint32_t frozenMoved;
+  uint32_t frozenTurned;
+  // Matched transforms interpolated along the camera-rotation arc.
+  uint32_t rotationCompensated;
   uint32_t eligible;
   uint32_t replaySafe;
   uint64_t framesSealed;
@@ -69,7 +99,7 @@ typedef struct {
 void aurora_get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics* diagnostics);
 
 // Generates transform-interpolated perspective frames between consecutive 60 Hz logical frames.
-// Supported targets are 0 (off), 120, 180 and 240. Guest simulation and VI timing are unchanged.
+// Supported targets are 0 (off), 120, 180, 240, 300 and 360. Guest simulation and VI timing are unchanged.
 void aurora_set_frame_interpolation_fps(uint32_t targetFps);
 uint32_t aurora_get_frame_interpolation_fps();
 // The guest's frame rate: 60 (default) or 30. At 30, a target of 60 inserts one frame between

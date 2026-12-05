@@ -6,7 +6,8 @@
 namespace aurora::gx {
 struct DrawData {
   gfx::PipelineRef pipeline;
-  GXBindGroups bindGroups;
+  // Resolved at record time so encoding skips the bind group cache lookup; null keeps the bound group.
+  WGPUBindGroup textureBindGroup;
   gfx::Range vertRange;
   gfx::Range idxRange;
   gfx::Range uniformRange;
@@ -46,6 +47,9 @@ struct PipelineOptions {
 
 gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::RenderTargetLayout& layout);
 void render(const DrawData& data, const wgpu::RenderPassEncoder& pass);
+// Forgets the pass state render() skips re-setting. Call at pass boundaries and after any other code
+// changed the pass state.
+void reset_encode_state() noexcept;
 
 void queue_surface(const u8* dlStart, uint32_t dlSize, bool bigEndian) noexcept;
 } // namespace aurora::gx

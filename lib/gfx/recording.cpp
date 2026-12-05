@@ -54,6 +54,7 @@ struct FrameRecorder {
   webgpu::TextureWithSampler offscreenDepth;
   Viewport cachedViewport;
   ClipRect cachedScissor;
+  RenderTargetLayout cachedLayout;
   bool suppressRenderWorker = false;
   bool normalRequested = false;
 #ifdef AURORA_GFX_DEBUG_GROUPS
@@ -971,7 +972,13 @@ bool has_normal_attachment() noexcept {
 
 RenderTargetLayout get_render_target_layout() noexcept {
   CHECK(g_recorder.currentRenderPass != UINT32_MAX, "get_render_target_layout called outside of a frame");
-  return current_render_passes()[g_recorder.currentRenderPass].target_layout();
+  // Draws query this per draw, so keep the hashed key while the targets stay the same.
+  auto layout = current_render_passes()[g_recorder.currentRenderPass].unkeyed_target_layout();
+  if (g_recorder.cachedLayout.key == 0 || !same_render_targets(layout, g_recorder.cachedLayout)) {
+    finalize_render_target_layout(layout);
+    g_recorder.cachedLayout = layout;
+  }
+  return g_recorder.cachedLayout;
 }
 
 bool push_custom_draw(DrawTypeId type, const void* payload, size_t payloadSize) {
@@ -1299,12 +1306,6 @@ bool uniform_space_available(size_t length, size_t count, size_t reserve) noexce
   const size_t needed = count * AURORA_ALIGN(length, alignment) + alignment + reserve;
   return uniforms.size() + needed <= uniforms.capacity();
 }
-
-const uint8_t* uniform_data(const Range& range) noexcept {
-  return current_frame_packet().uniforms.data() + range.offset;
-}
-
-const uint8_t* vertex_data(const Range& range) noexcept { return current_frame_packet().verts.data() + range.offset; }
 
 Range push_storage(const uint8_t* data, size_t length) {
   ZoneScoped;

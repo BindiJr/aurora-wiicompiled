@@ -703,9 +703,9 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
       .entryCount = textureEntries.size(),
       .entries = textureEntries.data(),
   };
-  return {
-      .textureBindGroup = gfx::bind_group_ref(textureBindGroupDescriptor),
-  };
+  GXBindGroups bindGroups;
+  bindGroups.textureBindGroup = gfx::bind_group_ref(textureBindGroupDescriptor, &bindGroups.textureBindGroupHandle);
+  return bindGroups;
 }
 
 void initialize() noexcept {

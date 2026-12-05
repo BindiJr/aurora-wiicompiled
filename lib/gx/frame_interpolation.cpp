@@ -1,6 +1,7 @@
 #include "frame_interpolation.hpp"
 
 #include "../internal.hpp"
+#include "aurora/aurora.h"
 #include "aurora/gfx.h"
 #include "../gfx/recording.hpp"
 
@@ -27,6 +28,7 @@
 namespace aurora::gx {
 namespace detail {
 std::atomic_uint32_t g_frameInterpolationFps{0};
+std::atomic_bool g_frameInterpolationRecording{false};
 } // namespace detail
 
 thread_local int g_interpolationEncodeSlot = -1;
@@ -39,6 +41,12 @@ static Module Log("aurora::gx::interp");
 std::atomic_uint32_t s_diagCandidates{0};
 std::atomic_uint32_t s_diagMatchable{0};
 std::atomic_uint32_t s_diagMatches{0};
+// Matched draws whose pair the motion gate rejected, so every slot repeats their end pose.
+std::atomic_uint32_t s_diagFrozen{0};
+std::atomic_uint32_t s_diagFrozenMoved{0};
+std::atomic_uint32_t s_diagFrozenTurned{0};
+// Matched draws interpolated along the camera-rotation arc.
+std::atomic_uint32_t s_diagArc{0};
 std::atomic_bool s_diagEligible{false};
 std::atomic_bool s_diagReplaySafe{true};
 std::atomic_uint64_t s_diagFramesSealed{0};
@@ -178,11 +186,8 @@ struct Quaternion {
 
 struct PendingUniformInterpolation {
   size_t currentTransformIndex = 0;
-  // Offset of the draw's source block in s_sourceUniforms (ordinary memory; the block in the
-  // mapped staging buffer is slow to read back). Resolved at seal time: the arena may grow.
-  size_t sourceUniformOffset = 0;
+  // A copy of the draw's uniform block, staged when the draw was recorded.
   uint8_t* uniformData = nullptr;
-  size_t uniformSize = 0;
   size_t projectionOffset = 0;
   size_t positionOffset = 0;
   size_t normalOffset = 0;
@@ -194,8 +199,6 @@ struct PendingUniformInterpolation {
 
 std::vector<FrameTransformEntry> s_previousFrameTransforms;
 std::vector<FrameTransformEntry> s_currentFrameTransforms;
-// This frame's source uniform blocks for the staged interpolation tasks, one copy per draw.
-std::vector<uint8_t> s_sourceUniforms;
 std::unordered_map<HashType, std::vector<size_t>> s_previousTransformIndices;
 std::unordered_map<HashType, std::vector<size_t>> s_currentTransformIndices;
 std::unordered_map<HashType, std::vector<size_t>> s_previousStableTransformIndices;
@@ -420,6 +423,108 @@ std::array<std::array<float, 3>, 3> rotation_from_quaternion(const Quaternion& q
   }};
 }
 
+using Rotation3 = std::array<std::array<float, 3>, 3>;
+
+// Translation change left over once the rotation change between two transforms is taken out:
+// residual = t_cur - (R_cur * R_prev^T) * t_prev. Model-view matrices bake in the camera, so a
+// static object far from a turning camera sweeps a long way in view space (distance times the turn
+// angle) while its residual is only the camera's own movement. `delta` receives R_cur * R_prev^T.
+float rotation_compensated_residual(const Rotation3& previousRotation, const Rotation3& currentRotation,
+                                    const std::array<float, 3>& previousTranslation,
+                                    const std::array<float, 3>& currentTranslation, Quaternion& delta,
+                                    std::array<float, 3>& residual) noexcept {
+  Rotation3 deltaRotation{};
+  for (size_t row = 0; row < 3; ++row) {
+    for (size_t column = 0; column < 3; ++column) {
+      deltaRotation[row][column] = currentRotation[row][0] * previousRotation[column][0] +
+                                   currentRotation[row][1] * previousRotation[column][1] +
+                                   currentRotation[row][2] * previousRotation[column][2];
+    }
+  }
+  // decompose_affine flips each side's first column independently for a mirrored matrix, so a
+  // handedness change between frames leaves an improper delta with no meaningful rotation.
+  const float determinant = dot3(deltaRotation[0], cross3(deltaRotation[1], deltaRotation[2]));
+  if (!std::isfinite(determinant) || determinant <= 0.0f) {
+    return std::numeric_limits<float>::infinity();
+  }
+  delta = quaternion_from_rotation(deltaRotation);
+  const float length = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z + delta.w * delta.w);
+  if (!std::isfinite(length) || length < kMinimumScale) {
+    return std::numeric_limits<float>::infinity();
+  }
+  const float sign = delta.w < 0.0f ? -1.0f : 1.0f;
+  delta = {delta.x * sign / length, delta.y * sign / length, delta.z * sign / length, delta.w * sign / length};
+  // Measure the residual with the normalized rotation the arc evaluation uses, not the slightly
+  // non-orthogonal matrix, so the arc lands exactly on the current translation at weight 1.
+  const Rotation3 rotation = rotation_from_quaternion(delta);
+  float squared = 0.0f;
+  for (size_t row = 0; row < 3; ++row) {
+    const float rotated = rotation[row][0] * previousTranslation[0] + rotation[row][1] * previousTranslation[1] +
+                          rotation[row][2] * previousTranslation[2];
+    residual[row] = currentTranslation[row] - rotated;
+    squared += residual[row] * residual[row];
+  }
+  return squared;
+}
+
+// The plain gate on the translation change. Draw matching keeps using it: candidates are ranked by
+// raw distance, so letting a camera sweep through there could pair the wrong identical instance.
+bool within_raw_motion_gate(const Mat3x4<float>& previous, const Mat3x4<float>& current) noexcept {
+  const float dx = current.m0.w() - previous.m0.w();
+  const float dy = current.m1.w() - previous.m1.w();
+  const float dz = current.m2.w() - previous.m2.w();
+  return dx * dx + dy * dy + dz * dz <= kMaximumTranslationPerFrame * kMaximumTranslationPerFrame;
+}
+
+// At least two axes keep a usable scale: a flattened matrix (a shadow projected onto the ground)
+// still blends sensibly, while one collapsed to a point (an object hidden by zero scale) must snap.
+bool blendable_degenerate(const Mat3x4<float>& matrix) noexcept {
+  const std::array<Vec4<float>, 3> rows{matrix.m0, matrix.m1, matrix.m2};
+  int usable = 0;
+  for (size_t column = 0; column < 3; ++column) {
+    const float x = rows[0][column];
+    const float y = rows[1][column];
+    const float z = rows[2][column];
+    const float scale = std::sqrt(x * x + y * y + z * z);
+    usable += std::isfinite(scale) && scale >= kMinimumScale ? 1 : 0;
+  }
+  return usable >= 2;
+}
+
+// The teleport gate: a pair is interpolable when either its raw translation change or its
+// rotation-compensated one stays under kMaximumTranslationPerFrame. Without the compensation, every
+// distant object froze into duplicate frames whenever the camera turned quickly.
+bool within_motion_gate(const Mat3x4<float>& previous, const Mat3x4<float>& current) noexcept {
+  constexpr float Gate = kMaximumTranslationPerFrame * kMaximumTranslationPerFrame;
+  const float dx = current.m0.w() - previous.m0.w();
+  const float dy = current.m1.w() - previous.m1.w();
+  const float dz = current.m2.w() - previous.m2.w();
+  const float raw = dx * dx + dy * dy + dz * dz;
+  if (raw <= Gate) {
+    return true;
+  }
+  if (!std::isfinite(raw)) {
+    return false;
+  }
+  Rotation3 previousRotation{};
+  Rotation3 currentRotation{};
+  std::array<float, 3> previousScale{};
+  std::array<float, 3> currentScale{};
+  std::array<float, 3> previousTranslation{};
+  std::array<float, 3> currentTranslation{};
+  Quaternion previousQuaternion{};
+  Quaternion currentQuaternion{};
+  if (!decompose_affine(previous, previousRotation, previousScale, previousTranslation, previousQuaternion) ||
+      !decompose_affine(current, currentRotation, currentScale, currentTranslation, currentQuaternion)) {
+    return false;
+  }
+  Quaternion delta{};
+  std::array<float, 3> residual{};
+  const float compensated = rotation_compensated_residual(previousRotation, currentRotation, previousTranslation,
+                                                          currentTranslation, delta, residual);
+  return compensated <= Gate;
+}
+
 struct PreparedAffinePair {
   Mat3x4<float> previous{};
   Mat3x4<float> current{};
@@ -429,10 +534,19 @@ struct PreparedAffinePair {
   std::array<float, 3> currentTranslation{};
   Quaternion previousQuaternion{};
   Quaternion currentQuaternion{};
+  // Translation follows the rotation change (an arc around the camera) plus a linear residual,
+  // used when that explains the motion better than a straight line (see rotation_compensated_residual).
+  Quaternion deltaQuaternion{};
+  std::array<float, 3> residual{};
+  bool arc = false;
   bool linear = false;
   bool identical = false;
   bool valid = false;
+  // Why an invalid pair was rejected (diagnostics only).
+  enum class Reject : uint8_t { None, Moved, Turned, Malformed } reject = Reject::None;
 };
+
+PreparedAffinePair prepare_indexed_pair(const Mat3x4<float>& previous, const Mat3x4<float>& current) noexcept;
 
 struct PreparedTransformInterpolation {
   size_t nonIndexedPairOffset = kNoPreparedPair;
@@ -462,6 +576,13 @@ PreparedAffinePair prepare_affine_pair(const Mat3x4<float>& previous,
                         pair.previousTranslation, pair.previousQuaternion) ||
       !decompose_affine(current, currentRotation, pair.currentScale,
                         pair.currentTranslation, pair.currentQuaternion)) {
+    // Sheared or flattened matrices (projected shadows, squashed effects) have no rigid
+    // decomposition. Blend their coefficients like palette matrices instead of freezing them, but
+    // let a matrix collapsed to a point (hidden) snap rather than shrink and drift across slots.
+    if (blendable_degenerate(previous) && blendable_degenerate(current)) {
+      return prepare_indexed_pair(previous, current);
+    }
+    pair.reject = PreparedAffinePair::Reject::Malformed;
     return pair;
   }
 
@@ -470,8 +591,25 @@ PreparedAffinePair prepare_affine_pair(const Mat3x4<float>& previous,
     const float delta = pair.currentTranslation[i] - pair.previousTranslation[i];
     translationDeltaSquared += delta * delta;
   }
-  if (!std::isfinite(translationDeltaSquared) ||
-      translationDeltaSquared > kMaximumTranslationPerFrame * kMaximumTranslationPerFrame) {
+  if (!std::isfinite(translationDeltaSquared)) {
+    pair.reject = PreparedAffinePair::Reject::Malformed;
+    return pair;
+  }
+  // Pick whichever motion model explains the change better: a straight line, or the rotation
+  // change carrying the translation around the camera plus a small residual. A turning camera makes
+  // the second one fit static scenery almost exactly; an object spinning in place keeps the first.
+  const float residualSquared =
+      rotation_compensated_residual(previousRotation, currentRotation, pair.previousTranslation,
+                                    pair.currentTranslation, pair.deltaQuaternion, pair.residual);
+  constexpr float Gate = kMaximumTranslationPerFrame * kMaximumTranslationPerFrame;
+  if (std::isfinite(residualSquared) && residualSquared < translationDeltaSquared) {
+    if (residualSquared > Gate) {
+      pair.reject = PreparedAffinePair::Reject::Moved;
+      return pair;
+    }
+    pair.arc = true;
+  } else if (translationDeltaSquared > Gate) {
+    pair.reject = PreparedAffinePair::Reject::Moved;
     return pair;
   }
 
@@ -487,6 +625,7 @@ PreparedAffinePair prepare_affine_pair(const Mat3x4<float>& previous,
     quaternionDot = -quaternionDot;
   }
   if (!std::isfinite(quaternionDot) || quaternionDot < kMinimumQuaternionDot) {
+    pair.reject = PreparedAffinePair::Reject::Turned;
     return pair;
   }
   pair.valid = true;
@@ -514,17 +653,14 @@ PreparedAffinePair prepare_indexed_pair(const Mat3x4<float>& previous,
     for (size_t column = 0; column < 4; ++column) {
       if (!std::isfinite(previousRows[row][column]) ||
           !std::isfinite(currentRows[row][column])) {
+        pair.reject = PreparedAffinePair::Reject::Malformed;
         return pair;
       }
     }
   }
 
-  const float dx = current.m0.w() - previous.m0.w();
-  const float dy = current.m1.w() - previous.m1.w();
-  const float dz = current.m2.w() - previous.m2.w();
-  const float translationDeltaSquared = dx * dx + dy * dy + dz * dz;
-  if (!(translationDeltaSquared <=
-        kMaximumTranslationPerFrame * kMaximumTranslationPerFrame)) {
+  if (!within_motion_gate(previous, current)) {
+    pair.reject = PreparedAffinePair::Reject::Moved;
     return pair;
   }
   pair.valid = true;
@@ -586,6 +722,31 @@ bool evaluate_affine_pair(const PreparedAffinePair& pair, float weight,
     interpolatedTranslation[i] =
         pair.previousTranslation[i] +
         (pair.currentTranslation[i] - pair.previousTranslation[i]) * weight;
+  }
+  if (pair.arc) {
+    // Carry the previous translation through the same fraction of the rotation change, then add
+    // the matching fraction of the residual; at weight 1 this lands exactly on the current one.
+    Quaternion partial{
+        pair.deltaQuaternion.x * weight,
+        pair.deltaQuaternion.y * weight,
+        pair.deltaQuaternion.z * weight,
+        (1.0f - weight) + pair.deltaQuaternion.w * weight,
+    };
+    const float partialLength =
+        std::sqrt(partial.x * partial.x + partial.y * partial.y + partial.z * partial.z + partial.w * partial.w);
+    if (std::isfinite(partialLength) && partialLength >= kMinimumScale) {
+      partial.x /= partialLength;
+      partial.y /= partialLength;
+      partial.z /= partialLength;
+      partial.w /= partialLength;
+      const auto partialRotation = rotation_from_quaternion(partial);
+      for (size_t i = 0; i < 3; ++i) {
+        interpolatedTranslation[i] = partialRotation[i][0] * pair.previousTranslation[0] +
+                                     partialRotation[i][1] * pair.previousTranslation[1] +
+                                     partialRotation[i][2] * pair.previousTranslation[2] +
+                                     pair.residual[i] * weight;
+      }
+    }
   }
   // Column scale mirrors decompose_affine: the reconstruction is R*S, with
   // each scale component applied down its column.
@@ -666,16 +827,6 @@ float transform_match_distance_squared(const Mat3x4<float>& previous,
 }
 
 namespace {
-// Translation-only delta, matching the kMaximumTranslationPerFrame gate. Non-finite
-// inputs propagate NaN; callers compare with `<=` so NaN fails the gate.
-float translation_delta_squared(const Mat3x4<float>& previous,
-                                const Mat3x4<float>& current) noexcept {
-  const float dx = current.m0.w() - previous.m0.w();
-  const float dy = current.m1.w() - previous.m1.w();
-  const float dz = current.m2.w() - previous.m2.w();
-  return dx * dx + dy * dy + dz * dz;
-}
-
 // 2*current - previous. Not a valid rigid transform, but it is only a matching
 // reference and its one-frame error stays far below instance spacing.
 Mat3x4<float> extrapolate_transform(const Mat3x4<float>& previous,
@@ -762,7 +913,8 @@ void apply_frame_interpolation_rates() noexcept {
 
 void set_frame_interpolation_fps(uint32_t targetFps) noexcept {
   // 60 only does something while the source runs at 30 (see s_sourceFps).
-  if (targetFps != 60 && targetFps != 120 && targetFps != 180 && targetFps != 240) {
+  if (targetFps != 60 && targetFps != 120 && targetFps != 180 && targetFps != 240 && targetFps != 300 &&
+      targetFps != 360) {
     targetFps = 0;
   }
   s_configuredInterpolationFps.store(targetFps, std::memory_order_release);
@@ -835,11 +987,16 @@ void begin_frame_interpolation() noexcept {
     recycle_transform_entries(s_previousFrameTransforms);
     s_previousInterpolationFps = targetFps;
   }
+  // The presenter drops every slot on a display no faster than the native frame rate, so such
+  // frames skip matching and staging altogether.
+  const bool recording = targetFps != 0 && aurora_display_shows_interpolation();
+  detail::g_frameInterpolationRecording.store(recording, std::memory_order_release);
   // Latch the slot count for the frame starting here; see s_activeInterpolationSamples
   // for why it cannot move again until the seal.
   s_activeInterpolationSamples.store(
-      std::min(s_interpolationSampleTarget.load(std::memory_order_acquire),
-               maximum_interpolation_samples()),
+      recording ? std::min(s_interpolationSampleTarget.load(std::memory_order_acquire),
+                           maximum_interpolation_samples())
+                : 0,
       std::memory_order_release);
   // Normally empty (finalize swapped and recycled); an aborted frame can leave
   // entries behind, whose matrix blocks go back to the pool here.
@@ -856,7 +1013,6 @@ void begin_frame_interpolation() noexcept {
   clear_index_map_keep_nodes(s_currentTransformIndices, s_previousFrameTransforms.size());
   clear_index_map_keep_nodes(s_currentStableTransformIndices, s_previousFrameTransforms.size());
   s_pendingUniformInterpolations.clear();
-  s_sourceUniforms.clear();
   s_perspectiveCandidates = 0;
   s_perspectiveMatchable = 0;
   s_perspectiveMatches = 0;
@@ -970,9 +1126,7 @@ void finalize_frame_interpolation() noexcept {
         const auto& previousEntry = s_previousFrameTransforms[previousIndex];
         const auto& currentSnapshot = s_currentFrameTransforms[currentIndex].transform;
         if (!previousEntry.transform.indexedMatrices && !currentSnapshot.indexedMatrices &&
-            !(translation_delta_squared(previousEntry.transform.position,
-                                        currentSnapshot.position) <=
-              kMaximumTranslationPerFrame * kMaximumTranslationPerFrame)) {
+            !within_raw_motion_gate(previousEntry.transform.position, currentSnapshot.position)) {
           return;
         }
         const float distance = snapshot_match_distance_squared(previousEntry, currentSnapshot);
@@ -999,9 +1153,7 @@ void finalize_frame_interpolation() noexcept {
           const auto& currentEntry = s_currentFrameTransforms[groupCurrentIndices[i]];
           if (!previousEntry.transform.indexedMatrices &&
               !currentEntry.transform.indexedMatrices &&
-              !(translation_delta_squared(previousEntry.transform.position,
-                                          currentEntry.transform.position) <=
-                kMaximumTranslationPerFrame * kMaximumTranslationPerFrame)) {
+              !within_raw_motion_gate(previousEntry.transform.position, currentEntry.transform.position)) {
             continue;
           }
           currentToPrevious[groupCurrentIndices[i]] = groupPreviousIndices[i];
@@ -1120,7 +1272,7 @@ void finalize_frame_interpolation() noexcept {
       [](size_t previousIndex) { return previousIndex != SIZE_MAX; }));
   // Interpolation never pauses on match quality: an unmatched draw just renders its
   // end-frame state, while a ratio gate flapped the whole output cadence instead.
-  const bool eligible = frame_interpolation_fps() != 0;
+  const bool eligible = frame_interpolation_active();
 
   // Overlay observability: the live match ratio, and how often the scene sits in
   // low-match territory where inserted slots mostly duplicate draws.
@@ -1146,8 +1298,6 @@ void finalize_frame_interpolation() noexcept {
 
   // Only ordinary one-matrix draws use motion prediction. Indexed draws keep the slot
   // identity encoded by PNMTXIDX and are prepared as one coherent draw below.
-  constexpr float kMaximumPredictionSeedDeltaSquared =
-      kMaximumTranslationPerFrame * kMaximumTranslationPerFrame;
   for (size_t currentIndex = 0; currentIndex < currentToPrevious.size(); ++currentIndex) {
     const size_t previousIndex = currentToPrevious[currentIndex];
     if (previousIndex == SIZE_MAX) {
@@ -1159,16 +1309,21 @@ void finalize_frame_interpolation() noexcept {
       continue;
     }
     // Seed the next frame's matching with a constant-velocity reference, but never from
-    // a pair the interpolator would reject as a teleport (`<=` so NaN fails too).
-    if (translation_delta_squared(previousEntry.transform.position,
-                                  currentEntry.transform.position) <=
-        kMaximumPredictionSeedDeltaSquared) {
+    // a pair past the raw gate: extrapolating a camera-turn sweep misplaces the reference as soon as
+    // the turn eases (NaN fails the gate too).
+    if (within_raw_motion_gate(previousEntry.transform.position, currentEntry.transform.position)) {
       currentEntry.predictedPosition = extrapolate_transform(previousEntry.transform.position,
                                                              currentEntry.transform.position);
       currentEntry.hasPrediction = true;
     }
   }
 
+  if (!eligible) {
+    s_diagFrozen.store(0, std::memory_order_relaxed);
+    s_diagFrozenMoved.store(0, std::memory_order_relaxed);
+    s_diagFrozenTurned.store(0, std::memory_order_relaxed);
+    s_diagArc.store(0, std::memory_order_relaxed);
+  }
   if (eligible) {
     // Prepare each matched pair once: every sample of a draw shares the same
     // previous/current matrices. A flat vector keeps the sample tasks parallel.
@@ -1177,6 +1332,10 @@ void finalize_frame_interpolation() noexcept {
     std::vector<PreparedAffinePair> preparedPairs;
     preparedPairs.reserve(s_pendingUniformInterpolations.size() * 2);
 
+    uint32_t frozenPairs = 0;
+    uint32_t frozenMoved = 0;
+    uint32_t frozenTurned = 0;
+    uint32_t arcPairs = 0;
     const auto appendPreparedPair = [&](const Mat3x4<float>& previousPosition,
                                         const Mat3x4<float>& currentPosition,
                                         const Mat3x4<float>& previousNormal,
@@ -1185,6 +1344,11 @@ void finalize_frame_interpolation() noexcept {
       const size_t pairOffset = preparedPairs.size();
       preparedPairs.push_back(indexed ? prepare_indexed_pair(previousPosition, currentPosition)
                                       : prepare_affine_pair(previousPosition, currentPosition));
+      const auto& positionPair = preparedPairs.back();
+      frozenPairs += positionPair.valid ? 0u : 1u;
+      frozenMoved += positionPair.reject == PreparedAffinePair::Reject::Moved ? 1u : 0u;
+      frozenTurned += positionPair.reject == PreparedAffinePair::Reject::Turned ? 1u : 0u;
+      arcPairs += positionPair.valid && positionPair.arc ? 1u : 0u;
       preparedPairs.push_back(indexed ? prepare_indexed_pair(previousNormal, currentNormal)
                                       : prepare_affine_pair(previousNormal, currentNormal));
       return pairOffset;
@@ -1342,6 +1506,10 @@ void finalize_frame_interpolation() noexcept {
             previous.position, current.position, previous.normal, current.normal, false);
       }
     }
+    s_diagFrozen.store(frozenPairs, std::memory_order_relaxed);
+    s_diagFrozenMoved.store(frozenMoved, std::memory_order_relaxed);
+    s_diagFrozenTurned.store(frozenTurned, std::memory_order_relaxed);
+    s_diagArc.store(arcPairs, std::memory_order_relaxed);
 
     const auto interpolatePendingUniform = [&](const auto& task) {
       if (task.currentTransformIndex >= s_currentFrameTransforms.size()) {
@@ -1349,7 +1517,6 @@ void finalize_frame_interpolation() noexcept {
       }
 
       const auto& current = s_currentFrameTransforms[task.currentTransformIndex].transform;
-      std::memcpy(task.uniformData, s_sourceUniforms.data() + task.sourceUniformOffset, task.uniformSize);
       const auto& prepared = preparedTransforms[task.currentTransformIndex];
       if (task.indexedMatrices && !prepared.indexedValid) {
         return;
@@ -1422,6 +1589,10 @@ void get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics& di
   diagnostics.candidates = s_diagCandidates.load(std::memory_order_relaxed);
   diagnostics.matchable = s_diagMatchable.load(std::memory_order_relaxed);
   diagnostics.matches = s_diagMatches.load(std::memory_order_relaxed);
+  diagnostics.frozen = s_diagFrozen.load(std::memory_order_relaxed);
+  diagnostics.frozenMoved = s_diagFrozenMoved.load(std::memory_order_relaxed);
+  diagnostics.frozenTurned = s_diagFrozenTurned.load(std::memory_order_relaxed);
+  diagnostics.rotationCompensated = s_diagArc.load(std::memory_order_relaxed);
   diagnostics.eligible = s_diagEligible.load(std::memory_order_relaxed) ? 1 : 0;
   diagnostics.replaySafe = s_diagReplaySafe.load(std::memory_order_relaxed) ? 1 : 0;
   diagnostics.framesSealed = s_diagFramesSealed.load(std::memory_order_relaxed);
@@ -1557,18 +1728,13 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
   const uint32_t sampleCount = s_activeInterpolationSamples.load(std::memory_order_acquire);
   if (frame_interpolation_replay_safe() && stageInterpolation &&
       gfx::uniform_space_available(uniformLayout.uniformSize, sampleCount, UniformReserve)) {
-    const size_t sourceUniformOffset = s_sourceUniforms.size();
-    if (sampleCount != 0) {
-      s_sourceUniforms.insert(s_sourceUniforms.end(), uniformLayout.sourceUniformData,
-                              uniformLayout.sourceUniformData + uniformLayout.uniformSize);
-    }
     for (uint32_t sample = 0; sample < sampleCount; ++sample) {
       auto [interpolatedBuffer, interpolatedRange] = gfx::map_uniform(uniformLayout.uniformSize);
+      // Seeded now, from memory that is cheap to read; the seal only rewrites the transforms.
+      std::memcpy(interpolatedBuffer.data(), uniformLayout.sourceUniformData, uniformLayout.uniformSize);
       s_pendingUniformInterpolations.push_back({
           .currentTransformIndex = currentTransformIndex,
-          .sourceUniformOffset = sourceUniformOffset,
           .uniformData = interpolatedBuffer.data(),
-          .uniformSize = uniformLayout.uniformSize,
           .projectionOffset = uniformLayout.projectionOffset,
           .positionOffset = uniformLayout.positionOffset,
           .normalOffset = uniformLayout.normalOffset,

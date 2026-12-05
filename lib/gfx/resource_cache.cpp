@@ -81,18 +81,23 @@ void shutdown_resource_cache() {
 
 } // namespace detail
 
-BindGroupRef bind_group_ref(const WGPUBindGroupDescriptor& descriptor) {
+BindGroupRef bind_group_ref(const WGPUBindGroupDescriptor& descriptor, WGPUBindGroup* outHandle) {
   const auto id = xxh3_hash(descriptor);
   std::lock_guard lock{g_bindGroupCacheMutex};
-  const auto it = g_cachedBindGroups.find(id);
+  auto it = g_cachedBindGroups.find(id);
   if (it == g_cachedBindGroups.end()) {
     auto bindGroup = wgpu::BindGroup::Acquire(wgpuDeviceCreateBindGroup(webgpu::g_device.Get(), &descriptor));
-    g_cachedBindGroups.emplace(id, CachedBindGroup{
-                                       .bindGroup = std::move(bindGroup),
-                                       .lastUsedFrame = current_frame(),
-                                   });
+    it = g_cachedBindGroups
+             .emplace(id, CachedBindGroup{
+                              .bindGroup = std::move(bindGroup),
+                              .lastUsedFrame = current_frame(),
+                          })
+             .first;
   } else {
     it->second.lastUsedFrame = current_frame();
+  }
+  if (outHandle != nullptr) {
+    *outHandle = it->second.bindGroup.Get();
   }
   return id;
 }

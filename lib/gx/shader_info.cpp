@@ -416,8 +416,6 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
 }
 
 static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
-  buf.reserve_extra(info.uniformSize);
-
   buf.append<f32>(g_gxState.renderViewport.width);
   buf.append<f32>(g_gxState.renderViewport.height);
   buf.append<f32>(g_gxState.logicalViewport.width);
@@ -546,18 +544,24 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
   }
 }
 
-namespace {
-// The last block build_uniform made, in ordinary memory. The pushed copy lives in the mapped
-// staging buffer, which is write-combined on most backends: reading it back is very slow.
-ByteBuffer s_lastUniform;
-} // namespace
-
 gfx::Range build_uniform(const ShaderInfo& info) noexcept {
   ZoneScoped;
-  s_lastUniform.clear();
-  fill_uniform(s_lastUniform, info);
-  return gfx::push_uniform(s_lastUniform.data(), s_lastUniform.size());
+  // Fill the frame's uniform staging directly; uniformSize bounds what fill_uniform writes.
+  auto [mapped, range] = gfx::map_uniform(info.uniformSize);
+  if (mapped.empty()) {
+    return {};
+  }
+  ByteBuffer buf{mapped.data(), mapped.size()};
+  fill_uniform(buf, info);
+  range.size = static_cast<uint32_t>(buf.size());
+  return range;
 }
 
-const uint8_t* last_built_uniform() noexcept { return s_lastUniform.data(); }
+gfx::Range build_uniform(const ShaderInfo& info, ByteBuffer& scratch) noexcept {
+  ZoneScoped;
+  scratch.clear();
+  scratch.reserve_extra(info.uniformSize);
+  fill_uniform(scratch, info);
+  return gfx::push_uniform(scratch.data(), scratch.size());
+}
 } // namespace aurora::gx

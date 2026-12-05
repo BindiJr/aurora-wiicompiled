@@ -4,7 +4,8 @@
 
 namespace aurora::gfx {
 
-BindGroupRef bind_group_ref(const WGPUBindGroupDescriptor& descriptor);
+// outHandle receives the cached bind group, which stays alive while frames recorded with it are in flight.
+BindGroupRef bind_group_ref(const WGPUBindGroupDescriptor& descriptor, WGPUBindGroup* outHandle = nullptr);
 wgpu::BindGroup find_bind_group(BindGroupRef id);
 wgpu::Sampler sampler_ref(const wgpu::SamplerDescriptor& descriptor);
 

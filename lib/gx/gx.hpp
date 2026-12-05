@@ -552,6 +552,8 @@ struct PipelineOptions;
 
 struct GXBindGroups {
   gfx::BindGroupRef textureBindGroup;
+  // Cached by the bind group cache for as long as the frames recorded with it are in flight.
+  WGPUBindGroup textureBindGroupHandle = nullptr;
 };
 // Output info from shader generation
 struct ShaderInfo {

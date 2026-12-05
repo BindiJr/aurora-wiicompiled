@@ -7,8 +7,13 @@
 
 namespace aurora::gfx::presentation {
 // Records a successful surface present. `duplicated` marks a present that repeated the previous
-// image instead of showing new motion.
-void record_present(bool duplicated) noexcept;
+// image instead of showing new motion, `interpolated` one that showed an interpolated slot rather
+// than the native frame, and `waitNanos` how long acquiring and presenting the surface blocked.
+void record_present(bool duplicated, bool interpolated = false, uint64_t waitNanos = 0, uint64_t deadlineNanos = 0,
+                    uint64_t readyNanos = 0, uint64_t wakeNanos = 0, uint64_t presentCallNanos = 0) noexcept;
+// Counts an interpolated slot that was dropped instead of presented.
+void record_skipped_slot() noexcept;
+uint32_t copy_present_history(AuroraPresentSample* samples, uint32_t capacity) noexcept;
 AuroraPresentTiming snapshot_timing() noexcept;
 
 struct Schedule {
@@ -17,6 +22,14 @@ struct Schedule {
 };
 // Schedule set by the producer for the frame currently being ended.
 Schedule present_schedule() noexcept;
+
+// A frame presented without interpolated slots goes out at a steady offset after the retrace that
+// started it instead of the moment it is ready, so production-time variance does not become present
+// jitter. The offset follows the slowest recent ready time. Render worker only; 0 means present
+// immediately.
+uint64_t native_present_deadline(const Schedule& schedule) noexcept;
+// Reports when a slotless native frame was ready to present (all GPU work submitted).
+void report_native_ready(const Schedule& schedule, uint64_t readyNanos) noexcept;
 bool producer_paced() noexcept;
 
 // Paces presents in blocking present modes to the display refresh so surplus frames are dropped
@@ -26,10 +39,6 @@ bool admit_display_present(uint64_t atNanos) noexcept;
 void report_display_present_wait(uint64_t waitNanos) noexcept;
 // Whether the display refreshes fast enough to show frames between native frames `intervalNanos` apart.
 bool display_shows_interpolation(uint64_t intervalNanos) noexcept;
-// When to present a native frame (no interpolated slots) whose schedule anchor is `anchorNanos`, so
-// native frames reach the display at an even cadence instead of whenever each finished rendering.
-// 0: present now (no schedule, pacing off, or the frame is already past its time). Render worker only.
-uint64_t native_present_deadline(uint64_t anchorNanos, uint64_t intervalNanos) noexcept;
 // The display's exact refresh rate from the desktop compositor (Windows: DwmGetCompositionTimingInfo's
 // rational rate, e.g. 239.958 Hz where the display settings round to 239), or 0 when unknown.
 double display_refresh_hz() noexcept;

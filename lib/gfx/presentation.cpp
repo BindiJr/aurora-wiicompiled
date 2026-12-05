@@ -35,15 +35,21 @@ using PresentClock = std::chrono::steady_clock;
 struct PresentTimingSample {
   PresentClock::time_point presentedAt{};
   std::chrono::nanoseconds interval{};
+  std::chrono::nanoseconds wait{};
+  int64_t lateNanos = 0;
+  int64_t slackNanos = 0;
+  int64_t wakeLateNanos = 0;
   bool duplicated = false;
+  bool interpolated = false;
 };
 
 std::mutex g_timingMutex;
-std::array<PresentTimingSample, 512> g_timingSamples{};
+std::array<PresentTimingSample, 1024> g_timingSamples{};
 size_t g_timingWriteIndex = 0;
 size_t g_timingSampleCount = 0;
 std::optional<PresentClock::time_point> g_lastPresent;
 uint64_t g_totalPresentCount = 0;
+std::atomic_uint64_t g_skippedSlotCount = 0;
 
 std::atomic_uint64_t g_scheduleBaseNanos = 0;
 std::atomic_uint64_t g_scheduleIntervalNanos = 0;
@@ -56,12 +62,31 @@ constexpr double AdmitDisplayCredit = 0.75;
 double g_displayCredit = MaxDisplayCredit;
 uint64_t g_displayCreditAt = 0;
 
+// Native present offset (see native_present_deadline). Render worker only.
+// Three seconds at 60 Hz: the game does a few ms of extra scene work about once a second, so the
+// window always holds a few of those frames.
+constexpr size_t ReadyWindow = 180;
+constexpr uint64_t ReadyMarginNanos = 500'000;
+constexpr uint64_t OffsetDecayNanos = 100'000;
+std::array<uint64_t, ReadyWindow> g_readyOffsets{};
+size_t g_readyCount = 0;
+size_t g_readyIndex = 0;
+uint64_t g_nativeOffsetNanos = 0;
+
 std::atomic<AuroraGuestWriteGenerationCallback> g_guestWriteGeneration = nullptr;
 std::atomic<AuroraGuestWriteNotifyCallback> g_guestWriteNotify = nullptr;
 } // namespace
 
-void record_present(bool duplicated) noexcept {
+void record_present(bool duplicated, bool interpolated, uint64_t waitNanos, uint64_t deadlineNanos,
+                    uint64_t readyNanos, uint64_t wakeNanos, uint64_t presentCallNanos) noexcept {
   const auto now = PresentClock::now();
+  // Lateness is measured at the Present call: in FIFO modes Present itself blocks for vblank, and
+  // counting that would flag nearly every present as late.
+  const int64_t lateNanos = deadlineNanos != 0 && presentCallNanos != 0
+                                ? static_cast<int64_t>(presentCallNanos) - static_cast<int64_t>(deadlineNanos)
+                                : 0;
+  const int64_t slackNanos =
+      deadlineNanos != 0 && readyNanos != 0 ? static_cast<int64_t>(deadlineNanos) - static_cast<int64_t>(readyNanos) : 0;
   std::lock_guard lock(g_timingMutex);
   std::chrono::nanoseconds interval{};
   if (g_lastPresent) {
@@ -71,11 +96,44 @@ void record_present(bool duplicated) noexcept {
   g_timingSamples[g_timingWriteIndex] = {
       .presentedAt = now,
       .interval = interval,
+      .wait = std::chrono::nanoseconds{waitNanos},
+      .lateNanos = lateNanos,
+      .slackNanos = slackNanos,
+      .wakeLateNanos = deadlineNanos != 0 && wakeNanos != 0 ? static_cast<int64_t>(wakeNanos) - static_cast<int64_t>(deadlineNanos) : 0,
       .duplicated = duplicated,
+      .interpolated = interpolated,
   };
   g_timingWriteIndex = (g_timingWriteIndex + 1) % g_timingSamples.size();
   g_timingSampleCount = std::min(g_timingSampleCount + 1, g_timingSamples.size());
   ++g_totalPresentCount;
+}
+
+void record_skipped_slot() noexcept { g_skippedSlotCount.fetch_add(1, std::memory_order_relaxed); }
+
+uint32_t copy_present_history(AuroraPresentSample* samples, uint32_t capacity) noexcept {
+  if (samples == nullptr || capacity == 0) {
+    return 0;
+  }
+  std::lock_guard lock(g_timingMutex);
+  const size_t count = std::min<size_t>(capacity, g_timingSampleCount);
+  // Oldest first: the newest sample sits just before the write index.
+  const size_t size = g_timingSamples.size();
+  const size_t first = (g_timingWriteIndex + size - count) % size;
+  for (size_t i = 0; i < count; ++i) {
+    const auto& sample = g_timingSamples[(first + i) % size];
+    samples[i] = {
+        .presentedAtNanos = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(sample.presentedAt.time_since_epoch()).count()),
+        .intervalMs = std::chrono::duration<float, std::milli>(sample.interval).count(),
+        .waitMs = std::chrono::duration<float, std::milli>(sample.wait).count(),
+        .lateMs = static_cast<float>(sample.lateNanos) / 1e6f,
+        .slackMs = static_cast<float>(sample.slackNanos) / 1e6f,
+        .wakeLateMs = static_cast<float>(sample.wakeLateNanos) / 1e6f,
+        .interpolated = static_cast<uint8_t>(sample.interpolated ? 1 : 0),
+        .duplicated = static_cast<uint8_t>(sample.duplicated ? 1 : 0),
+    };
+  }
+  return static_cast<uint32_t>(count);
 }
 
 AuroraPresentTiming snapshot_timing() noexcept {
@@ -132,6 +190,53 @@ Schedule present_schedule() noexcept {
   };
 }
 
+static uint64_t native_offset_ceiling(uint64_t intervalNanos) noexcept {
+  return intervalNanos - std::min(intervalNanos, ReadyMarginNanos);
+}
+
+uint64_t native_present_deadline(const Schedule& schedule) noexcept {
+  // The producer anchors the schedule one retrace past the one that started the frame.
+  if (schedule.baseNanos <= schedule.intervalNanos || schedule.intervalNanos == 0 || g_nativeOffsetNanos == 0) {
+    return 0;
+  }
+  const uint64_t frameStart = schedule.baseNanos - schedule.intervalNanos;
+  // A frame ready before its own frame start means the producer stepped the anchor past a collision
+  // (two frames sealed inside one retrace); holding it to the stepped grid would add a whole interval.
+  if (now_nanos() < frameStart) {
+    return 0;
+  }
+  // The offset may have been learned at a longer interval (a 50 Hz to 60 Hz switch).
+  return frameStart + std::min(g_nativeOffsetNanos, native_offset_ceiling(schedule.intervalNanos));
+}
+
+void report_native_ready(const Schedule& schedule, uint64_t readyNanos) noexcept {
+  if (schedule.baseNanos <= schedule.intervalNanos || schedule.intervalNanos == 0) {
+    return;
+  }
+  const uint64_t frameStart = schedule.baseNanos - schedule.intervalNanos;
+  // A frame later than a whole period is a hitch (loading, shader stall), not production variance;
+  // letting it raise the offset would only add latency to the frames after it.
+  if (readyNanos <= frameStart || readyNanos - frameStart >= schedule.intervalNanos) {
+    return;
+  }
+  g_readyOffsets[g_readyIndex] = readyNanos - frameStart;
+  g_readyIndex = (g_readyIndex + 1) % g_readyOffsets.size();
+  g_readyCount = std::min(g_readyCount + 1, g_readyOffsets.size());
+  // The slowest recent frame, not a percentile: the periodic heavy frames are exactly the ones a
+  // percentile leaves out, and each of them would present late. Even this offset stays below the
+  // full retrace of latency real hardware adds by scanning the frame out at the next retrace.
+  const uint64_t slowest =
+      *std::max_element(g_readyOffsets.begin(), g_readyOffsets.begin() + static_cast<ptrdiff_t>(g_readyCount));
+  const uint64_t ceiling = native_offset_ceiling(schedule.intervalNanos);
+  const uint64_t target = std::min(slowest + ReadyMarginNanos, ceiling);
+  // Rise at once so the next heavy frame is covered; fall slowly so a lighter stretch does not turn
+  // the offset change itself into a visible step. Never above the current ceiling.
+  g_nativeOffsetNanos = std::min(
+      ceiling, target >= g_nativeOffsetNanos
+                   ? target
+                   : std::max(target, g_nativeOffsetNanos - std::min(g_nativeOffsetNanos, OffsetDecayNanos)));
+}
+
 bool admit_display_present(uint64_t atNanos) noexcept {
   const uint64_t period = window::refresh_period_nanos();
   if (period == 0) {
@@ -182,46 +287,6 @@ double display_refresh_hz() noexcept {
   }
 #endif
   return 0.0;
-}
-
-// Native frames used to present the moment the render worker finished them, so their spacing followed
-// each frame's render time: at 60 fps, 13-20 ms apart instead of 16.7 (Dec 3, 2026 trace, 6 screens),
-// which on a 240 Hz display shows frames for 3, 4 or 5 refreshes and reads as a constant slight
-// stutter. A frame limiter's job (the "even release" that PC frame-pacing guides stress) is done here:
-// every native frame presents at its schedule anchor plus one offset shared by all frames. The offset
-// follows how late frames are usually ready relative to their anchor (95th percentile of the last 120
-// frames, plus 0.5 ms), so the wait costs only the spread of render times, not a whole frame. A frame
-// later than that presents at once. AURORA_PRESENT_PACING=0 turns this off.
-uint64_t native_present_deadline(uint64_t anchorNanos, uint64_t intervalNanos) noexcept {
-  static const bool s_enabled = [] {
-    const char* v = std::getenv("AURORA_PRESENT_PACING");
-    return v == nullptr || *v == '\0' || std::strcmp(v, "0") != 0;
-  }();
-  if (!s_enabled || anchorNanos == 0 || intervalNanos == 0) {
-    return 0;
-  }
-  constexpr size_t Window = 120;
-  static std::array<int64_t, Window> s_ready{};
-  static size_t s_count = 0;
-  static size_t s_next = 0;
-  static int64_t s_offset = 0;
-  const uint64_t now = now_nanos();
-  s_ready[s_next] = static_cast<int64_t>(now) - static_cast<int64_t>(anchorNanos);
-  s_next = (s_next + 1) % Window;
-  s_count = std::min(s_count + 1, Window);
-  if (s_count >= 30 && s_next % 30 == 0) {
-    std::array<int64_t, Window> sorted{};
-    std::copy_n(s_ready.begin(), s_count, sorted.begin());
-    std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(s_count));
-    const int64_t p95 = sorted[(s_count - 1) * 95 / 100];
-    const int64_t interval = static_cast<int64_t>(intervalNanos);
-    s_offset = std::clamp<int64_t>(p95 + 500'000, -interval / 2, interval * 3 / 4);
-  }
-  // (Snapping the target to halfway between display refreshes, from DWM's vblank time, was tried on
-  // Dec 3, 2026 and made the spacing worse: the vblank estimate wobbles by a few ms, so the snapped
-  // targets did too. With the VI clock locked to the display (vi.cpp) the phase holds steady anyway.)
-  const int64_t target = static_cast<int64_t>(anchorNanos) + s_offset;
-  return target > static_cast<int64_t>(now) ? static_cast<uint64_t>(target) : 0;
 }
 
 uint64_t now_nanos() noexcept {
@@ -326,6 +391,14 @@ void aurora_get_present_timing(AuroraPresentTiming* timing) {
   if (timing != nullptr) {
     *timing = aurora::gfx::presentation::snapshot_timing();
   }
+}
+
+uint32_t aurora_get_present_history(AuroraPresentSample* samples, uint32_t capacity) {
+  return aurora::gfx::presentation::copy_present_history(samples, capacity);
+}
+
+uint64_t aurora_get_skipped_interpolation_slots() {
+  return aurora::gfx::presentation::g_skippedSlotCount.load(std::memory_order_relaxed);
 }
 
 void aurora_set_skip_unready_pipelines(bool enabled) {

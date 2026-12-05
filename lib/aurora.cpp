@@ -727,7 +727,12 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
                      const gfx::InterpolationReplay& replay) {
     const auto presentMode = webgpu::g_graphicsConfig.surfaceConfiguration.presentMode;
     const bool blockingPresent = presentMode == wgpu::PresentMode::Fifo || presentMode == wgpu::PresentMode::FifoRelaxed;
-    const auto present = [&](wgpu::CommandEncoder& encoder, bool finalPresent, bool show) {
+    // `presentAt` is when the image should reach the surface (0: immediately). All GPU work,
+    // including the surface acquire and blit, is submitted first and only the Present call waits, so
+    // that work's variable cost cannot push the present late. Holding the acquired texture across the
+    // wait is safe: every surface reconfiguration path synchronizes with this worker first.
+    const auto present = [&](wgpu::CommandEncoder& encoder, bool finalPresent, bool show, uint64_t presentAt,
+                             bool reportNativeReady) {
       if (show && blockingPresent) {
         const wgpu::CommandBufferDescriptor sceneDescriptor{.label = "Scene command buffer"};
         const auto sceneCommands = encoder.Finish(&sceneDescriptor);
@@ -872,14 +877,21 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       }
       if (canPresent && g_surface) {
         ZoneScopedN("Present");
+        const uint64_t readyNanos = gfx::presentation::now_nanos();
+        if (reportNativeReady) {
+          gfx::presentation::report_native_ready(schedule, readyNanos);
+        }
+        gfx::presentation::wait_until(presentAt);
+        const uint64_t wakeNanos = gfx::presentation::now_nanos();
         wgpu::ConvertibleStatus status = wgpu::Status::Error;
+        uint64_t presentCallNanos = 0;
         {
           window::SurfaceLock surfaceLock;
 
           if (window::is_presentable()) {
-            const uint64_t presentStart = gfx::presentation::now_nanos();
+            presentCallNanos = gfx::presentation::now_nanos();
             status = g_surface.Present();
-            surfaceWaitNanos += gfx::presentation::now_nanos() - presentStart;
+            surfaceWaitNanos += gfx::presentation::now_nanos() - presentCallNanos;
           }
         }
         if (blockingPresent) {
@@ -888,8 +900,9 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
 
         if (status) {
           gfx::after_present();
-          gfx::presentation::record_present(false);
           present_trace::record(!finalPresent, true, static_cast<bool>(displayCopy), black, brightness, surfaceWaitNanos);
+          gfx::presentation::record_present(false, !finalPresent, surfaceWaitNanos, presentAt, readyNanos, wakeNanos,
+                                            presentCallNanos);
         } else {
           Log.warn("Surface present failed");
           webgpu::release_surface();
@@ -943,23 +956,24 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
     for (uint32_t slot = 0; slot < slots; ++slot) {
       // A slot that would only show after the next one is due adds latency without motion.
       if (const uint64_t next = deadline(slot + 1); next != 0 && gfx::presentation::now_nanos() >= next) {
+        gfx::presentation::record_skipped_slot();
         continue;
       }
       if (!admit(deadline(slot))) {
+        gfx::presentation::record_skipped_slot();
         continue;
       }
       const wgpu::CommandEncoderDescriptor slotDescriptor{.label = "Interpolated frame encoder"};
       auto slotEncoder = g_device.CreateCommandEncoder(&slotDescriptor);
       replay.encode(slotEncoder, slot);
-      gfx::presentation::wait_until(deadline(slot));
-      present(slotEncoder, false, true);
+      present(slotEncoder, false, true, deadline(slot), false);
     }
-    // A native frame with no slots before it presents at an even cadence (presentation.cpp).
-    const uint64_t finalDeadline =
-        slots != 0 ? deadline(slots)
-                   : gfx::presentation::native_present_deadline(schedule.baseNanos, schedule.intervalNanos);
-    gfx::presentation::wait_until(finalDeadline);
-    present(encoder, true, admit(finalDeadline));
+    // Without interpolation the native frame holds a steady phase on the retrace grid. A frame that
+    // lost its slots while interpolation is on keeps presenting as soon as it is ready.
+    const bool steadyNative = slots == 0 && gx::frame_interpolation_fps() == 0 && schedule.intervalNanos != 0;
+    const uint64_t nativeDeadline =
+        slots != 0 ? deadline(slots) : (steadyNative ? gfx::presentation::native_present_deadline(schedule) : 0);
+    present(encoder, true, admit(nativeDeadline), nativeDeadline, steadyNative);
 
     for (auto& callback : afterSubmitCallbacks) {
       if (callback) {
