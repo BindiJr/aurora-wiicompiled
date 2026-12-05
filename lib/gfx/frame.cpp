@@ -604,7 +604,10 @@ void initialize() {
 #ifdef AURORA_ENABLE_RMLUI
   rmlui::initialize_pipeline();
 #endif
+  const auto cacheStart = std::chrono::steady_clock::now();
   initialize_pipeline_cache();
+  Log.info("pipeline cache ready in {} ms",
+           std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - cacheStart).count());
 }
 
 void shutdown() {

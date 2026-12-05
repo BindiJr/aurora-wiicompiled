@@ -6,6 +6,7 @@
 #include "aurora/aurora.h"
 #include "aurora/gfx.h"
 #include "texture.hpp"
+#include "../gx/texture.hpp"
 #include "texture_convert.hpp"
 #include "../gx/gx_fmt.hpp"
 
@@ -356,5 +357,8 @@ wgpu::SamplerDescriptor TextureBind::get_descriptor() const noexcept {
 } // namespace aurora::gfx
 
 void aurora_set_force_texture_anisotropy(bool enabled) {
-  aurora::gfx::g_forceAnisotropy.store(enabled, std::memory_order_relaxed);
+  if (aurora::gfx::g_forceAnisotropy.exchange(enabled, std::memory_order_relaxed) != enabled) {
+    // Samplers are part of the cached bind groups: rebuild them so every texture changes at once.
+    aurora::gx::texture::invalidate_bindings();
+  }
 }

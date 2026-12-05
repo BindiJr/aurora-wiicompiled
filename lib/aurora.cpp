@@ -289,6 +289,7 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   if (g_config.maxTextureAnisotropy == 0) {
     g_config.maxTextureAnisotropy = 16;
   }
+  Log.info("display: MSAA {}x, max texture anisotropy {}", g_config.msaa, g_config.maxTextureAnisotropy);
 
   AURORA_ASSERT(window::initialize(), "Error initializing window");
 
@@ -376,9 +377,6 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   AURORA_ASSERT(window::create_renderer(), "Failed to initialize SDL renderer: {}", SDL_GetError());
 #endif
 
-  if (!g_config.startHidden) {
-    window::show_window();
-  }
   thread::set_current({
       .name = "Main thread",
       .affinity = thread::Affinity::SharedCache,
@@ -410,6 +408,12 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   rmlui::initialize(size);
 #endif
 
+  // Shown once the graphics, the pipeline cache (which merges the shipped shader list on a first
+  // run) and ImGui are set up: a visible window that doesn't answer Windows' messages for 5 s is
+  // marked "not responding", and none of that work pumps them.
+  if (!g_config.startHidden) {
+    window::show_window();
+  }
   g_initialFrame = true;
   g_config.desiredBackend = selectedBackend;
   return {
