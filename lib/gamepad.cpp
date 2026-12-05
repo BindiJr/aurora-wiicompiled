@@ -41,9 +41,10 @@ constexpr Module Log{"aurora::gamepad"};
 constexpr uint32_t kPortPreferencesMagic = SBIG('CPRT');
 // v2: identity is guid + serial. v3 (WiiCompiled): identity adds path + slot. v4: v3 plus a trailing
 // device rumble preference. Upstream Aurora's own v3 (v2 plus the trailer) is never written here.
-// 5: the 4 console ports' records and the device trailer as in 4, then a u32 count and that many
-// records for the slots past them (Wiicompiled's players 5-8).
-constexpr uint32_t kPortPreferencesVersion = 5;
+// Version 4, with an optional block after the device trailer: a u32 count and that many records for
+// the slots past the console ports (Wiicompiled's players 5-8). A reader that doesn't know the block
+// stops before it, so older builds keep reading the file.
+constexpr uint32_t kPortPreferencesVersion = 4;
 constexpr size_t kConsolePorts = 4;
 constexpr uint32_t kMaxPersistedStringLength = 256;
 constexpr uint16_t kDefaultDeviceRumbleIntensityLow = 0x8000;
@@ -186,10 +187,16 @@ bool read_port_preferences_file(std::array<PortPreference, PAD_MAX_CONTROLLERS>&
          read_value(file.get(), devicePreference.rumbleIntensityHigh);
   }
   uint32_t extraSlots = 0;
-  if (ok && version >= 5) {
-    ok = read_value(file.get(), extraSlots) && extraSlots <= 64;
+  if (ok && version >= 4 && read_value(file.get(), extraSlots)) { // (absent in older files)
+    ok = extraSlots <= 64;
     for (uint32_t k = 0; ok && k < extraSlots; ++k) {
       readRecord(kConsolePorts + k < preferences.size() ? &preferences[kConsolePorts + k] : nullptr);
+    }
+    if (!ok) { // a damaged block: keep the console ports' records, drop the rest
+      ok = true;
+      for (size_t slot = kConsolePorts; slot < preferences.size(); ++slot) {
+        preferences[slot] = {};
+      }
     }
   }
 

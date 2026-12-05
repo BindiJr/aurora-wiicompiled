@@ -25,7 +25,10 @@
 #define PAD_ERR_NOT_READY -2
 #define PAD_ERR_TRANSFER -3
 
-#define PAD_MAX_CONTROLLERS 4
+// Player slots aurora assigns controllers to (port preferences, mappings, keyboard, bindings). The
+// first PAD_CHANMAX are the console's ports, which PADRead reads; Wiicompiled's players 5-8 are slots
+// 4-7, read with PADReadSlots.
+#define PAD_MAX_CONTROLLERS 8
 
 #define PAD_BUTTON_LEFT 0x0001
 #define PAD_BUTTON_RIGHT 0x0002
@@ -125,6 +128,8 @@ struct SDL_Gamepad;
 
 BOOL PADInit();
 u32 PADRead(PADStatus* status);
+// Statuses of player slots first..first+count-1 (slots past PAD_CHANMAX too), as PADRead builds them.
+void PADReadSlots(u32 first, u32 count, PADStatus* status);
 BOOL PADReset(u32 mask);
 BOOL PADRecalibrate(u32 mask);
 void PADClamp(PADStatus* status);
