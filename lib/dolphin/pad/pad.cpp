@@ -790,6 +790,27 @@ void aurora::pad::detail::ensure_mapping_loaded(gamepad::GameController* control
   EnsureMappingLoaded(controller);
 }
 
+// One player slot's status (a console port, or a slot past them): false when no controller is there;
+// true when there is one with rumble.
+static bool read_slot(const u32 slot, PADStatus& status) {
+  memset(&status, 0, sizeof(PADStatus));
+  if (!aurora::pad::detail::read(slot, status)) {
+    status.err = PAD_ERR_NO_CONTROLLER;
+    return false;
+  }
+  bool rumble = false;
+  if (auto* controller = aurora::gamepad::get_controller_for_player(slot)) {
+    rumble = controller->m_hasRumble;
+    // Update the LED colors when they exist and the controller is read (which should happen once per frame in most
+    // games)
+    if (controller->m_hasRgbLed && controller->m_isColorDirty) {
+      SDL_SetGamepadLED(controller->m_controller, controller->m_ledRed, controller->m_ledGreen, controller->m_ledBlue);
+      controller->m_isColorDirty = false;
+    }
+  }
+  return rumble;
+}
+
 u32 PADRead(PADStatus* status) {
   if (!g_initialized) {
     Log.fatal("PADRead called before PADInit()!");
@@ -800,32 +821,32 @@ u32 PADRead(PADStatus* status) {
 
   uint32_t rumbleSupport = 0;
   for (uint32_t i = 0; i < PAD_CHANMAX; ++i) {
-    memset(&status[i], 0, sizeof(PADStatus));
     // Support device rumble on port 0 regardless of whether a controller is connected.
     if (device_rumble_available_for_port(i)) {
       rumbleSupport |= PAD_CHAN0_BIT;
     }
-    if (!aurora::pad::detail::read(i, status[i])) {
-      status[i].err = PAD_ERR_NO_CONTROLLER;
-      continue;
-    }
-
-    if (auto* controller = aurora::gamepad::get_controller_for_player(i)) {
-      if (controller->m_hasRumble) {
-        rumbleSupport |= PAD_CHAN0_BIT >> i;
-      }
-
-      // Update the LED colors when they exist and the controller is read (which should happen once per frame in most
-      // games)
-      if (controller->m_hasRgbLed && controller->m_isColorDirty) {
-        SDL_SetGamepadLED(controller->m_controller, controller->m_ledRed, controller->m_ledGreen,
-                          controller->m_ledBlue);
-        controller->m_isColorDirty = false;
-      }
+    if (read_slot(i, status[i])) {
+      rumbleSupport |= PAD_CHAN0_BIT >> i;
     }
   }
   return rumbleSupport;
 }
+
+void PADReadSlots(const u32 first, const u32 count, PADStatus* status) {
+  if (!g_initialized || status == nullptr) {
+    return;
+  }
+  aurora::input::reconcile();
+  for (u32 k = 0; k < count; ++k) {
+    if (first + k < PAD_MAX_CONTROLLERS) {
+      read_slot(first + k, status[k]);
+    } else {
+      memset(&status[k], 0, sizeof(PADStatus));
+      status[k].err = PAD_ERR_NO_CONTROLLER;
+    }
+  }
+}
+
 
 void PADSetVirtualStatus(const u32 port, const PADStatus* virtualStatus) {
   if (port < PAD_CHANMAX && virtualStatus != nullptr) {
@@ -883,10 +904,11 @@ void PADControlMotor(const u32 chan, const u32 cmd) {
 }
 
 void PADControlMotorForIndex(const u32 index, const u32 cmd) {
-  const auto* controller = __PADGetControllerForIndex(index);
+  auto* controller = __PADGetControllerForIndex(index);
   if (controller == nullptr) {
     return;
   }
+  EnsureMappingLoaded(controller); // its rumble intensity, as PADControlMotor
   control_controller_motor(*controller, controller->m_index, cmd);
 }
 
@@ -1312,6 +1334,12 @@ static void load_keyboard_bindings() {
     ok = ok && SDL_ReadU8(file.get(), &mappingsSetValue) &&
          aurora::io::read_exact(file.get(), buttonMapping.data(), sizeof(buttonMapping)) &&
          aurora::io::read_exact(file.get(), axisMapping.data(), sizeof(axisMapping));
+    if (!ok && port >= PAD_CHANMAX) {
+      // A file written before the slots past the console ports (players 5-8): those keep their
+      // defaults.
+      bindings[port] = g_keyboardBindings[port];
+      break;
+    }
     if (!ok) {
       Log.warn("keyboard_bindings.dat: truncated bindings for port {}", port);
       return;
