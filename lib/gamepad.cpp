@@ -41,7 +41,10 @@ constexpr Module Log{"aurora::gamepad"};
 constexpr uint32_t kPortPreferencesMagic = SBIG('CPRT');
 // v2: identity is guid + serial. v3 (WiiCompiled): identity adds path + slot. v4: v3 plus a trailing
 // device rumble preference. Upstream Aurora's own v3 (v2 plus the trailer) is never written here.
-constexpr uint32_t kPortPreferencesVersion = 4;
+// 5: the 4 console ports' records and the device trailer as in 4, then a u32 count and that many
+// records for the slots past them (Wiicompiled's players 5-8).
+constexpr uint32_t kPortPreferencesVersion = 5;
+constexpr size_t kConsolePorts = 4;
 constexpr uint32_t kMaxPersistedStringLength = 256;
 constexpr uint16_t kDefaultDeviceRumbleIntensityLow = 0x8000;
 constexpr uint16_t kDefaultDeviceRumbleIntensityHigh = 0x8000;
@@ -165,19 +168,29 @@ bool read_port_preferences_file(std::array<PortPreference, PAD_MAX_CONTROLLERS>&
   bool ok = read_value(file.get(), magic) && read_value(file.get(), version) && magic == kPortPreferencesMagic &&
             version >= 2 && version <= kPortPreferencesVersion;
 
-  for (auto& preference : preferences) {
+  const auto readRecord = [&](PortPreference* preference) {
     uint8_t state = 0;
     ControllerIdentity identity;
     ok = ok && read_value(file.get(), state) && state <= static_cast<uint8_t>(PortPreferenceState::Controller) &&
          read_identity(file.get(), version, identity);
-    if (ok) {
-      preference.state = static_cast<PortPreferenceState>(state);
-      preference.identity = std::move(identity);
+    if (ok && preference != nullptr) {
+      preference->state = static_cast<PortPreferenceState>(state);
+      preference->identity = std::move(identity);
     }
+  };
+  for (size_t port = 0; port < kConsolePorts; ++port) {
+    readRecord(&preferences[port]);
   }
   if (ok && version >= 4) {
     ok = read_value(file.get(), devicePreference.rumbleIntensityLow) &&
          read_value(file.get(), devicePreference.rumbleIntensityHigh);
+  }
+  uint32_t extraSlots = 0;
+  if (ok && version >= 5) {
+    ok = read_value(file.get(), extraSlots) && extraSlots <= 64;
+    for (uint32_t k = 0; ok && k < extraSlots; ++k) {
+      readRecord(kConsolePorts + k < preferences.size() ? &preferences[kConsolePorts + k] : nullptr);
+    }
   }
 
   if (!ok) {
@@ -214,12 +227,20 @@ void save_port_preferences() {
   }
 
   bool ok = write_value(file.get(), kPortPreferencesMagic) && write_value(file.get(), kPortPreferencesVersion);
-  for (const auto& preference : g_portPreferences) {
+  const auto writeRecord = [&](const PortPreference& preference) {
     const auto state = static_cast<uint8_t>(preference.state);
     ok = ok && write_value(file.get(), state) && write_identity(file.get(), preference.identity);
+  };
+  for (size_t port = 0; port < kConsolePorts; ++port) {
+    writeRecord(g_portPreferences[port]);
   }
   ok = ok && write_value(file.get(), g_devicePreference.rumbleIntensityLow) &&
        write_value(file.get(), g_devicePreference.rumbleIntensityHigh);
+  const uint32_t extraSlots = static_cast<uint32_t>(g_portPreferences.size() - kConsolePorts);
+  ok = ok && write_value(file.get(), extraSlots);
+  for (size_t slot = kConsolePorts; slot < g_portPreferences.size(); ++slot) {
+    writeRecord(g_portPreferences[slot]);
+  }
   if (!ok || !file.commit()) {
     Log.warn("Failed to write controller port preference file '{}': {}", pathString, SDL_GetError());
   }
@@ -288,6 +309,13 @@ void apply_port_preferences() noexcept {
     return;
   }
 
+  // Where each controller is now: a controller that matches its own port's preference keeps that port
+  // ahead of an identical one (two pads of one model score the same; the tie went by port and SDL
+  // instance order, which swapped players' pads at every plug or unplug).
+  absl::flat_hash_map<Uint32, int32_t> current;
+  for (const auto& [instance, controller] : g_GameControllers) {
+    current[instance] = effective_player_index(controller);
+  }
   for (auto& [instance, controller] : g_GameControllers) {
     const int32_t player = effective_player_index(controller);
     if (player >= 0 && player < PAD_MAX_CONTROLLERS && g_portPreferences[player].state != PortPreferenceState::Unset) {
@@ -309,7 +337,10 @@ void apply_port_preferences() noexcept {
         continue;
       }
       if (const int score = identity_score(g_portPreferences[port].identity, identity); score > 0) {
-        candidates.push_back({score, port, instance});
+        // Doubled, plus one for the controller on that port now: only breaks ties (see above).
+        const auto now = current.find(instance);
+        const bool holds = now != current.end() && now->second == static_cast<int32_t>(port);
+        candidates.push_back({score * 2 + (holds ? 1 : 0), port, instance});
       }
     }
   }
@@ -338,7 +369,7 @@ void apply_port_preferences() noexcept {
 
     // Preferences saved before path and slot existed gain them on their first GUID match
     auto& saved = g_portPreferences[candidate.port].identity;
-    if (candidate.score >= kScoreGuid && (saved.path.empty() || saved.slot < 0)) {
+    if (candidate.score / 2 >= kScoreGuid && (saved.path.empty() || saved.slot < 0)) {
       const auto current = controller_identity(controller);
       if (saved.path.empty() && !current.path.empty()) {
         saved.path = current.path;
@@ -365,8 +396,14 @@ void ensure_player_index(GameController& controller) noexcept {
   }
   // SDL's own index, as read at connect (or, for a remap, it was -1 then and SDL only gives one to
   // devices mapped at connect, so it is still -1).
+  // Only when no other controller is on that port: SDL's index for an Xbox pad is its XInput slot,
+  // which can be the port a controller moved there (PADSetPortForIndex) already holds; two pads on
+  // one port left the new one unreachable (Wiicompiled: players 5-8 skip pads on ports).
   const int32_t player = controller.m_initialPlayerIndex;
-  if (player >= 0) {
+  const bool playerTaken = std::any_of(g_GameControllers.begin(), g_GameControllers.end(), [&](const auto& entry) {
+    return entry.second.m_controller != controller.m_controller && effective_player_index(entry.second) == player;
+  });
+  if (player >= 0 && !playerTaken) {
     controller.m_playerIndex = player;
     return;
   }
