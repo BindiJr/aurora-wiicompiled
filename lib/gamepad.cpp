@@ -297,6 +297,8 @@ void assign_player_index(GameController& controller, int32_t port) {
   // the port it already has. SDL's copy is set through the input thread (its setter takes the
   // controller lock, held by the device rescan right then) and only when the port really changes.
   if (controller.m_playerIndex != port) {
+    // (Logged: a pad whose player lights show its port goes dark at -1; Wiicompiled reconnect checks.)
+    Log.info("controller '{}' player index {} -> {}", controller.m_name, controller.m_playerIndex, port);
     aurora_SetGamepadPlayerIndex(controller.m_controller, port);
   }
   controller.m_playerIndex = port;
@@ -323,11 +325,15 @@ void apply_port_preferences() noexcept {
   for (const auto& [instance, controller] : g_GameControllers) {
     current[instance] = effective_player_index(controller);
   }
+  // The ports are worked out on aurora's copy (m_playerIndex) first and SDL is told only what really
+  // changed, at the end: clearing a port through SDL and then giving it back sent the pad index -1 and
+  // then its port, and a pad whose player lights show its port (Switch Pro, DualSense) went dark for
+  // about a second after every plug or unplug, its own reconnect included (Wiicompiled, Dec 5, 2026).
   for (auto& [instance, controller] : g_GameControllers) {
     const int32_t player = effective_player_index(controller);
     if (player >= 0 && player < PAD_MAX_CONTROLLERS && g_portPreferences[player].state != PortPreferenceState::Unset) {
       // Keep SDL's default player assignment from taking explicitly configured ports
-      assign_player_index(controller, -1);
+      controller.m_playerIndex = -1;
     }
   }
 
@@ -372,7 +378,7 @@ void apply_port_preferences() noexcept {
     portClaimed[candidate.port] = true;
     claimedInstances[claimedCount++] = candidate.instance;
     auto& controller = g_GameControllers[candidate.instance];
-    assign_player_index(controller, static_cast<int32_t>(candidate.port));
+    controller.m_playerIndex = static_cast<int32_t>(candidate.port);
 
     // Preferences saved before path and slot existed gain them on their first GUID match
     auto& saved = g_portPreferences[candidate.port].identity;
@@ -386,6 +392,15 @@ void apply_port_preferences() noexcept {
         saved.slot = current.slot;
         upgraded = true;
       }
+    }
+  }
+  // SDL's copy, for the controllers whose port really changed.
+  for (auto& [instance, controller] : g_GameControllers) {
+    const auto before = current.find(instance);
+    if (before == current.end() || before->second != controller.m_playerIndex) {
+      Log.info("controller '{}' player index {} -> {} (port preferences)", controller.m_name,
+               before == current.end() ? -1 : before->second, controller.m_playerIndex);
+      aurora_SetGamepadPlayerIndex(controller.m_controller, controller.m_playerIndex);
     }
   }
   if (upgraded) {
