@@ -425,27 +425,17 @@ const char* PADGetNameForControllerIndex(const u32 idx) {
   return ctrl->m_name.empty() ? nullptr : ctrl->m_name.c_str();
 }
 
+// Puts controller idx on port (player) `port`; the controller there swaps to idx's old port (Wiicompiled
+// controller rules, docs/8-player/39-controller-rules.md). Not remembered between runs.
 void PADSetPortForIndex(const u32 idx, const u32 port) {
   const auto* ctrl = __PADGetControllerForIndex(idx);
-  if (ctrl == nullptr) {
+  if (ctrl == nullptr || port >= PAD_MAX_CONTROLLERS) {
     return;
   }
-
-  if (port >= PAD_MAX_CONTROLLERS) {
-    return;
-  }
-
-  const auto instance = aurora_GetGamepadID(ctrl->m_controller);
-  const int32_t oldPort = aurora::gamepad::player_index(instance);
-  if (const auto* dest = aurora::gamepad::get_controller_for_player(port); dest != nullptr && dest != ctrl) {
-    aurora::gamepad::set_player_index(aurora_GetGamepadID(dest->m_controller), -1);
-  }
-  if (oldPort >= 0 && oldPort != port) {
-    aurora::gamepad::persist_controller_for_player(oldPort, nullptr);
-  }
-  aurora::gamepad::set_player_index(instance, static_cast<Sint32>(port));
-  aurora::gamepad::persist_controller_for_player(port, ctrl);
+  aurora::gamepad::move_to_port(aurora_GetGamepadID(ctrl->m_controller), static_cast<Sint32>(port));
 }
+
+void PADForgetLeftControllers() { aurora::gamepad::forget_left_controllers(); }
 
 int32_t PADGetIndexForPort(const u32 port) {
   const auto* ctrl = aurora::gamepad::get_controller_for_player(port);
@@ -464,7 +454,6 @@ int32_t PADGetIndexForPort(const u32 port) {
 }
 
 void PADClearPort(const u32 port) {
-  aurora::gamepad::persist_controller_for_player(port, nullptr);
   const auto* ctrl = aurora::gamepad::get_controller_for_player(port);
   if (ctrl == nullptr) {
     return;

@@ -55,6 +55,12 @@ struct GameController : ControllerMapping {
   std::string m_serial; // normalized
   Sint32 m_initialPlayerIndex = -1; // SDL's player index at connect
   Sint32 m_sdlPlayerIndex = -1;     // the player index SDL has (and the pad's player lights show)
+  // Has its port: a controller keeps its port once placed (unplugging others moves nobody); only
+  // newly connected ones are placed, at the lowest free ports (gamepad.cpp, place_new_controllers).
+  bool m_portSettled = false;
+  // No port because every free one waits for its own pad: a spare until it presses A, or until the title
+  // screen (forget_left_controllers).
+  bool m_waitingForPort = false;
 
   // GC Pocket+ keeps vibrating after a hard stop; it needs an ordinary stop instead.
   bool m_gameCubeUseOrdinaryStop = false;
@@ -87,7 +93,11 @@ uint32_t controller_count() noexcept;
 void initialize() noexcept;
 void update() noexcept;
 void set_wpad_hooks(void (*update)(), void (*shutdown)()) noexcept;
-void persist_controller_for_player(uint32_t player, const GameController* controller) noexcept;
+// Wiicompiled's controller rules (gamepad.cpp): puts a controller on a port; the controller there, if
+// any, goes to the mover's old port (or the lowest free one). Lights follow.
+void move_to_port(Uint32 instance, Sint32 port) noexcept;
+// Forgets which controllers left which ports (the game is back on its title screen).
+void forget_left_controllers() noexcept;
 extern absl::flat_hash_map<Uint32, GameController> g_GameControllers;
 
 void set_mouse_pointer(float x, float y, bool valid) noexcept;

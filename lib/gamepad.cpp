@@ -213,10 +213,10 @@ void ensure_port_preferences_loaded() {
     return;
   }
 
+  // Only the rumble strength is used: the port records are read past and written back empty, so the
+  // file still reads in older builds (controller rules: no ports remembered between runs).
   std::array<PortPreference, PAD_MAX_CONTROLLERS> preferences;
-  if (read_port_preferences_file(preferences)) {
-    g_portPreferences = std::move(preferences);
-  }
+  read_port_preferences_file(preferences);
   g_portPreferencesLoaded = true;
 }
 
@@ -292,11 +292,9 @@ int identity_score(const ControllerIdentity& saved, const ControllerIdentity& cu
   return sameDevice ? kScoreVidPid : 0;
 }
 
-// While a plug or unplug is being settled (add_controller, refresh_controller, remove_controller:
-// ensure_player_index, then apply_port_preferences), ports change on aurora's copy only, and SDL is told
-// each controller's final port once, at the end (flush_player_indexes). Telling it every step lit a
-// reconnected pad's player lights for its first guess, then turned them off or over when the saved ports
-// moved it (Wiicompiled playtest, Dec 5, 2026).
+// While a plug or a move is being settled (add_controller, refresh_controller: place_new_controllers;
+// move_to_port), ports change on aurora's copy only, and SDL is told each controller's final port once,
+// at the end (flush_player_indexes), so a pad's player lights never show an in-between port.
 bool g_settlingPorts = false;
 
 // SDL's copy (through the input thread: its setter takes the controller lock, held by the device rescan
@@ -321,145 +319,106 @@ void assign_player_index(GameController& controller, int32_t port) {
 }
 
 // The port a controller is on: aurora's own copy, which every change of SDL's index goes through
-// (assign_player_index, set_player_index) and which takes SDL's index where SDL has one
-// (ensure_player_index, at connect and remap). Not asking SDL here matters: SDL_GetGamepadPlayerIndex
+// (assign_player_index, set_player_index, move_to_port), set when a controller is placed
+// (place_new_controllers, at connect and remap). Not asking SDL here matters: SDL_GetGamepadPlayerIndex
 // takes SDL's controller lock, which a device rescan after any plug-in holds for 100 ms or more, and
 // this runs for every port on every pad read (get_controller_for_player).
 int32_t effective_player_index(const GameController& controller) { return controller.m_playerIndex; }
 
-void apply_port_preferences() noexcept {
-  ensure_port_preferences_loaded();
-  if (!std::any_of(g_portPreferences.begin(), g_portPreferences.end(),
-                   [](const auto& preference) { return preference.state != PortPreferenceState::Unset; })) {
-    return;
-  }
+// Wiicompiled's controller rules (docs/8-player/39-controller-rules.md): a controller's port IS its
+// player number (ports 1-4 the console's, 5-8 Wiicompiled's players 5-8), and its lights show it. A
+// connected controller keeps its port; nobody moves when another comes or goes. Only the game moves
+// controllers, by swapping two (move_to_port): the title screen's and join screen's presses, F10.
+// Nothing is remembered between runs (the saved ports used to reorder pads at startup and at every
+// plug-in, and disagreed with who pressed A on the title screen; Dec 6, 2026).
+//
+// Who was on each port when they went, this session: a controller that comes back gets its port back if
+// it is still free, and a new one doesn't take a port someone is coming back to while another is free.
+// Forgotten when a port is given on purpose (set_player_index) or the game goes back to the title
+// screen (forget_left_controllers).
+std::array<ControllerIdentity, PAD_MAX_CONTROLLERS> g_leftPort;
 
-  // Where each controller is now: a controller that matches its own port's preference keeps that port
-  // ahead of an identical one (two pads of one model score the same; the tie went by port and SDL
-  // instance order, which swapped players' pads at every plug or unplug).
-  absl::flat_hash_map<Uint32, int32_t> current;
-  for (const auto& [instance, controller] : g_GameControllers) {
-    current[instance] = effective_player_index(controller);
-  }
-  // The ports are worked out on aurora's copy (m_playerIndex) first and SDL is told only what really
-  // changed, at the end (flush_player_indexes): clearing a port through SDL and then giving it back sent
-  // the pad index -1 and then its port, and a pad whose player lights show its port (Switch Pro,
-  // DualSense) went dark for about a second after every plug or unplug (Wiicompiled, Dec 5, 2026).
+// Places the controllers that have no port yet (newly connected or newly mapped ones): their own port if
+// they are coming back to it, else the lowest free port nobody is coming back to, else the lowest free.
+void place_new_controllers() noexcept {
+  std::array<bool, PAD_MAX_CONTROLLERS> held{};
+  std::vector<Uint32> fresh;
   for (auto& [instance, controller] : g_GameControllers) {
-    const int32_t player = effective_player_index(controller);
-    if (player >= 0 && player < PAD_MAX_CONTROLLERS && g_portPreferences[player].state != PortPreferenceState::Unset) {
-      // Keep SDL's default player assignment from taking explicitly configured ports
-      controller.m_playerIndex = -1;
+    if (controller.m_portSettled) {
+      const int32_t port = effective_player_index(controller);
+      if (port >= 0 && port < PAD_MAX_CONTROLLERS) {
+        held[port] = true;
+      }
+    } else {
+      fresh.push_back(instance);
     }
   }
-
-  struct Candidate {
-    int score;
-    uint32_t port;
-    Uint32 instance;
-  };
-  std::vector<Candidate> candidates;
-  for (const auto& [instance, controller] : g_GameControllers) {
-    const auto identity = controller_identity(controller);
-    for (uint32_t port = 0; port < g_portPreferences.size(); ++port) {
-      if (g_portPreferences[port].state != PortPreferenceState::Controller) {
-        continue;
-      }
-      if (const int score = identity_score(g_portPreferences[port].identity, identity); score > 0) {
-        // Doubled, plus one for the controller on that port now: only breaks ties (see above).
-        const auto now = current.find(instance);
-        const bool holds = now != current.end() && now->second == static_cast<int32_t>(port);
-        candidates.push_back({score * 2 + (holds ? 1 : 0), port, instance});
-      }
-    }
-  }
-  // Best matches claim first so identical controllers each end up on their own port
-  std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
-    if (a.score != b.score) {
-      return a.score > b.score;
-    }
-    return a.port != b.port ? a.port < b.port : a.instance < b.instance;
+  // (Several at once, e.g. at startup: in SDL's order.)
+  std::sort(fresh.begin(), fresh.end(), [&](Uint32 a, Uint32 b) {
+    const int32_t ka = g_GameControllers[a].m_initialPlayerIndex;
+    const int32_t kb = g_GameControllers[b].m_initialPlayerIndex;
+    return ka != kb ? static_cast<uint32_t>(ka) < static_cast<uint32_t>(kb) : a < b;
   });
-
-  std::array<bool, PAD_MAX_CONTROLLERS> portClaimed{};
-  std::array<Uint32, PAD_MAX_CONTROLLERS> claimedInstances{};
-  size_t claimedCount = 0;
-  bool upgraded = false;
-  for (const auto& candidate : candidates) {
-    if (portClaimed[candidate.port] ||
-        std::find(claimedInstances.begin(), claimedInstances.begin() + claimedCount, candidate.instance) !=
-            claimedInstances.begin() + claimedCount) {
-      continue;
+  for (const Uint32 instance : fresh) {
+    auto& controller = g_GameControllers[instance];
+    const auto identity = controller_identity(controller);
+    int32_t port = -1;
+    const char* why = "lowest free";
+    // Coming back: only on a sure match, the same serial or the same device path. Two pads of one model
+    // (Xbox pads on the wireless adapter have no serial) share their GUID, so a GUID alone isn't the
+    // same pad (user, Dec 6, 2026: a second Xbox pad took player 6's place as soon as it came on).
+    int best = 0;
+    for (int32_t p = 0; p < PAD_MAX_CONTROLLERS; ++p) {
+      const ControllerIdentity& left = g_leftPort[p];
+      const int score = held[p] ? 0 : identity_score(left, identity);
+      const bool sure = score > 0 && ((!left.serial.empty() && serial_matches(left.serial, identity.serial)) ||
+                                      (!left.path.empty() && left.path == identity.path));
+      if (sure && score > best) {
+        best = score;
+        port = p;
+        why = "coming back";
+      }
     }
-    portClaimed[candidate.port] = true;
-    claimedInstances[claimedCount++] = candidate.instance;
-    auto& controller = g_GameControllers[candidate.instance];
-    controller.m_playerIndex = static_cast<int32_t>(candidate.port);
-
-    // Preferences saved before path and slot existed gain them on their first GUID match
-    auto& saved = g_portPreferences[candidate.port].identity;
-    if (candidate.score / 2 >= kScoreGuid && (saved.path.empty() || saved.slot < 0)) {
-      const auto current = controller_identity(controller);
-      if (saved.path.empty() && !current.path.empty()) {
-        saved.path = current.path;
-        upgraded = true;
+    // Else the lowest free port nobody is coming back to. None: it stays without a number (a spare)
+    // and takes a missing player's place only when it presses A (Wiicompiled: menu_texts.part.h,
+    // SpareWithoutNumberTakesOver), or gets a number once the game is back on its title screen.
+    for (int32_t p = 0; p < PAD_MAX_CONTROLLERS && port < 0; ++p) {
+      if (!held[p] && g_leftPort[p].guid.empty()) {
+        port = p;
       }
-      if (saved.slot < 0 && current.slot >= 0) {
-        saved.slot = current.slot;
-        upgraded = true;
-      }
+    }
+    controller.m_playerIndex = port;
+    controller.m_portSettled = true;
+    controller.m_waitingForPort = port < 0;
+    if (port >= 0) {
+      held[port] = true;
+      g_leftPort[port] = {};
+    }
+    if (port >= 0) {
+      Log.info("controller '{}' placed on port {} ({})", controller.m_name, port + 1, why);
+    } else {
+      Log.info("controller '{}' has no port: the free ones wait for their own pads (a spare until it presses A)",
+               controller.m_name);
     }
   }
   if (!g_settlingPorts) {
     flush_player_indexes();
   }
-  if (upgraded) {
-    save_port_preferences();
-  }
 }
 
-// SDL only hands out a player index when the device already had a gamepad mapping
-// at connect time, so anything mapped later (the setup wizard) stays at -1.
-void ensure_player_index(GameController& controller) noexcept {
-  // Once aurora has a port for the controller it is the authority (assign_player_index keeps SDL's
-  // copy in step, possibly a moment later through the input thread, so SDL's could be stale here).
-  if (controller.m_playerIndex >= 0) {
-    return;
-  }
-  // SDL's own index, as read at connect (or, for a remap, it was -1 then and SDL only gives one to
-  // devices mapped at connect, so it is still -1).
-  // Only when no other controller is on that port: SDL's index for an Xbox pad is its XInput slot,
-  // which can be the port a controller moved there (PADSetPortForIndex) already holds; two pads on
-  // one port left the new one unreachable (Wiicompiled: players 5-8 skip pads on ports).
-  const int32_t player = controller.m_initialPlayerIndex;
-  const bool playerTaken = std::any_of(g_GameControllers.begin(), g_GameControllers.end(), [&](const auto& entry) {
-    return entry.second.m_controller != controller.m_controller && effective_player_index(entry.second) == player;
-  });
-  if (player >= 0 && !playerTaken) {
-    controller.m_playerIndex = player;
-    return;
-  }
-  ensure_port_preferences_loaded();
-  const auto claim = [&](bool skipConfiguredPorts) {
-    for (int32_t port = 0; port < PAD_MAX_CONTROLLERS; ++port) {
-      if (skipConfiguredPorts && g_portPreferences[port].state != PortPreferenceState::Unset) {
-        continue;
-      }
-      const bool taken = std::any_of(g_GameControllers.begin(), g_GameControllers.end(), [&](const auto& entry) {
-        return entry.second.m_controller != controller.m_controller && effective_player_index(entry.second) == port;
-      });
-      if (!taken) {
-        assign_player_index(controller, port);
-        return true;
-      }
+// The lowest port with no controller, other than `except`, or -1.
+int32_t lowest_free_port(int32_t except) {
+  for (int32_t p = 0; p < PAD_MAX_CONTROLLERS; ++p) {
+    if (p == except) {
+      continue;
     }
-    return false;
-  };
-  // Explicitly configured ports are only used as a last resort so a hot-plugged
-  // controller cannot steal the port its preferred device will claim.
-  if (!claim(true)) {
-    claim(false);
+    const bool taken = std::any_of(g_GameControllers.begin(), g_GameControllers.end(),
+                                   [&](const auto& entry) { return effective_player_index(entry.second) == p; });
+    if (!taken) {
+      return p;
+    }
   }
+  return -1;
 }
 } // namespace
 
@@ -495,6 +454,7 @@ SDL_JoystickID add_controller(SDL_JoystickID which) noexcept {
   if (ctrl == nullptr) {
     ctrl = SDL_OpenGamepad(which);
     if (ctrl == nullptr) {
+      g_connectSlots.erase(which);
       return -1;
     }
     info.vendor = SDL_GetGamepadVendor(ctrl);
@@ -518,6 +478,7 @@ SDL_JoystickID add_controller(SDL_JoystickID which) noexcept {
     controller.m_pid = info.product;
     if (controller.m_vid == 0x05ac /* USB_VENDOR_APPLE */ && controller.m_pid == 3) {
       // Ignore Apple TV remote
+      g_connectSlots.erase(which);
       aurora_CloseGamepad(ctrl);
       return -1;
     }
@@ -529,13 +490,16 @@ SDL_JoystickID add_controller(SDL_JoystickID which) noexcept {
     } else {
       controller.m_slot = info.playerIndex;
     }
-    const char* serial = info.serial[0] != ' ' ? info.serial : nullptr;
+    const char* serial = info.serial[0] != '\0' ? info.serial : nullptr;
     controller.m_gameCubeUseOrdinaryStop = controller.m_isGameCube && serial && "GCP+"sv == serial;
     controller.m_serial = normalize_serial(serial);
     controller.m_name = info.name;
     controller.m_guid = info.guid;
     controller.m_initialPlayerIndex = info.playerIndex;
-    controller.m_sdlPlayerIndex = info.playerIndex; // (SDL gave it one at open: its lights show it now)
+    // Written once whatever SDL gave it at open: what the pad's lights show then isn't known (Steam Input
+    // may have set them; user playtest, Dec 6, 2026: player 1's lights never came on). The input thread
+    // keeps them right from then on (pad_cache.cpp, keep_player_lights).
+    controller.m_sdlPlayerIndex = -2;
     if (controller.m_isGameCube ||
         (aurora_GetGamepadType(ctrl) == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO && controller.m_pid == 0x2073)) {
       controller.m_deadZones.emulateTriggers = false;
@@ -548,32 +512,9 @@ SDL_JoystickID add_controller(SDL_JoystickID which) noexcept {
              controller.m_pid, static_cast<int>(aurora_GetGamepadType(ctrl)));
     g_GameControllers[instance] = controller;
     g_settlingPorts = true;
-    ensure_player_index(g_GameControllers[instance]);
-    apply_port_preferences();
+    place_new_controllers();
     g_settlingPorts = false;
     flush_player_indexes();
-#if defined(SDL_PLATFORM_MACOS)
-    // First-use convenience only: never override a saved assignment or None.
-    if (g_portPreferences[0].state == PortPreferenceState::Unset) {
-      bool hasOtherPortPreference = false;
-      for (size_t port = 1; port < g_portPreferences.size(); ++port) {
-        if (g_portPreferences[port].state == PortPreferenceState::Controller &&
-            identity_score(g_portPreferences[port].identity, controller_identity(g_GameControllers[instance])) > 0) {
-          hasOtherPortPreference = true;
-          break;
-        }
-      }
-      if (!hasOtherPortPreference) {
-        const auto* p0 = get_controller_for_player(0);
-        if (p0 == nullptr) {
-          assign_player_index(g_GameControllers[instance], 0);
-          persist_controller_for_player(0, &g_GameControllers[instance]);
-        } else if (p0 == &g_GameControllers[instance]) {
-          persist_controller_for_player(0, &g_GameControllers[instance]);
-        }
-      }
-    }
-#endif
     return instance;
   }
 
@@ -589,8 +530,10 @@ bool refresh_controller(SDL_JoystickID instance) noexcept {
   // are rebuilt from the new one.
   it->second.m_mappingLoaded = false;
   g_settlingPorts = true;
-  ensure_player_index(it->second);
-  apply_port_preferences();
+  if (effective_player_index(it->second) < 0) {
+    it->second.m_portSettled = false; // mapped only now: place it like a new one
+  }
+  place_new_controllers();
   g_settlingPorts = false;
   flush_player_indexes();
   return true;
@@ -599,12 +542,15 @@ bool refresh_controller(SDL_JoystickID instance) noexcept {
 void remove_controller(Uint32 instance) noexcept {
   g_connectSlots.erase(instance);
   if (auto it = g_GameControllers.find(instance); it != g_GameControllers.end()) {
-    Log.info("Removed controller '{}' (instance {})",
-             !it->second.m_name.empty() ? it->second.m_name.c_str() : "unknown", instance);
+    Log.info("Removed controller '{}' (instance {}) at {} ms",
+             !it->second.m_name.empty() ? it->second.m_name.c_str() : "unknown", instance, SDL_GetTicks());
     // Closed on the input thread when it runs (SDL_CloseGamepad takes SDL's controller lock).
     aurora_CloseGamepad(it->second.m_controller);
+    // Nobody moves: the others keep their ports. Its port waits for it (place_new_controllers).
+    if (const int32_t port = effective_player_index(it->second); port >= 0 && port < PAD_MAX_CONTROLLERS) {
+      g_leftPort[port] = controller_identity(it->second);
+    }
     g_GameControllers.erase(it);
-    apply_port_preferences();
   }
 }
 
@@ -624,7 +570,55 @@ int32_t player_index(Uint32 instance) noexcept {
 
 void set_player_index(Uint32 instance, Sint32 index) noexcept {
   if (auto it = g_GameControllers.find(instance); it != g_GameControllers.end()) {
+    it->second.m_portSettled = true; // set on purpose (port page, -1 to clear): it stays there
+    it->second.m_waitingForPort = false;
+    if (index >= 0 && index < PAD_MAX_CONTROLLERS) {
+      g_leftPort[index] = {}; // given to this one on purpose: nobody is waiting for it now
+    }
     assign_player_index(it->second, index);
+  }
+}
+
+void move_to_port(Uint32 instance, Sint32 port) noexcept {
+  const auto it = g_GameControllers.find(instance);
+  if (it == g_GameControllers.end() || port < 0 || port >= PAD_MAX_CONTROLLERS) {
+    return;
+  }
+  const int32_t from = effective_player_index(it->second);
+  if (from == port) {
+    return;
+  }
+  g_settlingPorts = true;
+  for (auto& [other, controller] : g_GameControllers) {
+    if (other != instance && effective_player_index(controller) == port) {
+      // Swapped onto the mover's old port (one with none: the lowest free one).
+      const int32_t to = from >= 0 ? from : lowest_free_port(port);
+      controller.m_portSettled = true;
+      controller.m_playerIndex = to;
+      Log.info("controller '{}' swapped from port {} to port {}", controller.m_name, port + 1, to + 1);
+    }
+  }
+  it->second.m_portSettled = true;
+  it->second.m_waitingForPort = false;
+  it->second.m_playerIndex = port;
+  g_leftPort[port] = {};
+  Log.info("controller '{}' moved from port {} to port {}", it->second.m_name, from + 1, port + 1);
+  g_settlingPorts = false;
+  flush_player_indexes();
+}
+
+void forget_left_controllers() noexcept {
+  g_leftPort = {};
+  // The spares that waited for a port get one now (the lowest free).
+  bool any = false;
+  for (auto& [instance, controller] : g_GameControllers) {
+    if (controller.m_waitingForPort && effective_player_index(controller) < 0) {
+      controller.m_portSettled = false;
+      any = true;
+    }
+  }
+  if (any) {
+    place_new_controllers();
   }
 }
 
@@ -670,22 +664,6 @@ void set_device_rumble_intensity(const uint16_t low_freq_intensity, const uint16
 }
 
 uint32_t controller_count() noexcept { return g_GameControllers.size(); }
-
-void persist_controller_for_player(uint32_t player, const GameController* controller) noexcept {
-  if (player >= PAD_MAX_CONTROLLERS) {
-    return;
-  }
-
-  ensure_port_preferences_loaded();
-  if (controller != nullptr) {
-    g_portPreferences[player].state = PortPreferenceState::Controller;
-    g_portPreferences[player].identity = controller_identity(*controller);
-  } else {
-    g_portPreferences[player].state = PortPreferenceState::None;
-    g_portPreferences[player].identity = {};
-  }
-  save_port_preferences();
-}
 
 void initialize() noexcept {
   /* Make sure we initialize everything input related now, this will automatically add all of the connected controllers

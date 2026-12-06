@@ -304,10 +304,11 @@ private:
       }
     }
 
-    const float stickDeadZone = deadZones.useDeadzones ? deadZones.stickDeadZone / 32767.f : 0.f;
-    const float substickDeadZone = deadZones.useDeadzones ? deadZones.substickDeadZone / 32767.f : 0.f;
+    // Stick dead zones are applied radially to the combined stick in PortState::read
+    // (apply_radial_dead_zone), not per axis here: a per-axis cut zeroes the small axis of a
+    // diagonal and makes each axis jump from 0 straight to the dead-zone edge.
     for (const auto& mapping : axes) {
-      const auto target = axis_target(mapping.padAxis, stickDeadZone, substickDeadZone);
+      const auto target = axis_target(mapping.padAxis, 0.f, 0.f);
       const auto input = controller_input(mapping, controller);
       if (target.control == kInvalidControlId || !input) {
         continue;
@@ -372,6 +373,31 @@ private:
     }
   }
 };
+
+// Outer edge: the last few percent of travel already read as full tilt, so a stick that tops out
+// a little short of its axis maximum (worn, or a pad whose calibration reads 0.95) still reaches
+// full lock.
+constexpr float kStickOuterZone = 0.05f;
+
+// Scaled radial dead zone: inside the circle of radius `zone` the stick is centred; past it the
+// distance is rescaled so the edge of the zone reads 0 and 1 - kStickOuterZone reads full, with no
+// jump. Direction is kept. The magnitude is not capped at 1 (a square-ish gate's corners keep their
+// reach); to_stick clamps each axis.
+void apply_radial_dead_zone(float& x, float& y, float zone) {
+  if (zone <= 0.f) {
+    return;
+  }
+  zone = std::min(zone, 0.9f);
+  const float magnitude = std::sqrt(x * x + y * y);
+  if (magnitude <= zone) {
+    x = 0.f;
+    y = 0.f;
+    return;
+  }
+  const float scale = (magnitude - zone) / (1.f - kStickOuterZone - zone) / magnitude;
+  x *= scale;
+  y *= scale;
+}
 
 s8 to_stick(float value) { return static_cast<s8>(std::clamp(std::lround(value * 127.f), -127l, 127l)); }
 
@@ -461,10 +487,19 @@ struct PortState {
         status.extButton |= kExtButtons[i].second;
       }
     }
-    status.stickX = to_stick(gameplay.value(c.leftX));
-    status.stickY = to_stick(gameplay.value(c.leftY));
-    status.substickX = to_stick(gameplay.value(c.rightX));
-    status.substickY = to_stick(gameplay.value(c.rightY));
+    float leftX = gameplay.value(c.leftX);
+    float leftY = gameplay.value(c.leftY);
+    float rightX = gameplay.value(c.rightX);
+    float rightY = gameplay.value(c.rightY);
+    // A virtual status (test pads, scripts) is already the stick the game should see.
+    if (inputs.deadZones.useDeadzones && !virtualStatus) {
+      apply_radial_dead_zone(leftX, leftY, inputs.deadZones.stickDeadZone / 32767.f);
+      apply_radial_dead_zone(rightX, rightY, inputs.deadZones.substickDeadZone / 32767.f);
+    }
+    status.stickX = to_stick(leftX);
+    status.stickY = to_stick(leftY);
+    status.substickX = to_stick(rightX);
+    status.substickY = to_stick(rightY);
     status.triggerLeft = to_trigger(gameplay.value(c.triggerL));
     status.triggerRight = to_trigger(gameplay.value(c.triggerR));
 

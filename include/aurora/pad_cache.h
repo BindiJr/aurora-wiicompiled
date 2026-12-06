@@ -70,6 +70,9 @@ Uint16 aurora_GetGamepadProduct(SDL_Gamepad* gamepad);
 const char* aurora_GetGamepadName(SDL_Gamepad* gamepad);
 // Sets SDL's player index (which drives player LEDs): queued for the input thread when it runs.
 void aurora_SetGamepadPlayerIndex(SDL_Gamepad* gamepad, int player_index);
+// Writes every gamepad's player lights again, in about delay_ms (something outside the game, such as
+// Steam Input switching layouts, may have changed them).
+void aurora_ReassertPlayerLights(unsigned delay_ms);
 // The gamepad the input thread opened for this newly connected device, handed over with its reference
 // (aurora closes it with aurora_CloseGamepad) and its details; nullptr when the thread isn't running
 // or couldn't open it (then SDL_OpenGamepad as before).
