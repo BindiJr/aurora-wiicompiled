@@ -54,6 +54,7 @@ struct GameController : ControllerMapping {
   std::string m_guid;
   std::string m_serial; // normalized
   Sint32 m_initialPlayerIndex = -1; // SDL's player index at connect
+  Sint32 m_sdlPlayerIndex = -1;     // the player index SDL has (and the pad's player lights show)
 
   // GC Pocket+ keeps vibrating after a hard stop; it needs an ordinary stop instead.
   bool m_gameCubeUseOrdinaryStop = false;

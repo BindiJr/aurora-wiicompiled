@@ -406,6 +406,66 @@ static bool HIDAPI_DriverWii_InitDevice(SDL_HIDAPI_Device *device)
     values[1] = (((float)z - ctx->m_fAccelZeroG[2]) / ctx->m_fAccelPerG[2]) * SDL_STANDARD_GRAVITY;
     values[2] = (((float)y - ctx->m_fAccelZeroG[1]) / ctx->m_fAccelPerG[1]) * SDL_STANDARD_GRAVITY;
 ]==])
+
+  # Raw input pairs Xbox pads with their Windows.Gaming.Input gamepad (triggers, rumble) and reads every
+  # WGI gamepad on each joystick update (RAWINPUT_UpdateWindowsGamingInput: GetCurrentReading, and the
+  # gamepad list after an added/removed event). Reading a gamepad whose device is being torn down crashed
+  # inside Windows.Gaming.Input (Wiicompiled playtest, Dec 5, 2026: SEH 0xC0000005 in
+  # RtlLeaveCriticalSection, while the user's Xbox pads all turned off one after another). Each WGI
+  # added/removed event, and each raw input device going away, now pauses those WGI reads for a second,
+  # so the rest of a burst of disconnects isn't read mid-teardown; then they resume (pairing, triggers
+  # and rumble unchanged).
+  set(_rawinput "${sdl_source_dir}/src/joystick/windows/SDL_rawinputjoystick.c")
+  if (NOT EXISTS "${_rawinput}")
+    message(FATAL_ERROR "aurora: SDL3 source tree at ${sdl_source_dir} has no SDL_rawinputjoystick.c")
+  endif ()
+  _aurora_sdl3_replace("${_rawinput}" "WGI pairing: quiet period field"
+[==[    bool need_device_list_update;
+    int ref_count;]==]
+[==[    bool need_device_list_update;
+    volatile Uint64 quiet_until; /* Wiicompiled: no WGI reads until then (a pad was just added or removed) */
+    int ref_count;]==])
+  _aurora_sdl3_replace("${_rawinput}" "WGI pairing: quiet after a WGI gamepad is added"
+[==[IEventHandler_CGamepadVtbl_InvokeAdded(__FIEventHandler_1_Windows__CGaming__CInput__CGamepad *This, IInspectable *sender, __x_ABI_CWindows_CGaming_CInput_CIGamepad *e)
+{
+    wgi_state.need_device_list_update = true;]==]
+[==[IEventHandler_CGamepadVtbl_InvokeAdded(__FIEventHandler_1_Windows__CGaming__CInput__CGamepad *This, IInspectable *sender, __x_ABI_CWindows_CGaming_CInput_CIGamepad *e)
+{
+    wgi_state.quiet_until = SDL_GetTicks() + 1000; /* Wiicompiled */
+    wgi_state.need_device_list_update = true;]==])
+  _aurora_sdl3_replace("${_rawinput}" "WGI pairing: quiet after a WGI gamepad is removed"
+[==[IEventHandler_CGamepadVtbl_InvokeRemoved(__FIEventHandler_1_Windows__CGaming__CInput__CGamepad *This, IInspectable *sender, __x_ABI_CWindows_CGaming_CInput_CIGamepad *e)
+{
+    wgi_state.need_device_list_update = true;]==]
+[==[IEventHandler_CGamepadVtbl_InvokeRemoved(__FIEventHandler_1_Windows__CGaming__CInput__CGamepad *This, IInspectable *sender, __x_ABI_CWindows_CGaming_CInput_CIGamepad *e)
+{
+    wgi_state.quiet_until = SDL_GetTicks() + 1000; /* Wiicompiled */
+    wgi_state.need_device_list_update = true;]==])
+  _aurora_sdl3_replace("${_rawinput}" "WGI pairing: no reads during the quiet period"
+[==[    if (!wgi_state.dirty) {
+        return true;
+    }
+
+    wgi_state.dirty = false;]==]
+[==[    if (!wgi_state.dirty) {
+        return true;
+    }
+
+    if (SDL_GetTicks() < wgi_state.quiet_until) {
+        return true; /* Wiicompiled: a pad was just added or removed; still dirty, read once it's quiet */
+    }
+
+    wgi_state.dirty = false;]==])
+  _aurora_sdl3_replace("${_rawinput}" "WGI pairing: quiet after a raw input device goes away"
+[==[static void RAWINPUT_DelDevice(SDL_RAWINPUT_Device *device, bool send_event)
+{
+    SDL_RAWINPUT_Device *curr, *last;]==]
+[==[static void RAWINPUT_DelDevice(SDL_RAWINPUT_Device *device, bool send_event)
+{
+    SDL_RAWINPUT_Device *curr, *last;
+#ifdef SDL_JOYSTICK_RAWINPUT_WGI
+    wgi_state.quiet_until = SDL_GetTicks() + 1000; /* Wiicompiled: see AuroraSDL3Patches.cmake */
+#endif]==])
 endfunction()
 
 # Script mode (FetchContent PATCH_COMMAND).

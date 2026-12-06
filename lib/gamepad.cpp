@@ -292,16 +292,32 @@ int identity_score(const ControllerIdentity& saved, const ControllerIdentity& cu
   return sameDevice ? kScoreVidPid : 0;
 }
 
-void assign_player_index(GameController& controller, int32_t port) {
-  // apply_port_preferences re-assigns every controller after each plug or unplug, nearly always to
-  // the port it already has. SDL's copy is set through the input thread (its setter takes the
-  // controller lock, held by the device rescan right then) and only when the port really changes.
-  if (controller.m_playerIndex != port) {
-    // (Logged: a pad whose player lights show its port goes dark at -1; Wiicompiled reconnect checks.)
-    Log.info("controller '{}' player index {} -> {}", controller.m_name, controller.m_playerIndex, port);
-    aurora_SetGamepadPlayerIndex(controller.m_controller, port);
+// While a plug or unplug is being settled (add_controller, refresh_controller, remove_controller:
+// ensure_player_index, then apply_port_preferences), ports change on aurora's copy only, and SDL is told
+// each controller's final port once, at the end (flush_player_indexes). Telling it every step lit a
+// reconnected pad's player lights for its first guess, then turned them off or over when the saved ports
+// moved it (Wiicompiled playtest, Dec 5, 2026).
+bool g_settlingPorts = false;
+
+// SDL's copy (through the input thread: its setter takes the controller lock, held by the device rescan
+// right then), for each controller whose port differs from what SDL has.
+void flush_player_indexes() {
+  for (auto& [instance, controller] : g_GameControllers) {
+    if (controller.m_sdlPlayerIndex != controller.m_playerIndex) {
+      // (Logged: a pad whose player lights show its port goes dark at -1.)
+      Log.info("controller '{}' player index {} -> {}", controller.m_name, controller.m_sdlPlayerIndex,
+               controller.m_playerIndex);
+      aurora_SetGamepadPlayerIndex(controller.m_controller, controller.m_playerIndex);
+      controller.m_sdlPlayerIndex = controller.m_playerIndex;
+    }
   }
+}
+
+void assign_player_index(GameController& controller, int32_t port) {
   controller.m_playerIndex = port;
+  if (!g_settlingPorts) {
+    flush_player_indexes();
+  }
 }
 
 // The port a controller is on: aurora's own copy, which every change of SDL's index goes through
@@ -326,9 +342,9 @@ void apply_port_preferences() noexcept {
     current[instance] = effective_player_index(controller);
   }
   // The ports are worked out on aurora's copy (m_playerIndex) first and SDL is told only what really
-  // changed, at the end: clearing a port through SDL and then giving it back sent the pad index -1 and
-  // then its port, and a pad whose player lights show its port (Switch Pro, DualSense) went dark for
-  // about a second after every plug or unplug, its own reconnect included (Wiicompiled, Dec 5, 2026).
+  // changed, at the end (flush_player_indexes): clearing a port through SDL and then giving it back sent
+  // the pad index -1 and then its port, and a pad whose player lights show its port (Switch Pro,
+  // DualSense) went dark for about a second after every plug or unplug (Wiicompiled, Dec 5, 2026).
   for (auto& [instance, controller] : g_GameControllers) {
     const int32_t player = effective_player_index(controller);
     if (player >= 0 && player < PAD_MAX_CONTROLLERS && g_portPreferences[player].state != PortPreferenceState::Unset) {
@@ -394,14 +410,8 @@ void apply_port_preferences() noexcept {
       }
     }
   }
-  // SDL's copy, for the controllers whose port really changed.
-  for (auto& [instance, controller] : g_GameControllers) {
-    const auto before = current.find(instance);
-    if (before == current.end() || before->second != controller.m_playerIndex) {
-      Log.info("controller '{}' player index {} -> {} (port preferences)", controller.m_name,
-               before == current.end() ? -1 : before->second, controller.m_playerIndex);
-      aurora_SetGamepadPlayerIndex(controller.m_controller, controller.m_playerIndex);
-    }
+  if (!g_settlingPorts) {
+    flush_player_indexes();
   }
   if (upgraded) {
     save_port_preferences();
@@ -525,6 +535,7 @@ SDL_JoystickID add_controller(SDL_JoystickID which) noexcept {
     controller.m_name = info.name;
     controller.m_guid = info.guid;
     controller.m_initialPlayerIndex = info.playerIndex;
+    controller.m_sdlPlayerIndex = info.playerIndex; // (SDL gave it one at open: its lights show it now)
     if (controller.m_isGameCube ||
         (aurora_GetGamepadType(ctrl) == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO && controller.m_pid == 0x2073)) {
       controller.m_deadZones.emulateTriggers = false;
@@ -536,8 +547,11 @@ SDL_JoystickID add_controller(SDL_JoystickID which) noexcept {
              !controller.m_name.empty() ? controller.m_name.c_str() : "unknown", instance, controller.m_vid,
              controller.m_pid, static_cast<int>(aurora_GetGamepadType(ctrl)));
     g_GameControllers[instance] = controller;
+    g_settlingPorts = true;
     ensure_player_index(g_GameControllers[instance]);
     apply_port_preferences();
+    g_settlingPorts = false;
+    flush_player_indexes();
 #if defined(SDL_PLATFORM_MACOS)
     // First-use convenience only: never override a saved assignment or None.
     if (g_portPreferences[0].state == PortPreferenceState::Unset) {
@@ -574,8 +588,11 @@ bool refresh_controller(SDL_JoystickID instance) noexcept {
   // The SDL mapping changed underneath us; drop the cached PAD bindings so they
   // are rebuilt from the new one.
   it->second.m_mappingLoaded = false;
+  g_settlingPorts = true;
   ensure_player_index(it->second);
   apply_port_preferences();
+  g_settlingPorts = false;
+  flush_player_indexes();
   return true;
 }
 
