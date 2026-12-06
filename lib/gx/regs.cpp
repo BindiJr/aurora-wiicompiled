@@ -15,7 +15,10 @@ struct RegHandler {
   Fn decode = nullptr; // if null: no decoded state, shadow only
   u8 dirty = 0;
   bool alwaysHandle = false; // handler has side effects (e.g. EFB copy trigger, stub logging)
+  u8 sections = PipeAll;     // with DirtyPipeline: the parts of the pipeline config it can change
 };
+// Scalar fields only (depth, blend, fog type, alpha compare...): rebuilt on every populate.
+constexpr u8 PipeScalars = 0;
 
 Vec4<float> unpack_color(u32 packed) noexcept {
   return {
@@ -391,7 +394,7 @@ void bp_fog_range_base(u8, u32 value) noexcept {
   g_gxState.fog.rangeCenter = static_cast<s16>(reg_get(value, 10, 0)) - 342;
   const bool rangeEnabled = reg_get(value, 1, 10) != 0;
   if (g_gxState.fog.rangeEnabled != rangeEnabled) {
-    g_gxState.dirty |= DirtyPipeline;
+    g_gxState.dirty |= DirtyPipeline; // a scalar field: no section
   }
   g_gxState.fog.rangeEnabled = rangeEnabled;
 }
@@ -545,29 +548,29 @@ constexpr auto kBpRegs = [] {
   for (auto& reg : regs) {
     reg = {bp_unhandled};
   }
-  regs[0x00] = {bp_gen_mode, DirtyPipeline};
+  regs[0x00] = {bp_gen_mode, DirtyPipeline, false, PipeTev | PipeXf}; // stage, texgen, ind counts
   for (u8 r = 0x06; r <= 0x0E; ++r) {
     regs[r] = {bp_ind_mtx, DirtyUniform};
   }
   regs[0x0F] = {}; // Indirect texture map mask
   for (u8 r = 0x10; r <= 0x1F; ++r) {
-    regs[r] = {bp_tev_ind, DirtyPipeline};
+    regs[r] = {bp_tev_ind, DirtyPipeline, false, PipeTev};
   }
   regs[0x20] = {bp_scissor};
   regs[0x21] = {bp_scissor};
   regs[0x22] = {bp_line_point_size, DirtyUniform};
-  regs[0x25] = {bp_ind_scale, DirtyPipeline};
-  regs[0x26] = {bp_ind_scale, DirtyPipeline};
-  regs[0x27] = {bp_ind_ref, DirtyPipeline};
+  regs[0x25] = {bp_ind_scale, DirtyPipeline, false, PipeTev};
+  regs[0x26] = {bp_ind_scale, DirtyPipeline, false, PipeTev};
+  regs[0x27] = {bp_ind_ref, DirtyPipeline, false, PipeTev};
   for (u8 r = 0x28; r <= 0x2F; ++r) {
-    regs[r] = {bp_tref, DirtyPipeline};
+    regs[r] = {bp_tref, DirtyPipeline, false, PipeTev};
   }
   for (u8 r = 0x30; r <= 0x3F; ++r) {
     regs[r] = {bp_su_scale, DirtyUniform};
   }
-  regs[0x40] = {bp_z_mode, DirtyPipeline};
-  regs[0x41] = {bp_cmode0, DirtyPipeline};
-  regs[0x42] = {bp_cmode1, DirtyPipeline};
+  regs[0x40] = {bp_z_mode, DirtyPipeline, false, PipeScalars};
+  regs[0x41] = {bp_cmode0, DirtyPipeline, false, PipeScalars};
+  regs[0x42] = {bp_cmode1, DirtyPipeline, false, PipeScalars};
   regs[0x43] = {bp_pe_ctrl, DirtyPipeline};
   regs[0x4F] = {bp_clear_ra};
   regs[0x50] = {bp_clear_bg};
@@ -588,8 +591,8 @@ constexpr auto kBpRegs = [] {
     }
   }
   for (u8 r = 0xC0; r <= 0xDE; r += 2) {
-    regs[r] = {bp_tev_color, DirtyPipeline};
-    regs[r + 1] = {bp_tev_alpha, DirtyPipeline};
+    regs[r] = {bp_tev_color, DirtyPipeline, false, PipeTev};
+    regs[r + 1] = {bp_tev_alpha, DirtyPipeline, false, PipeTev};
   }
   for (u8 r = 0xE0; r <= 0xE7; ++r) {
     regs[r] = {bp_tev_reg, DirtyUniform};
@@ -604,10 +607,10 @@ constexpr auto kBpRegs = [] {
   regs[0xF1] = {bp_fog3, DirtyPipeline | DirtyUniform}; // fog.type affects shader
   regs[0xF2] = {bp_fog_color, DirtyUniform};
 	regs[0xF4] = {bp_z_texture_bias, DirtyUniform};
-	regs[0xF5] = {bp_z_texture_control, DirtyPipeline | DirtyUniform};
-  regs[0xF3] = {bp_alpha_compare, DirtyPipeline};
+	regs[0xF5] = {bp_z_texture_control, DirtyPipeline | DirtyUniform, false, PipeTev}; // the last stage reads it
+  regs[0xF3] = {bp_alpha_compare, DirtyPipeline, false, PipeScalars};
   for (u8 r = 0xF6; r <= 0xFD; ++r) {
-    regs[r] = {bp_ksel, DirtyPipeline};
+    regs[r] = {bp_ksel, DirtyPipeline, false, PipeTev};
   }
   return regs;
 }();
@@ -622,6 +625,7 @@ void set_tex_mtx_index(u32 texCoord, u32 index) noexcept {
   }
   g_gxState.tcgs[texCoord].mtx = texMtx;
   g_gxState.dirty |= DirtyPipeline;
+  g_gxState.pipeSections |= PipeXf;
 }
 
 void cp_mtx_index(u8, u32 value) noexcept {
@@ -746,16 +750,16 @@ constexpr auto kCpRegs = [] {
   std::array<RegHandler, 0x100> regs{};
   regs[0x30] = {cp_mtx_index, DirtyImmediates};
   regs[0x40] = {cp_mtx_index_b};
-  regs[0x50] = {cp_vcd_lo, DirtyPipeline};
-  regs[0x60] = {cp_vcd_hi, DirtyPipeline};
+  regs[0x50] = {cp_vcd_lo, DirtyPipeline, false, PipeVtx};
+  regs[0x60] = {cp_vcd_hi, DirtyPipeline, false, PipeVtx};
   for (u8 i = 0; i < 8; ++i) {
-    regs[0x70 + i] = {cp_vat_a, DirtyPipeline};
-    regs[0x80 + i] = {cp_vat_b, DirtyPipeline};
-    regs[0x90 + i] = {cp_vat_c, DirtyPipeline};
+    regs[0x70 + i] = {cp_vat_a, DirtyPipeline, false, PipeVtx};
+    regs[0x80 + i] = {cp_vat_b, DirtyPipeline, false, PipeVtx};
+    regs[0x90 + i] = {cp_vat_c, DirtyPipeline, false, PipeVtx};
   }
   for (u8 i = 0; i < 0x10; ++i) {
     regs[0xA0 + i] = {cp_arraybase_unsupported, 0, /* alwaysHandle */ true};
-    regs[0xB0 + i] = {cp_array_stride, DirtyPipeline};
+    regs[0xB0 + i] = {cp_array_stride, DirtyPipeline, false, PipeVtx};
   }
   return regs;
 }();
@@ -817,6 +821,7 @@ void xf_mtx_index_a(u8, u32 value) noexcept {
     if (g_gxState.tcgs[i].mtx != texMtx) {
       g_gxState.tcgs[i].mtx = texMtx;
       g_gxState.dirty |= DirtyPipeline;
+      g_gxState.pipeSections |= PipeXf;
     }
   }
 }
@@ -901,7 +906,7 @@ constexpr auto kXfRegs = [] {
   }
   for (u8 r = 0x0E; r <= 0x11; ++r) {
     // Writes both the channel config (shader) and the light mask (uniform)
-    regs[r] = {xf_chan_ctrl, DirtyPipeline | DirtyUniform};
+    regs[r] = {xf_chan_ctrl, DirtyPipeline | DirtyUniform, false, PipeXf};
   }
   regs[0x18] = {xf_mtx_index_a, DirtyImmediates};
   regs[0x19] = {xf_mtx_index_b, DirtyPipeline};
@@ -909,13 +914,13 @@ constexpr auto kXfRegs = [] {
   for (u8 r = 0x1A; r <= 0x26; ++r) {
     regs[r] = {};
   }
-  regs[0x12] = {xf_dual_tex, DirtyPipeline};
-  regs[0x3F] = {xf_num_texgens, DirtyPipeline};
+  regs[0x12] = {xf_dual_tex, DirtyPipeline, false, PipeXf};
+  regs[0x3F] = {xf_num_texgens, DirtyPipeline, false, PipeTev | PipeXf}; // stages clamp their coordinate to it
   for (u8 r = 0x40; r <= 0x4F; ++r) {
-    regs[r] = {xf_texgen, DirtyPipeline};
+    regs[r] = {xf_texgen, DirtyPipeline, false, PipeXf};
   }
   for (u8 r = 0x50; r <= 0x57; ++r) {
-    regs[r] = {xf_post_mtx, DirtyPipeline};
+    regs[r] = {xf_post_mtx, DirtyPipeline, false, PipeXf};
   }
   return regs;
 }();
@@ -1021,6 +1026,9 @@ void handle_bp(u32 value) noexcept {
   g_gxState.bpRegValid.set(regId);
   cache[regId] = value;
   g_gxState.dirty |= reg.dirty;
+  if ((reg.dirty & DirtyPipeline) != 0) {
+    g_gxState.pipeSections |= reg.sections;
+  }
   if (reg.decode != nullptr) {
     reg.decode(static_cast<u8>(regId), value);
   }
@@ -1036,6 +1044,9 @@ void handle_cp(u8 addr, u32 value) noexcept {
     g_gxState.cpRegCache[addr] = value;
   }
   g_gxState.dirty |= reg.dirty;
+  if ((reg.dirty & DirtyPipeline) != 0) {
+    g_gxState.pipeSections |= reg.sections;
+  }
   if (reg.decode != nullptr) {
     reg.decode(addr, value);
   }
@@ -1234,6 +1245,9 @@ void handle_xf(u16 addr, std::span<const u8> data) noexcept {
     }
     const RegHandler& info = kXfRegs[reg];
     g_gxState.dirty |= info.dirty;
+    if ((info.dirty & DirtyPipeline) != 0) {
+      g_gxState.pipeSections |= info.sections;
+    }
     if (info.decode != nullptr) {
       info.decode(static_cast<u8>(reg), val);
     }

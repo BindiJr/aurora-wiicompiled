@@ -91,6 +91,7 @@ constexpr size_t BuildPipelinesPerFrame = 1;
 #endif
 static std::vector<std::thread> g_pipelineThreads;
 static std::atomic_bool g_pipelineThreadEnd = false;
+static std::atomic<uint32_t> g_pipelineGeneration = 0;
 static std::condition_variable g_pipelineQueueCv;
 static std::condition_variable g_pipelineReadyCv;
 static absl::flat_hash_map<PipelineRef, CompiledPipeline> g_pipelines;
@@ -491,7 +492,8 @@ static void store_pipeline_locked(PipelineRef hash, HashType cacheKey, CompiledP
 }
 
 static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, HashType cacheKey, NewPipelineCallback&& cb,
-                                      PipelinePriority priority = PipelinePriority::Normal) {
+                                      PipelinePriority priority = PipelinePriority::Normal,
+                                      bool* settled = nullptr) {
   ZoneScoped;
 
   const bool blocking = priority == PipelinePriority::Blocking;
@@ -504,6 +506,9 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, HashType cacheKey,
     if (const auto it = g_pipelines.find(runtimeKey); it != g_pipelines.end()) {
       if (it->second.main) {
         persist_known_pipeline_locked(cacheKey);
+        if (settled != nullptr) {
+          *settled = true;
+        }
       }
       return runtimeKey;
     }
@@ -570,11 +575,11 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, HashType cacheKey,
 }
 
 static PipelineRef resolve_pipeline(ShaderType type, const gx::PipelineConfig& config, const RenderTargetLayout& layout,
-                                    PipelinePriority priority) {
+                                    PipelinePriority priority, bool* settled = nullptr) {
   const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
   const auto runtimeKey = xxh3_hash(layout.key, cacheKey);
   return find_pipeline_impl(
-      runtimeKey, cacheKey, [config, layout] { return create_pipeline(config, layout); }, priority);
+      runtimeKey, cacheKey, [config, layout] { return create_pipeline(config, layout); }, priority, settled);
 }
 
 static PipelineRef resolve_pipeline(ShaderType type, const clear::PipelineConfig& config,
@@ -1144,6 +1149,16 @@ PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLa
                           blocking ? PipelinePriority::Blocking : PipelinePriority::Normal);
 }
 
+PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking,
+                          bool& settled) {
+  settled = false;
+  remember_pipeline_config(ShaderType::GX, config, current_frame(), false);
+  return resolve_pipeline(ShaderType::GX, config, layout,
+                          blocking ? PipelinePriority::Blocking : PipelinePriority::Normal, &settled);
+}
+
+uint32_t pipeline_cache_generation() noexcept { return g_pipelineGeneration.load(std::memory_order_relaxed); }
+
 #ifdef AURORA_ENABLE_RMLUI
 PipelineRef find_pipeline(const rmlui::PipelineConfig& config) {
   remember_pipeline_config(ShaderType::Rml, config, 0, false);
@@ -1232,6 +1247,7 @@ void shutdown_pipeline_cache() {
   g_pipelineCacheBroken = false;
   g_pipelinesPerFrame = 0;
   g_gpuCachePrunePending = false;
+  g_pipelineGeneration.fetch_add(1, std::memory_order_relaxed);
   g_pipelines.clear();
   g_requiredPipelines.clear();
   g_knownPipelines.clear();

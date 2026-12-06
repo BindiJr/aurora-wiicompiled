@@ -76,6 +76,17 @@ enum DirtyFlag : u8 {
   DirtyAll = DirtyPipeline | DirtyTextures | DirtyUniform | DirtyImmediates,
 };
 
+// Which parts of the pipeline config a DirtyPipeline came from (GXState::pipeSections), so
+// populate_pipeline_config_sections can leave the other parts as they are. The cheap scalar fields
+// are rebuilt every time and have no bit. Code that sets DirtyPipeline without knowing which part
+// it touched must set PipeAll.
+enum PipeSection : u8 {
+  PipeVtx = 1 << 0, // attribute layout: vertex descriptor, the format row, array strides
+  PipeTev = 1 << 1, // TEV stages, swap table, indirect stages
+  PipeXf = 1 << 2,  // colour channels and texgens
+  PipeAll = PipeVtx | PipeTev | PipeXf,
+};
+
 struct DrawImmediateData {
   u32 vtxStart = 0;
   u32 currentPnMtx = 0;
@@ -432,6 +443,7 @@ struct GXState {
   u16 lastVtxSize = 0;
   GXVtxFmt lastVtxFmt = GX_MAX_VTXFMT;
   u8 dirty = DirtyAll;
+  u8 pipeSections = PipeAll; // meaningful while DirtyPipeline is set; cleared with it
 
   // Shadow registers
   std::array<u32, 0x100> bpRegCache = [] {
@@ -578,6 +590,11 @@ struct BindGroupRanges {
   std::array<gfx::Range, MaxIndexAttr> vaRanges{};
 };
 void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept;
+// The same result as populate_pipeline_config, given that `config` holds what it produced for the
+// state as it was before the changes named by `sections` (PipeSection bits): only those parts and
+// the scalar fields are rebuilt.
+void populate_pipeline_config_sections(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt,
+                                       u8 sections) noexcept;
 wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::RenderTargetLayout& layout,
                                     const PipelineOptions& options, ArrayRef<wgpu::VertexBufferLayout> vtxBuffers,
                                     wgpu::ShaderModule shader, const char* label) noexcept;

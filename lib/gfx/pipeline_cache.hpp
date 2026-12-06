@@ -38,6 +38,14 @@ void end_pipeline_frame();
 void rebuild_pipeline_cache();
 
 PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking = false);
+// The same call, also reporting whether it found the pipeline compiled. From then on a repeat with
+// the same arguments only returns the same ref (its config is recorded and persisted), for as long
+// as pipeline_cache_generation() stays the same and the frame counter does not go back; a caller
+// may then keep the ref and skip the call.
+PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking,
+                          bool& settled);
+// Changes whenever the cache forgets pipelines.
+uint32_t pipeline_cache_generation() noexcept;
 PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking = false);
 PipelineRef find_pipeline(const rmlui::PipelineConfig& config);
 

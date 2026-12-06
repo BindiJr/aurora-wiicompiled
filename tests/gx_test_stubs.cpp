@@ -159,6 +159,10 @@ uint32_t g_testPipelineBuildCount = 0;
 void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept {
   ++g_testPipelineBuildCount;
 }
+void populate_pipeline_config_sections(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt,
+                                       u8 sections) noexcept {
+  ++g_testPipelineBuildCount;
+}
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept { return {}; }
 ShaderInfo build_shader_info(const ShaderConfig& config) noexcept { return {}; }
 gfx::Range build_uniform(const ShaderInfo& info) noexcept { return {.size = 1}; }
@@ -219,6 +223,14 @@ template <>
 PipelineRef pipeline_ref<gx::PipelineConfig>(const gx::PipelineConfig& config) {
   return 0;
 }
+// The GX draw path looks pipelines up through these (command_processor.cpp's front table).
+PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking,
+                          bool& settled) {
+  settled = false;
+  return 0;
+}
+uint32_t pipeline_cache_generation() noexcept { return 0; }
+uint32_t current_frame() noexcept { return 0; }
 gx::DrawData g_testLastDraw{};
 uint32_t g_testDrawCount = 0;
 std::atomic<uint32_t> g_testProcessedDrawCount{0};

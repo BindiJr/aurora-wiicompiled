@@ -519,9 +519,23 @@ wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::Ren
 
 void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept {
   ZoneScoped;
-
-  const auto& vtxFmt = g_gxState.vtxFmts[fmt];
+  // Every byte of the result is set below (the struct has no padding), so nothing of the old
+  // contents survives.
   config.shaderConfig = {};
+  populate_pipeline_config_sections(config, primitive, fmt, PipeAll);
+}
+
+// The parts mirror populate_pipeline_config's original single pass. A part that is rebuilt is
+// zeroed first where the single pass relied on the zeroed shader config (entries past the stage,
+// texgen and indirect counts). AURORA_PIPE_INCREMENTAL=check (command_processor.cpp) compares the
+// result with the whole rebuild on every draw that uses it.
+void populate_pipeline_config_sections(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt,
+                                       u8 sections) noexcept {
+  // Scalars: always.
+  // The bit-fields share bytes with padding bits the whole rebuild leaves zero.
+  config.shaderConfig.pad1 = 0;
+  config.shaderConfig.pad2 = 0;
+  config.shaderConfig.zTextureFormat = 0;
 	config.shaderConfig.forceAlphaOne = !g_gxState.colorUpdate && g_gxState.alphaUpdate &&
 		g_gxState.dstAlpha != UINT32_MAX && g_gxState.dstAlpha != 0;
   config.shaderConfig.fogType = g_gxState.fog.type;
@@ -530,48 +544,52 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
 		config.shaderConfig.zTextureFormat = g_gxState.zTextureFormat;
 	}
   config.shaderConfig.fogRangeEnabled = g_gxState.fog.rangeEnabled;
-  u8 vtxOffset = 0;
-  for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
-    const auto attr = static_cast<GXAttr>(i);
-    const auto type = g_gxState.vtxDesc[i];
-    auto& mapping = config.shaderConfig.attrs[i];
-    if (type == GX_NONE) {
-      mapping = {};
-      continue;
+  if ((sections & PipeVtx) != 0) {
+    const auto& vtxFmt = g_gxState.vtxFmts[fmt];
+    config.shaderConfig.attrs = {};
+    u8 vtxOffset = 0;
+    for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
+      const auto attr = static_cast<GXAttr>(i);
+      const auto type = g_gxState.vtxDesc[i];
+      auto& mapping = config.shaderConfig.attrs[i];
+      if (type == GX_NONE) {
+        mapping = {};
+        continue;
+      }
+      const auto& attrFmt = vtxFmt.attrs[i];
+      const auto cnt = comp_cnt_count(attr, attrFmt.cnt);
+      const bool nbt3 = attr == GX_VA_NRM && attrFmt.cnt == GX_NRM_NBT3;
+      mapping = AttrConfig{
+          .attrType = static_cast<u8>(type),
+          .cnt = cnt,
+          .compType = static_cast<u8>(attrFmt.type),
+          .offset = vtxOffset,
+          .stride = 0,
+          .frac = attrFmt.frac,
+          .le = false,
+          .nbt3 = nbt3,
+      };
+      switch (type) {
+      case GX_DIRECT: {
+        vtxOffset += comp_type_size(attr, attrFmt.type) * cnt;
+        break;
+      }
+      case GX_INDEX8:
+        mapping.stride = g_gxState.arrays[i].stride;
+        mapping.le = g_gxState.arrays[i].le;
+        vtxOffset += nbt3 ? 3 : 1;
+        break;
+      case GX_INDEX16:
+        mapping.stride = g_gxState.arrays[i].stride;
+        mapping.le = g_gxState.arrays[i].le;
+        vtxOffset += nbt3 ? 6 : 2;
+        break;
+      default:
+        Log.fatal("populate_pipeline_config: Invalid vertex type {}", type);
+      }
     }
-    const auto& attrFmt = vtxFmt.attrs[i];
-    const auto cnt = comp_cnt_count(attr, attrFmt.cnt);
-    const bool nbt3 = attr == GX_VA_NRM && attrFmt.cnt == GX_NRM_NBT3;
-    mapping = AttrConfig{
-        .attrType = static_cast<u8>(type),
-        .cnt = cnt,
-        .compType = static_cast<u8>(attrFmt.type),
-        .offset = vtxOffset,
-        .stride = 0,
-        .frac = attrFmt.frac,
-        .le = false,
-        .nbt3 = nbt3,
-    };
-    switch (type) {
-    case GX_DIRECT: {
-      vtxOffset += comp_type_size(attr, attrFmt.type) * cnt;
-      break;
-    }
-    case GX_INDEX8:
-      mapping.stride = g_gxState.arrays[i].stride;
-      mapping.le = g_gxState.arrays[i].le;
-      vtxOffset += nbt3 ? 3 : 1;
-      break;
-    case GX_INDEX16:
-      mapping.stride = g_gxState.arrays[i].stride;
-      mapping.le = g_gxState.arrays[i].le;
-      vtxOffset += nbt3 ? 6 : 2;
-      break;
-    default:
-      Log.fatal("populate_pipeline_config: Invalid vertex type {}", type);
-    }
+    config.shaderConfig.vtxStride = vtxOffset;
   }
-  config.shaderConfig.vtxStride = vtxOffset;
   if (primitive == GX_LINES) {
     config.shaderConfig.lineMode = 1;
   } else if (primitive == GX_LINESTRIP) {
@@ -581,61 +599,70 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
   } else {
     config.shaderConfig.lineMode = 0;
   }
-  config.shaderConfig.tevSwapTable = g_gxState.tevSwapTable;
-  for (u8 i = 0; i < g_gxState.numTevStages; ++i) {
-    auto& stage = config.shaderConfig.tevStages[i];
-    stage = g_gxState.tevStages[i];
-    // GX reads texcoord 0 for a coordinate beyond the texgen count, and samples nothing without texgens.
-    if (stage.texCoordId != GX_TEXCOORD_NULL && underlying(stage.texCoordId) >= g_gxState.numTexGens) {
-      const bool zTextureStage = g_gxState.zTextureOp != GX_ZT_DISABLE && i == g_gxState.numTevStages - 1;
-      if (g_gxState.numTexGens == 0 && !zTextureStage) {
-        stage.texCoordId = GX_TEXCOORD_NULL;
-        stage.texMapId = GX_TEXMAP_NULL;
-      } else {
-        stage.texCoordId = GX_TEXCOORD0;
+  if ((sections & PipeTev) != 0) {
+    config.shaderConfig.tevStages = {};
+    config.shaderConfig.indStages = {};
+    config.shaderConfig.tevSwapTable = g_gxState.tevSwapTable;
+    for (u8 i = 0; i < g_gxState.numTevStages; ++i) {
+      auto& stage = config.shaderConfig.tevStages[i];
+      stage = g_gxState.tevStages[i];
+      // GX reads texcoord 0 for a coordinate beyond the texgen count, and samples nothing without texgens.
+      if (stage.texCoordId != GX_TEXCOORD_NULL && underlying(stage.texCoordId) >= g_gxState.numTexGens) {
+        const bool zTextureStage = g_gxState.zTextureOp != GX_ZT_DISABLE && i == g_gxState.numTevStages - 1;
+        if (g_gxState.numTexGens == 0 && !zTextureStage) {
+          stage.texCoordId = GX_TEXCOORD_NULL;
+          stage.texMapId = GX_TEXMAP_NULL;
+        } else {
+          stage.texCoordId = GX_TEXCOORD0;
+        }
+      }
+      // Konstant selectors left over from earlier draws only matter when a pass reads KONST.
+      const auto& c = stage.colorPass;
+      if (c.a != GX_CC_KONST && c.b != GX_CC_KONST && c.c != GX_CC_KONST && c.d != GX_CC_KONST) {
+        stage.kcSel = GX_TEV_KCSEL_1;
+      }
+      const auto& a = stage.alphaPass;
+      if (a.a != GX_CA_KONST && a.b != GX_CA_KONST && a.c != GX_CA_KONST && a.d != GX_CA_KONST) {
+        stage.kaSel = GX_TEV_KASEL_1;
       }
     }
-    // Konstant selectors left over from earlier draws only matter when a pass reads KONST.
-    const auto& c = stage.colorPass;
-    if (c.a != GX_CC_KONST && c.b != GX_CC_KONST && c.c != GX_CC_KONST && c.d != GX_CC_KONST) {
-      stage.kcSel = GX_TEV_KCSEL_1;
+    config.shaderConfig.tevStageCount = g_gxState.numTevStages;
+    for (u8 i = 0; i < g_gxState.numIndStages; ++i) {
+      auto& indStage = config.shaderConfig.indStages[i];
+      indStage = g_gxState.indStages[i];
+      if (underlying(indStage.texCoordId) >= g_gxState.numTexGens) {
+        indStage.texCoordId = GX_TEXCOORD0;
+      }
     }
-    const auto& a = stage.alphaPass;
-    if (a.a != GX_CA_KONST && a.b != GX_CA_KONST && a.c != GX_CA_KONST && a.d != GX_CA_KONST) {
-      stage.kaSel = GX_TEV_KASEL_1;
+    config.shaderConfig.numIndStages = g_gxState.numIndStages;
+  }
+  if ((sections & PipeXf) != 0) {
+    config.shaderConfig.tcgs = {};
+    for (u8 i = 0; i < MaxColorChannels; ++i) {
+      const auto& cc = g_gxState.colorChannelConfig[i];
+      if (cc.lightingEnabled) {
+        config.shaderConfig.colorChannels[i] = cc;
+      } else {
+        // Only matSrc matters when lighting disabled
+        config.shaderConfig.colorChannels[i] = {
+            .matSrc = cc.matSrc,
+        };
+      }
+    }
+    for (u8 i = 0; i < g_gxState.numTexGens; ++i) {
+      auto& tcg = config.shaderConfig.tcgs[i];
+      tcg = g_gxState.tcgs[i];
+      if (tcg.type < GX_TG_BUMP0 || tcg.type > GX_TG_BUMP7 || tcg.embossSrc >= g_gxState.numTexGens) {
+        tcg.embossSrc = 0;
+      }
+      if (!g_gxState.dualTex) {
+        tcg.postMtx = GX_PTIDENTITY;
+        tcg.normalize = false;
+      }
     }
   }
-  config.shaderConfig.tevStageCount = g_gxState.numTevStages;
-  for (u8 i = 0; i < g_gxState.numIndStages; ++i) {
-    auto& indStage = config.shaderConfig.indStages[i];
-    indStage = g_gxState.indStages[i];
-    if (underlying(indStage.texCoordId) >= g_gxState.numTexGens) {
-      indStage.texCoordId = GX_TEXCOORD0;
-    }
-  }
-  config.shaderConfig.numIndStages = g_gxState.numIndStages;
-  for (u8 i = 0; i < MaxColorChannels; ++i) {
-    const auto& cc = g_gxState.colorChannelConfig[i];
-    if (cc.lightingEnabled) {
-      config.shaderConfig.colorChannels[i] = cc;
-    } else {
-      // Only matSrc matters when lighting disabled
-      config.shaderConfig.colorChannels[i] = {
-          .matSrc = cc.matSrc,
-      };
-    }
-  }
-  for (u8 i = 0; i < g_gxState.numTexGens; ++i) {
-    auto& tcg = config.shaderConfig.tcgs[i];
-    tcg = g_gxState.tcgs[i];
-    if (tcg.type < GX_TG_BUMP0 || tcg.type > GX_TG_BUMP7 || tcg.embossSrc >= g_gxState.numTexGens) {
-      tcg.embossSrc = 0;
-    }
-    if (!g_gxState.dualTex) {
-      tcg.postMtx = GX_PTIDENTITY;
-      tcg.normalize = false;
-    }
-  }
+  // Reset first: the whole-config rebuild started from a zeroed shader config.
+  config.shaderConfig.alphaCompare = {};
   if (g_gxState.alphaCompare) {
     config.shaderConfig.alphaCompare = g_gxState.alphaCompare;
   }
@@ -654,23 +681,22 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
     }
     return factor;
   };
-  config = {
-      .shaderConfig = config.shaderConfig,
-      .depthFunc = g_gxState.depthFunc,
-      .cullMode = cullMode,
-      .blendMode = g_gxState.blendMode,
-      .blendFacSrc = blendFactor(g_gxState.blendFacSrc),
-      .blendFacDst = blendFactor(g_gxState.blendFacDst),
-      .blendOp = g_gxState.blendOp,
-      .dstAlpha = alphaUpdate ? g_gxState.dstAlpha : UINT32_MAX,
-      .polygonOffsetBits = std::bit_cast<uint32_t>(polygonOffset),
-      .polygonOffsetScaleBits = std::bit_cast<uint32_t>(polygonOffsetScale),
-      .polygonOffsetClampBits = std::bit_cast<uint32_t>(g_gxState.clamp),
-      .depthCompare = g_gxState.depthCompare,
-      .depthUpdate = g_gxState.depthUpdate,
-      .alphaUpdate = alphaUpdate,
-      .colorUpdate = g_gxState.colorUpdate,
-  };
+  config.version = GXPipelineConfigVersion;
+  config.msaaSamples = 1;
+  config.depthFunc = g_gxState.depthFunc;
+  config.cullMode = cullMode;
+  config.blendMode = g_gxState.blendMode;
+  config.blendFacSrc = blendFactor(g_gxState.blendFacSrc);
+  config.blendFacDst = blendFactor(g_gxState.blendFacDst);
+  config.blendOp = g_gxState.blendOp;
+  config.dstAlpha = alphaUpdate ? g_gxState.dstAlpha : UINT32_MAX;
+  config.polygonOffsetBits = std::bit_cast<uint32_t>(polygonOffset);
+  config.polygonOffsetScaleBits = std::bit_cast<uint32_t>(polygonOffsetScale);
+  config.polygonOffsetClampBits = std::bit_cast<uint32_t>(g_gxState.clamp);
+  config.depthCompare = g_gxState.depthCompare;
+  config.depthUpdate = g_gxState.depthUpdate;
+  config.alphaUpdate = alphaUpdate;
+  config.colorUpdate = g_gxState.colorUpdate;
 }
 
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {

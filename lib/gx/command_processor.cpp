@@ -1,5 +1,7 @@
 #include "command_processor.hpp"
 
+#include "../gfx/frame.hpp"
+#include "../gfx/pipeline_cache.hpp"
 #include "../gfx/recording.hpp"
 #include "../internal.hpp"
 #include "dolphin/gd/GDGeometry.h"
@@ -13,6 +15,8 @@
 #include "texture.hpp"
 
 #include <tracy/Tracy.hpp>
+#include <cstdlib>
+#include <cstring>
 
 #include <algorithm>
 #include <cmath>
@@ -515,12 +519,52 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   bool pipelineReused = false;
   if (!pipelineValid && cache.hasPipeline && cache.targetLayoutKey == targetLayoutKey) {
     static PipelineConfig sScratchConfig;
+    // AURORA_PIPE_INCREMENTAL: 1 = rebuild only the parts of the config whose registers changed
+    // (GXState::pipeSections) on top of the cached config, which is the config of the state before
+    // those changes; unset or 0 = rebuild all of it (the default until the gain is measured);
+    // check = both, compared byte for byte, mismatches logged and the whole rebuild used.
+    static const int sIncremental = [] {
+      const char* v = std::getenv("AURORA_PIPE_INCREMENTAL");
+      if (v != nullptr && std::strcmp(v, "1") == 0) return 1;
+      if (v != nullptr && std::strcmp(v, "check") == 0) return 2;
+      return 0;
+    }();
     sScratchConfig = cache.config;
-    populate_pipeline_config(sScratchConfig, prim, fmt);
+    if (sIncremental == 0) {
+      populate_pipeline_config(sScratchConfig, prim, fmt);
+    } else {
+      // A draw with another format row or primitive, and no register change, lands here too.
+      u8 sections = (state.dirty & DirtyPipeline) != 0 ? state.pipeSections : u8{0};
+      if (cache.fmt != fmt) {
+        sections |= PipeVtx;
+      }
+      populate_pipeline_config_sections(sScratchConfig, prim, fmt, sections);
+      if (sIncremental == 2) {
+        static PipelineConfig sCheckConfig;
+        static uint64_t sChecks = 0, sMismatches = 0;
+        populate_pipeline_config(sCheckConfig, prim, fmt);
+        ++sChecks;
+        if (std::memcmp(&sCheckConfig, &sScratchConfig, sizeof(PipelineConfig)) != 0) {
+          if (++sMismatches <= 20) {
+            size_t at = 0;
+            const auto* a = reinterpret_cast<const uint8_t*>(&sCheckConfig);
+            const auto* b = reinterpret_cast<const uint8_t*>(&sScratchConfig);
+            while (at < sizeof(PipelineConfig) && a[at] == b[at]) ++at;
+            Log.warn("pipeline config check: MISMATCH at byte {} of {} (sections {:#x}, dirty {:#x}, fmt {} was {})", at,
+                     sizeof(PipelineConfig), sections, state.dirty, static_cast<int>(fmt), static_cast<int>(cache.fmt));
+          }
+          sScratchConfig = sCheckConfig;
+        }
+        if (sChecks % 2000000 == 0) {
+          Log.info("pipeline config check: {} checks, {} mismatches", sChecks, sMismatches);
+        }
+      }
+    }
     if (std::memcmp(&sScratchConfig, &cache.config, sizeof(PipelineConfig)) == 0) {
       cache.fmt = fmt;
       cache.lineMode = lineMode;
       state.dirty = (state.dirty & ~DirtyPipeline) | DirtyUniform;
+      state.pipeSections = 0;
       pipelineReused = true;
     } else {
       cache.config = sScratchConfig;
@@ -533,13 +577,108 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     if (!(cache.hasPipeline && cache.targetLayoutKey == targetLayoutKey)) {
       populate_pipeline_config(cache.config, prim, fmt);
     }
-    cache.shaderInfo = build_shader_info(cache.config.shaderConfig);
-    cache.pipelineRef = gfx::pipeline_ref(cache.config);
+    // A race draws with about 120 pipeline configs, and three draws in four switch to another one
+    // of them. The lookup behind pipeline_ref hashes the 2.7 KB config twice, copies it twice and
+    // takes a lock twice, and build_shader_info walks every stage: the table below remembers the
+    // answers per config. An entry is used only when its whole config compares equal and
+    // find_pipeline has said a repeat would change nothing (see pipeline_cache.hpp).
+    // AURORA_PIPE_FRONT: 1 = on, unset or 0 = off (not yet measured; the default flips once it is),
+    // check = look up and also do the full work, compare (mismatches logged) and use the full
+    // work's answers.
+    struct PipeFrontEntry {
+      HashType key = 0;
+      HashType layoutKey = 0;
+      uint32_t generation = 0;
+      uint32_t frame = 0;
+      bool blocking = false;
+      bool valid = false;
+      PipelineConfig config;
+      ShaderInfo info;
+      gfx::PipelineRef ref = 0;
+    };
+    constexpr size_t kPipeFrontSlots = 2048;
+    static std::vector<PipeFrontEntry> sPipeFront;
+    static const int sFrontMode = [] {
+      const char* v = std::getenv("AURORA_PIPE_FRONT");
+      if (v != nullptr && std::strcmp(v, "1") == 0) return 1;
+      if (v != nullptr && std::strcmp(v, "check") == 0) return 2;
+      return 0;
+    }();
+    PipeFrontEntry* frontEntry = nullptr;
+    HashType frontKey = 0;
+    bool frontHit = false;
+    if (sFrontMode != 0) {
+      if (sPipeFront.empty()) {
+        sPipeFront.resize(kPipeFrontSlots);
+      }
+      // Three quarters of the config are TEV stages past the stage count. Every config here comes
+      // from populate_pipeline_config, which leaves those at their defaults, so two configs with
+      // the same count that agree everywhere else are equal: hash and compare only the bytes up
+      // to the last used stage, and from the stage count to the end.
+      const auto* cfg = reinterpret_cast<const uint8_t*>(&cache.config);
+      const size_t stagesAt = offsetof(PipelineConfig, shaderConfig) + offsetof(ShaderConfig, tevStages);
+      const size_t headLen =
+          stagesAt + std::min<size_t>(cache.config.shaderConfig.tevStageCount, MaxTevStages) * sizeof(TevStage);
+      const size_t tailAt = offsetof(PipelineConfig, shaderConfig) + offsetof(ShaderConfig, tevStageCount);
+      const size_t tailLen = sizeof(PipelineConfig) - tailAt;
+      frontKey = xxh3_hash_s(cfg, headLen) ^ (xxh3_hash_s(cfg + tailAt, tailLen) * 0x9E3779B97F4A7C15ull);
+      frontEntry = &sPipeFront[(frontKey >> 7) & (kPipeFrontSlots - 1)];
+      const auto* stored = reinterpret_cast<const uint8_t*>(&frontEntry->config);
+      frontHit = frontEntry->valid && frontEntry->key == frontKey && frontEntry->layoutKey == targetLayoutKey &&
+                 frontEntry->blocking == state.drawsBlocking &&
+                 frontEntry->generation == gfx::pipeline_cache_generation() &&
+                 gfx::current_frame() >= frontEntry->frame && std::memcmp(stored, cfg, headLen) == 0 &&
+                 std::memcmp(stored + tailAt, cfg + tailAt, tailLen) == 0;
+    }
+    if (frontHit && sFrontMode == 1) {
+      cache.shaderInfo = frontEntry->info;
+      cache.pipelineRef = frontEntry->ref;
+    } else {
+      cache.shaderInfo = build_shader_info(cache.config.shaderConfig);
+      bool settled = false;
+      cache.pipelineRef =
+          gfx::find_pipeline(cache.config, gfx::get_render_target_layout(), state.drawsBlocking, settled);
+      if (frontHit) { // check mode
+        static uint64_t sFrontChecks = 0, sFrontMismatches = 0;
+        const ShaderInfo& a = frontEntry->info;
+        const ShaderInfo& b = cache.shaderInfo;
+        const bool same = frontEntry->ref == cache.pipelineRef && a.sampledTexCoords == b.sampledTexCoords &&
+                          a.sampledTextures == b.sampledTextures && a.sampledKColors == b.sampledKColors &&
+                          a.sampledColorChannels == b.sampledColorChannels && a.loadsTevReg == b.loadsTevReg &&
+                          a.writesTevReg == b.writesTevReg && a.usesPTTexMtx == b.usesPTTexMtx &&
+                          a.indexAttr == b.indexAttr && a.usedIndStages == b.usedIndStages &&
+                          a.sampledIndTextures == b.sampledIndTextures && a.usedIndTexMtxs == b.usedIndTexMtxs &&
+                          a.uniformSize == b.uniformSize && a.usesFog == b.usesFog &&
+                          a.usesZTexture == b.usesZTexture && a.lightingEnabled == b.lightingEnabled &&
+                          a.lineMode == b.lineMode && settled &&
+                          std::memcmp(&frontEntry->config, &cache.config, sizeof(PipelineConfig)) == 0;
+        ++sFrontChecks;
+        if (!same && ++sFrontMismatches <= 20) {
+          Log.warn("pipeline front table check: MISMATCH (ref {:#x} against {:#x}, settled {})", frontEntry->ref,
+                   cache.pipelineRef, settled);
+        }
+        if (sFrontChecks % 2000000 == 0) {
+          Log.info("pipeline front table check: {} hits checked, {} mismatches", sFrontChecks, sFrontMismatches);
+        }
+      }
+      if (frontEntry != nullptr && settled) {
+        frontEntry->key = frontKey;
+        frontEntry->layoutKey = targetLayoutKey;
+        frontEntry->generation = gfx::pipeline_cache_generation();
+        frontEntry->frame = gfx::current_frame();
+        frontEntry->blocking = state.drawsBlocking;
+        frontEntry->config = cache.config;
+        frontEntry->info = cache.shaderInfo;
+        frontEntry->ref = cache.pipelineRef;
+        frontEntry->valid = true;
+      }
+    }
     cache.targetLayoutKey = targetLayoutKey;
     cache.fmt = fmt;
     cache.lineMode = lineMode;
     cache.hasPipeline = true;
     state.dirty = (state.dirty & ~DirtyPipeline) | DirtyUniform;
+    state.pipeSections = 0;
     if (!hadPipeline || prevSampledTextures != cache.shaderInfo.sampledTextures ||
         prevSampledIndTextures != cache.shaderInfo.sampledIndTextures) {
       cache.bindGeneration = 0;
@@ -817,6 +956,7 @@ void handle_aurora(ByteReader& reader) noexcept {
       if (array.le != le) {
         // Endianness is baked into the shader
         g_gxState.dirty |= DirtyPipeline;
+        g_gxState.pipeSections |= PipeVtx;
       }
       array.data = newData;
       array.size = arraySize;
