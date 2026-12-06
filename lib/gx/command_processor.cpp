@@ -144,6 +144,7 @@ struct DrawCache {
   GXVtxFmt fmt = GX_MAX_VTXFMT;
   u8 lineMode = 0;
   bool hasPipeline = false;
+  bool pipelineBlocking = false; // drawsBlocking when pipelineRef was looked up
   gfx::Range uniformRange{};
   gfx::Range fogRange{};
   FogRangeLutKey fogRangeKey{};
@@ -560,7 +561,10 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
         }
       }
     }
-    if (std::memcmp(&sScratchConfig, &cache.config, sizeof(PipelineConfig)) == 0) {
+    // A pipeline looked up without blocking may not be built yet: when draws turn blocking, look the same
+    // config up again (blocking), or those draws keep dropping out (audit C4).
+    if (std::memcmp(&sScratchConfig, &cache.config, sizeof(PipelineConfig)) == 0 &&
+        (cache.pipelineBlocking || !state.drawsBlocking)) {
       cache.fmt = fmt;
       cache.lineMode = lineMode;
       state.dirty = (state.dirty & ~DirtyPipeline) | DirtyUniform;
@@ -677,6 +681,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     cache.fmt = fmt;
     cache.lineMode = lineMode;
     cache.hasPipeline = true;
+    cache.pipelineBlocking = state.drawsBlocking;
     state.dirty = (state.dirty & ~DirtyPipeline) | DirtyUniform;
     state.pipeSections = 0;
     if (!hadPipeline || prevSampledTextures != cache.shaderInfo.sampledTextures ||

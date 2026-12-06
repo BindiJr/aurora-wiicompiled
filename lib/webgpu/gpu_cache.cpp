@@ -106,25 +106,16 @@ static bool cache_init_core() {
 
   std::string file = io::fs_path_to_string(cache_path());
   Log.debug("Using dawn cache at {}", file);
-  auto ret = sqlite::open_cache_db(file, &db, Log);
+  bool healthy = true;
+  auto ret = sqlite::open_cache_db(file, &db, Log, &healthy);
 
   if (ret != SQLITE_OK) {
     Log.error("Failed to open database: {}", sqlite3_errmsg(db));
     return false;
   }
 
-  // Do not pass sizes or shader blobs from a damaged database to Dawn.
-  sqlite3_stmt* integrity = nullptr;
-  bool healthy = sqlite3_prepare_v2(db, "PRAGMA quick_check", -1, &integrity, nullptr) == SQLITE_OK;
-
-  if (healthy) {
-    healthy = sqlite3_step(integrity) == SQLITE_ROW;
-    const auto* message = healthy ? sqlite3_column_text(integrity, 0) : nullptr;
-    healthy = message && std::strcmp(reinterpret_cast<const char*>(message), "ok") == 0;
-  }
-
-  sqlite3_finalize(integrity);
-
+  // Do not pass sizes or shader blobs from a damaged database to Dawn. open_cache_db has checked it
+  // (quick_check) and moved a damaged one aside; healthy is false only when it couldn't.
   if (!healthy) {
     Log.warn("Ignoring damaged shader cache; shaders will be compiled normally");
     return false;

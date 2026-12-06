@@ -104,8 +104,13 @@ inline bool passes_quick_check(sqlite3* db) {
 // Opens a cache database. If it is damaged, it is closed and moved aside with its -wal and -shm
 // files (to <name>.damaged), and a fresh one is opened in its place, so a damaged cache is rebuilt
 // instead of staying broken for good. If it can't be moved (another process has it open), the
-// damaged database is returned open and the caller's own handling applies.
-inline int open_cache_db(const std::string& path, sqlite3** db, Module& log) {
+// damaged database is returned open and the caller's own handling applies. *healthy (when given) says
+// whether the database returned passed the check (a fresh one does), so the caller needn't run its own
+// quick_check, which reads the whole database again (~50 ms for a 110 MB shader cache, audit C4).
+inline int open_cache_db(const std::string& path, sqlite3** db, Module& log, bool* healthy = nullptr) {
+  if (healthy != nullptr) {
+    *healthy = true;
+  }
   int ret = sqlite3_open(path.c_str(), db);
   if (ret != SQLITE_OK || passes_quick_check(*db)) {
     return ret;
@@ -124,6 +129,10 @@ inline int open_cache_db(const std::string& path, sqlite3** db, Module& log) {
   std::filesystem::rename(file, aside, ec);
   if (ec) {
     log.warn("Cache database '{}' is damaged and could not be moved aside ({}); leaving it", path, ec.message());
+    if (healthy != nullptr) {
+      *healthy = false;
+    }
+    return sqlite3_open(path.c_str(), db);
   } else {
     for (const char* suffix : {"-wal", "-shm"}) {
       auto from = file;

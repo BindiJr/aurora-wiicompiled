@@ -9,7 +9,8 @@ namespace aurora::gfx::detail {
 
 // 3 frame slots (was 2): with frame interpolation the render worker holds a frame until its real
 // frame is presented, a retrace after the inserted one, so a third slot lets the next frame start
-// recording meanwhile. Slots are command lists; the large staging buffers stay at 5.
+// recording meanwhile. Slots are command lists; the large staging buffers stay at 5, what FrameSlotCount + 3
+// gave with 2 slots (newer upstream has 3 + 3 = 6). 5 against 6 at 8 screens is not measured yet (audit C4).
 inline constexpr size_t FrameSlotCount = 3;
 inline constexpr size_t StagingBufferCount = 5;
 inline constexpr uint64_t StagingBufferSize = UniformBufferSize + VertexBufferSize + IndexBufferSize +
