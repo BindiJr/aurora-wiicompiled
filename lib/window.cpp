@@ -45,6 +45,7 @@ extern "C" void Android_UnlockActivityMutex(void);
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <deque>
@@ -374,16 +375,88 @@ bool is_alt_enter_event(const SDL_Event& event) noexcept {
 
 // Gamepads whose "added" event waits for the input thread to finish opening them.
 std::vector<SDL_JoystickID> g_heldGamepads;
+// Connected gamepads aurora won't keep (it couldn't open them, or ignores them: Apple TV remote), and
+// ones reconcile_gamepads added: not taken up again while they stay connected.
+std::vector<SDL_JoystickID> g_gamepadsTried;
 
 void gamepad_added(SDL_JoystickID which) {
   auto instance = gamepad::add_controller(which);
   if (instance != 0 && instance != static_cast<SDL_JoystickID>(-1)) {
     input::sdl::gamepad_added(instance);
+  } else if (std::find(g_gamepadsTried.begin(), g_gamepadsTried.end(), which) == g_gamepadsTried.end()) {
+    g_gamepadsTried.push_back(which);
   }
   g_events.push_back(AuroraEvent{
       .type = AURORA_CONTROLLER_ADDED,
       .controller = instance,
   });
+}
+
+void gamepad_removed(SDL_JoystickID which) {
+  input::sdl::gamepad_removed(which);
+  gamepad::remove_controller(which);
+  g_events.push_back(AuroraEvent{
+      .type = AURORA_CONTROLLER_REMOVED,
+      .controller = which,
+  });
+}
+
+// The event pump's controllers checked against the input thread's snapshot every frame (audit B3): when
+// the game thread stalls, SDL's event queue can fill and drop a "gamepad added" (the pad, already opened
+// by the input thread, stayed invisible until re-plugged) or a "gamepad removed". A difference that lasts
+// a second is settled as the lost event would have; a shorter one is an event still on its way.
+struct GamepadMismatch {
+  SDL_JoystickID id;
+  Uint64 since;
+};
+std::vector<GamepadMismatch> g_gamepadMismatches;
+
+void reconcile_gamepads() {
+  std::array<SDL_JoystickID, 64> ids{};
+  const int count = aurora_pad_cache_gamepad_ids(ids.data(), static_cast<int>(ids.size()));
+  if (count < 0 || count > static_cast<int>(ids.size())) {
+    g_gamepadMismatches.clear();
+    return;
+  }
+  const auto connected = [&](SDL_JoystickID id) { return std::find(ids.begin(), ids.begin() + count, id) != ids.begin() + count; };
+  std::erase_if(g_gamepadsTried, [&](SDL_JoystickID id) { return !connected(id); });
+  std::vector<SDL_JoystickID> now;
+  for (int i = 0; i < count; ++i) {
+    const SDL_JoystickID id = ids[static_cast<size_t>(i)];
+    if (!gamepad::g_GameControllers.contains(id) &&
+        std::find(g_heldGamepads.begin(), g_heldGamepads.end(), id) == g_heldGamepads.end() &&
+        std::find(g_gamepadsTried.begin(), g_gamepadsTried.end(), id) == g_gamepadsTried.end() &&
+        !aurora_pad_cache_opening(id)) {
+      now.push_back(id);
+    }
+  }
+  for (const auto& [id, controller] : gamepad::g_GameControllers) {
+    if (!connected(id)) {
+      now.push_back(id);
+    }
+  }
+  std::erase_if(g_gamepadMismatches, [&](const GamepadMismatch& m) { return std::find(now.begin(), now.end(), m.id) == now.end(); });
+  const Uint64 ticks = SDL_GetTicks();
+  for (const SDL_JoystickID id : now) {
+    auto it = std::find_if(g_gamepadMismatches.begin(), g_gamepadMismatches.end(),
+                           [&](const GamepadMismatch& m) { return m.id == id; });
+    if (it == g_gamepadMismatches.end()) {
+      g_gamepadMismatches.push_back({id, ticks});
+      continue;
+    }
+    if (ticks - it->since < 1000) {
+      continue;
+    }
+    g_gamepadMismatches.erase(it);
+    if (connected(id)) {
+      Log.warn("Gamepad {} is connected but its 'added' event never came (SDL's event queue was full?): adding it", id);
+      g_gamepadsTried.push_back(id);
+      gamepad_added(id);
+    } else {
+      Log.warn("Gamepad {} is gone but its 'removed' event never came (SDL's event queue was full?): removing it", id);
+      gamepad_removed(id);
+    }
+  }
 }
 
 void process_event(SDL_Event& event) {
@@ -483,12 +556,7 @@ void process_event(SDL_Event& event) {
       g_heldGamepads.erase(held); // gone before it was ever added
       break;
     }
-    input::sdl::gamepad_removed(event.gdevice.which);
-    gamepad::remove_controller(event.gdevice.which);
-    g_events.push_back(AuroraEvent{
-        .type = AURORA_CONTROLLER_REMOVED,
-        .controller = event.gdevice.which,
-    });
+    gamepad_removed(event.gdevice.which);
     break;
   }
   case SDL_EVENT_GAMEPAD_REMAPPED:
@@ -717,6 +785,7 @@ const AuroraEvent* poll_events() {
     it = g_heldGamepads.erase(it);
     gamepad_added(which);
   }
+  reconcile_gamepads();
   const uint64_t drained = SDL_GetTicksNS();
   input::reconcile();
   input::sdl::update_cursor();

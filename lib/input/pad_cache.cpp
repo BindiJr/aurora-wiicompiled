@@ -59,6 +59,28 @@ struct Rumble {
   Uint32 duration;
 };
 
+// An RGB light colour to set (aurora_SetGamepadLED), by instance id like rumble.
+struct LedColor {
+  SDL_JoystickID id;
+  Uint8 red;
+  Uint8 green;
+  Uint8 blue;
+};
+
+// Event types SDL would queue for every report of every pad, which nothing in aurora or the game reads
+// (audit B3, docs/8-player/44-technical-audit.md). This thread updates the pads about 1000 times a
+// second whether or not the game thread drains SDL's queue; during a long stall (loading, shader
+// compiles, the start-up cover) the queue (65,535 events) filled and dropped a "gamepad added", and the
+// pad the thread had opened was never registered. Sensor data still reaches the snapshot (SDL stores it
+// before it decides on the event). Joystick-level axis, hat and button events stay on: SDL's gamepad
+// events are made from them (SDL_GamepadEventWatcher), and the mapping wizard reads them.
+constexpr Uint32 kUnusedEventTypes[] = {
+    SDL_EVENT_JOYSTICK_BALL_MOTION,  SDL_EVENT_JOYSTICK_BATTERY_UPDATED, SDL_EVENT_JOYSTICK_UPDATE_COMPLETE,
+    SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN, SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION,  SDL_EVENT_GAMEPAD_TOUCHPAD_UP,
+    SDL_EVENT_GAMEPAD_SENSOR_UPDATE, SDL_EVENT_GAMEPAD_UPDATE_COMPLETE,  SDL_EVENT_SENSOR_UPDATE,
+};
+std::array<bool, std::size(kUnusedEventTypes)> g_unusedWereEnabled{};
+
 std::atomic_bool g_active{false};
 std::atomic_bool g_stop{false};
 std::thread g_thread;
@@ -82,6 +104,7 @@ std::vector<GamepadName> g_names;
 // Work for the thread: rumble to send, gamepads that appeared or went (from the event watch).
 std::mutex g_workMutex;
 std::vector<Rumble> g_rumble;
+std::vector<LedColor> g_leds;
 std::vector<SDL_JoystickID> g_added;
 std::vector<SDL_JoystickID> g_removed;
 // Gamepads announced but not yet through this thread's open (aurora_pad_cache_opening).
@@ -103,6 +126,20 @@ std::vector<std::pair<SDL_Gamepad*, int>> g_playerIndexes;
 // HID handle, without waiting for an answer and without SDL's lock (the "set player lights" subcommand,
 // 0x30, with SDL's own patterns), and SDL is told to leave them alone (its player-LED hint off, and its
 // index for the pad is never set). Other pads with lights (DualSense) still go through SDL.
+//
+// Writing beside SDL's driver, without SDL_LockJoysticks, is deliberate (audit B5, checked against SDL
+// 3's SDL_hidapi_switch.c, Dec 6, 2026):
+// - The handle is our own: each output report is one WriteFile on it, so a report can't interleave
+//   with one of SDL's on its handle. The lock would add no safety at that level.
+// - SDL matches a subcommand's reply by subcommand id (ReadSubcommandReply), so the pad's answer to our
+//   0x30 can't be taken for the answer to another subcommand SDL is waiting on. (SDL never waits on a
+//   0x30 of its own for these pads, whose SDL index stays -1.)
+// - The packet numbers differ from SDL's (each handle its own counter): genuine pads ignore the number;
+//   the double send below covers the 8BitDo that seemed to drop a repeat.
+// - Holding SDL's lock would make this thread wait out SDL's own subcommand waits (100 ms a try) and
+//   make the input thread wait for our Bluetooth write and the 15 ms between copies: the stall this
+//   thread exists to avoid. SDL's own raw path (SDL_SendGamepadEffect with a subcommand) goes through
+//   the same waiting WriteSubcommand under the lock, so it is no way out either.
 struct Wanted {
   SDL_Gamepad* pad;
   int index;
@@ -382,6 +419,12 @@ bool SDLCALL watch_devices(void*, SDL_Event* event) {
   return true;
 }
 
+// By address: the API takes SDL_Gamepad* as SDL does. The snapshot holds only gamepads open in SDL now,
+// and an open gamepad's address is its own (SDL frees it only when the last reference closes; the
+// input thread keeps one until the device is removed, aurora one until aurora_CloseGamepad). So the
+// address can only name another pad for a caller that keeps a pointer past closing it: callers that
+// remember a pad across frames keep its SDL_JoystickID instead (runtime pad.cpp, the motors of players
+// 5-8; work queued for this thread, rumble and LEDs, by id too; aurora_GetGamepadName by address and id).
 const PadState* find(SDL_Gamepad* pad) {
   for (const PadState& s : g_snap) {
     if (s.pad == pad) {
@@ -566,6 +609,50 @@ void send_rumble() {
   }
 }
 
+// RGB lights (DualSense, DualShock 4...): SDL_SetGamepadLED takes SDL's joystick lock and waits on the
+// pad's report, 100-280 ms on the game thread when this thread held the lock (audit B5).
+void send_leds() {
+  std::vector<LedColor> leds;
+  {
+    std::lock_guard lock(g_workMutex);
+    leds.swap(g_leds);
+  }
+  for (const LedColor& led : leds) {
+    if (SDL_Gamepad* pad = SDL_GetGamepadFromID(led.id)) {
+      SDL_SetGamepadLED(pad, led.red, led.green, led.blue);
+    }
+  }
+}
+
+// While the game thread doesn't drain SDL's queue, every report still queues a joystick event and a
+// gamepad event. The joystick ones have done their work once queued (SDL made the gamepad events from
+// them on the way in) and only the mapping wizard reads them, so a large backlog loses those first,
+// keeping room for "gamepad added/removed" and the gamepad events aurora routes. Checked every 100 ms
+// (counting walks the queue).
+void trim_event_backlog() {
+  static Uint64 s_nextCheck = 0;
+  static Uint64 s_nextLog = 0;
+  const Uint64 now = SDL_GetTicks();
+  if (now < s_nextCheck) {
+    return;
+  }
+  s_nextCheck = now + 100;
+  const int queued = SDL_PeepEvents(nullptr, 0, SDL_PEEKEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST);
+  constexpr int kTrimAt = 16384; // a quarter of SDL's limit: seconds of reports from 8 pads
+  if (queued < kTrimAt) {
+    return;
+  }
+  SDL_FlushEvents(SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_JOYSTICK_BUTTON_UP);
+  if (now >= s_nextLog) {
+    s_nextLog = now + 10000;
+    const int left = SDL_PeepEvents(nullptr, 0, SDL_PEEKEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    std::fprintf(stderr,
+                 "[aurora-input] SDL event queue at %d events (game thread not draining it); dropped the "
+                 "joystick-level copies, %d left\n",
+                 queued, left);
+  }
+}
+
 void run() {
 #if defined(_WIN32)
   // DirectInput and Windows.Gaming.Input are COM: give this thread an apartment of its own.
@@ -578,6 +665,8 @@ void run() {
     take_snapshot();
     release_opening();
     send_rumble();
+    send_leds();
+    trim_event_backlog();
     SDL_DelayNS(1'000'000);
   }
   for (const auto& [id, pad] : g_ownRefs) {
@@ -640,6 +729,10 @@ void aurora_pad_cache_start(void) {
   }
   // From here SDL_PumpEvents leaves controllers alone; this thread updates them.
   SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");
+  for (size_t i = 0; i < std::size(kUnusedEventTypes); ++i) {
+    g_unusedWereEnabled[i] = SDL_EventEnabled(kUnusedEventTypes[i]);
+    SDL_SetEventEnabled(kUnusedEventTypes[i], false);
+  }
   SDL_AddEventWatch(watch_devices, nullptr);
   take_snapshot();
   g_stop.store(false, std::memory_order_release);
@@ -695,6 +788,15 @@ void aurora_pad_cache_stop(void) {
       SDL_CloseGamepad(pad);
     }
     g_toClose.clear();
+    for (const LedColor& led : g_leds) {
+      if (SDL_Gamepad* pad = SDL_GetGamepadFromID(led.id)) {
+        SDL_SetGamepadLED(pad, led.red, led.green, led.blue);
+      }
+    }
+    g_leds.clear();
+  }
+  for (size_t i = 0; i < std::size(kUnusedEventTypes); ++i) {
+    SDL_SetEventEnabled(kUnusedEventTypes[i], g_unusedWereEnabled[i]);
   }
   SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "1");
   g_active.store(false, std::memory_order_release);
@@ -703,6 +805,18 @@ void aurora_pad_cache_stop(void) {
 }
 
 bool aurora_pad_cache_active(void) { return g_active.load(std::memory_order_acquire); }
+
+int aurora_pad_cache_gamepad_ids(SDL_JoystickID* ids, int max_ids) {
+  if (!g_active.load(std::memory_order_acquire)) {
+    return -1;
+  }
+  std::lock_guard lock(g_snapMutex);
+  const int count = static_cast<int>(g_snap.size());
+  for (int i = 0; i < count && i < max_ids; ++i) {
+    ids[i] = g_snap[static_cast<size_t>(i)].id;
+  }
+  return count;
+}
 
 bool aurora_pad_cache_opening(SDL_JoystickID instance_id) {
   if (!g_active.load(std::memory_order_acquire)) {
@@ -938,6 +1052,34 @@ bool aurora_RumbleGamepad(SDL_Gamepad* gamepad, Uint16 low_frequency_rumble, Uin
     return false; // gone (see miss())
   }
   return SDL_RumbleGamepad(gamepad, low_frequency_rumble, high_frequency_rumble, duration_ms);
+}
+
+bool aurora_SetGamepadLED(SDL_Gamepad* gamepad, Uint8 red, Uint8 green, Uint8 blue) {
+  if (gamepad == nullptr) {
+    return false;
+  }
+  if (g_active.load(std::memory_order_acquire)) {
+    SDL_JoystickID id = 0;
+    {
+      std::lock_guard lock(g_snapMutex);
+      if (const PadState* s = find(gamepad)) {
+        id = s->id;
+      }
+    }
+    if (id == 0) {
+      return false; // gone (see miss())
+    }
+    std::lock_guard lock(g_workMutex);
+    for (LedColor& led : g_leds) { // only the newest colour per gamepad matters
+      if (led.id == id) {
+        led = {id, red, green, blue};
+        return true;
+      }
+    }
+    g_leds.push_back({id, red, green, blue});
+    return true;
+  }
+  return SDL_SetGamepadLED(gamepad, red, green, blue);
 }
 
 } // extern "C"

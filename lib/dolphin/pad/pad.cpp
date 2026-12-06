@@ -793,7 +793,8 @@ static bool read_slot(const u32 slot, PADStatus& status) {
     // Update the LED colors when they exist and the controller is read (which should happen once per frame in most
     // games)
     if (controller->m_hasRgbLed && controller->m_isColorDirty) {
-      SDL_SetGamepadLED(controller->m_controller, controller->m_ledRed, controller->m_ledGreen, controller->m_ledBlue);
+      aurora_SetGamepadLED(controller->m_controller, controller->m_ledRed, controller->m_ledGreen,
+                           controller->m_ledBlue); // (on the input thread)
       controller->m_isColorDirty = false;
     }
   }

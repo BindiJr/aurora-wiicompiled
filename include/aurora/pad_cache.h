@@ -48,6 +48,10 @@ bool aurora_pad_cache_active(void);
 // lock for 100 ms or more (HIDAPI handshakes, DirectInput), so the event pump holds back its
 // "gamepad added" until this turns false: aurora's own open is then only a reference count.
 bool aurora_pad_cache_opening(SDL_JoystickID instance_id);
+// The instance ids of the gamepads in the snapshot (connected and open in SDL), up to max_ids of them;
+// returns how many there are, or -1 when the thread isn't running. The event pump checks its own list
+// against this, in case SDL's event queue dropped a "gamepad added" or "removed" (audit B3).
+int aurora_pad_cache_gamepad_ids(SDL_JoystickID* ids, int max_ids);
 
 bool aurora_GetGamepadButton(SDL_Gamepad* gamepad, SDL_GamepadButton button);
 Sint16 aurora_GetGamepadAxis(SDL_Gamepad* gamepad, SDL_GamepadAxis axis);
@@ -85,6 +89,9 @@ SDL_PowerState aurora_GetGamepadPowerInfo(SDL_Gamepad* gamepad, int* percent);
 // Queued for the input thread, which sends it within a millisecond; returns true when queued.
 bool aurora_RumbleGamepad(SDL_Gamepad* gamepad, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble,
                           Uint32 duration_ms);
+// Sets an RGB light (SDL_SetGamepadLED): queued for the input thread when it runs, as rumble (SDL's
+// call takes SDL's controller lock and waits on the pad, 100-280 ms seen on the game thread).
+bool aurora_SetGamepadLED(SDL_Gamepad* gamepad, Uint8 red, Uint8 green, Uint8 blue);
 
 #ifdef __cplusplus
 }
