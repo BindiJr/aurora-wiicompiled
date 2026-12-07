@@ -522,13 +522,13 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     static PipelineConfig sScratchConfig;
     // AURORA_PIPE_INCREMENTAL: 1 = rebuild only the parts of the config whose registers changed
     // (GXState::pipeSections) on top of the cached config, which is the config of the state before
-    // those changes; unset or 0 = rebuild all of it (the default until the gain is measured);
+    // those changes (the default; unset or 1); 0 = rebuild all of it;
     // check = both, compared byte for byte, mismatches logged and the whole rebuild used.
     static const int sIncremental = [] {
       const char* v = std::getenv("AURORA_PIPE_INCREMENTAL");
-      if (v != nullptr && std::strcmp(v, "1") == 0) return 1;
+      if (v != nullptr && std::strcmp(v, "0") == 0) return 0;
       if (v != nullptr && std::strcmp(v, "check") == 0) return 2;
-      return 0;
+      return 1;
     }();
     sScratchConfig = cache.config;
     if (sIncremental == 0) {
@@ -586,7 +586,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     // takes a lock twice, and build_shader_info walks every stage: the table below remembers the
     // answers per config. An entry is used only when its whole config compares equal and
     // find_pipeline has said a repeat would change nothing (see pipeline_cache.hpp).
-    // AURORA_PIPE_FRONT: 1 = on, unset or 0 = off (not yet measured; the default flips once it is),
+    // AURORA_PIPE_FRONT: unset or 1 = on (the default), 0 = off,
     // check = look up and also do the full work, compare (mismatches logged) and use the full
     // work's answers.
     struct PipeFrontEntry {
@@ -604,9 +604,9 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     static std::vector<PipeFrontEntry> sPipeFront;
     static const int sFrontMode = [] {
       const char* v = std::getenv("AURORA_PIPE_FRONT");
-      if (v != nullptr && std::strcmp(v, "1") == 0) return 1;
+      if (v != nullptr && std::strcmp(v, "0") == 0) return 0;
       if (v != nullptr && std::strcmp(v, "check") == 0) return 2;
-      return 0;
+      return 1;
     }();
     PipeFrontEntry* frontEntry = nullptr;
     HashType frontKey = 0;
