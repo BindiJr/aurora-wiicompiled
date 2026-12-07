@@ -145,6 +145,10 @@ struct DrawCache {
   u8 lineMode = 0;
   bool hasPipeline = false;
   bool pipelineBlocking = false; // drawsBlocking when pipelineRef was looked up
+  // AURORA_PIPE_IDENT: the interned ids of config's blocks (pipe_ident), and the PipeSection bits
+  // of the blocks rebuilt since they were taken.
+  uint32_t identIds[3] = {};
+  u8 identStale = PipeAll;
   gfx::Range uniformRange{};
   gfx::Range fogRange{};
   FogRangeLutKey fogRangeKey{};
@@ -158,6 +162,174 @@ struct DrawCache {
 DrawCache sDrawCache;
 // Uniform block of the draw being recorded for interpolation, in memory it can read back.
 ByteBuffer sInterpolationUniform;
+
+// AURORA_PIPE_IDENT (KZ2-03): pipeline identity from interned config blocks. The front table in
+// push_gx_draw hashes and compares the used config bytes on every pipeline change. Here the config
+// is cut into blocks that match populate_pipeline_config_sections' parts (vertex layout, TEV and
+// indirect stages, colour channels and texgens) plus the small rest it rebuilds every time. Each
+// block gets an id by its bytes, interned only when its part was rebuilt, so a draw that changes
+// one part hashes only that part, and the table is keyed on three ids plus the rest bytes. Ids
+// come from content (a return to an earlier state gets its old id back) and an id stands for one
+// exact byte string, so two keys are equal exactly when the configs are.
+namespace pipe_ident {
+enum Block : u8 { BlockVtx = 0, BlockTev = 1, BlockXf = 2, BlockCount = 3 };
+constexpr u8 kBlockSection[BlockCount] = {PipeVtx, PipeTev, PipeXf};
+
+constexpr size_t kSc = offsetof(PipelineConfig, shaderConfig);
+constexpr size_t kAttrsAt = kSc + offsetof(ShaderConfig, attrs);
+constexpr size_t kAttrsEnd = kSc + offsetof(ShaderConfig, tevSwapTable);
+constexpr size_t kSwapAt = kSc + offsetof(ShaderConfig, tevSwapTable);
+constexpr size_t kStagesAt = kSc + offsetof(ShaderConfig, tevStages);
+constexpr size_t kStageCountAt = kSc + offsetof(ShaderConfig, tevStageCount);
+constexpr size_t kChannelsAt = kSc + offsetof(ShaderConfig, colorChannels);
+constexpr size_t kAlphaAt = kSc + offsetof(ShaderConfig, alphaCompare);
+constexpr size_t kIndAt = kSc + offsetof(ShaderConfig, indStages);
+constexpr size_t kShaderEnd = kSc + sizeof(ShaderConfig);
+static_assert(kAttrsEnd == kSwapAt && kStageCountAt == kStagesAt + sizeof(ShaderConfig::tevStages) &&
+              kChannelsAt == kStageCountAt + sizeof(u32) && kIndAt == kAlphaAt + sizeof(AlphaCompare) &&
+              offsetof(ShaderConfig, numIndStages) + sizeof(u32) == sizeof(ShaderConfig));
+// The rest: the scalars before the attributes, the alpha compare, and the fields after the shader config.
+constexpr size_t kRestLen = kAttrsAt + (kIndAt - kAlphaAt) + (sizeof(PipelineConfig) - kShaderEnd);
+
+struct Span {
+  const uint8_t* p;
+  size_t n;
+};
+struct Spans {
+  Span s[3];
+  int count;
+};
+
+// The bytes of a block. TEV stages past the stage count are left at their defaults by
+// populate_pipeline_config (the front table relies on the same), so only the used ones count; the
+// stage count is then given by the length.
+inline Spans block_spans(const PipelineConfig& config, Block block) noexcept {
+  const auto* c = reinterpret_cast<const uint8_t*>(&config);
+  switch (block) {
+  case BlockVtx:
+    return {{{c + kAttrsAt, kAttrsEnd - kAttrsAt}}, 1};
+  case BlockTev: {
+    const size_t stages = std::min<size_t>(config.shaderConfig.tevStageCount, MaxTevStages);
+    return {{{c + kSwapAt, kStagesAt - kSwapAt + stages * sizeof(TevStage)},
+             {c + kStageCountAt, sizeof(u32)},
+             {c + kIndAt, kShaderEnd - kIndAt}},
+            3};
+  }
+  default:
+    return {{{c + kChannelsAt, kAlphaAt - kChannelsAt}}, 1};
+  }
+}
+
+inline void gather_rest(const PipelineConfig& config, uint8_t* out) noexcept {
+  const auto* c = reinterpret_cast<const uint8_t*>(&config);
+  std::memcpy(out, c, kAttrsAt);
+  out += kAttrsAt;
+  std::memcpy(out, c + kAlphaAt, kIndAt - kAlphaAt);
+  out += kIndAt - kAlphaAt;
+  std::memcpy(out, c + kShaderEnd, sizeof(PipelineConfig) - kShaderEnd);
+}
+
+// One intern table per block: open addressing, the bytes kept in an arena for the exact compare.
+struct InternSlot {
+  HashType hash = 0;
+  uint32_t id = 0; // 0 = empty
+  uint32_t at = 0;
+  uint32_t len = 0;
+};
+constexpr size_t kInternSlots = 1024; // a race uses about 120 configs; full at 3/4
+struct InternTable {
+  std::vector<InternSlot> slots;
+  std::vector<uint8_t> arena;
+  size_t used = 0;
+};
+inline InternTable sIntern[BlockCount];
+inline uint32_t sNextId = 1; // never reused, so an id dropped by a reset can't match again
+inline uint64_t sInterned = 0, sInternHashedBytes = 0, sInternResets = 0;
+
+inline void reset_interning() noexcept {
+  for (auto& t : sIntern) {
+    t.slots.assign(kInternSlots, {});
+    t.arena.clear();
+    t.used = 0;
+  }
+  ++sInternResets;
+}
+
+// The id of a block's bytes; false when the table is full (the caller resets and starts over).
+inline bool intern(Block block, const PipelineConfig& config, uint32_t& id) noexcept {
+  auto& t = sIntern[block];
+  if (t.slots.empty()) {
+    t.slots.assign(kInternSlots, {});
+  }
+  const Spans sp = block_spans(config, block);
+  size_t len = 0;
+  HashType h = 0x51ED27u + block;
+  for (int i = 0; i < sp.count; ++i) {
+    h = xxh3_hash_s(sp.s[i].p, sp.s[i].n, h);
+    len += sp.s[i].n;
+  }
+  ++sInterned;
+  sInternHashedBytes += len;
+  for (size_t probe = 0, i = (h >> 7) & (kInternSlots - 1); probe < kInternSlots;
+       ++probe, i = (i + 1) & (kInternSlots - 1)) {
+    auto& slot = t.slots[i];
+    if (slot.id == 0) {
+      if (t.used * 4 >= kInternSlots * 3) {
+        return false;
+      }
+      slot.hash = h;
+      slot.id = sNextId++;
+      slot.at = static_cast<uint32_t>(t.arena.size());
+      slot.len = static_cast<uint32_t>(len);
+      for (int k = 0; k < sp.count; ++k) {
+        t.arena.insert(t.arena.end(), sp.s[k].p, sp.s[k].p + sp.s[k].n);
+      }
+      ++t.used;
+      id = slot.id;
+      return true;
+    }
+    if (slot.hash != h || slot.len != len) {
+      continue;
+    }
+    const uint8_t* stored = t.arena.data() + slot.at;
+    bool same = true;
+    for (int k = 0; k < sp.count && same; ++k) {
+      same = std::memcmp(stored, sp.s[k].p, sp.s[k].n) == 0;
+      stored += sp.s[k].n;
+    }
+    if (same) {
+      id = slot.id;
+      return true;
+    }
+  }
+  return false;
+}
+
+// The front table keyed on the block ids and the rest bytes.
+struct Entry {
+  uint32_t ids[BlockCount] = {};
+  HashType layoutKey = 0;
+  uint32_t generation = 0;
+  uint32_t frame = 0;
+  bool blocking = false;
+  bool valid = false;
+  uint8_t rest[kRestLen] = {};
+  PipelineConfig config{}; // check mode only
+  ShaderInfo info;
+  gfx::PipelineRef ref = 0;
+};
+constexpr size_t kSlots = 2048;
+inline std::vector<Entry> sTable;
+
+inline HashType key_hash(const uint32_t (&ids)[BlockCount], const uint8_t* rest) noexcept {
+  HashType h = xxh3_hash_s(rest, kRestLen, 0x1DE47u);
+  for (uint32_t id : ids) {
+    h = (h ^ id) * 0x9E3779B97F4A7C15ull;
+    h ^= h >> 29;
+  }
+  return h;
+}
+} // namespace pipe_ident
 
 struct PnMtxUsage {
   uint16_t mask = 0;
@@ -531,6 +703,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       return 1;
     }();
     sScratchConfig = cache.config;
+    u8 rebuilt = PipeAll; // the parts of sScratchConfig rebuilt, for AURORA_PIPE_IDENT
     if (sIncremental == 0) {
       populate_pipeline_config(sScratchConfig, prim, fmt);
     } else {
@@ -540,6 +713,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
         sections |= PipeVtx;
       }
       populate_pipeline_config_sections(sScratchConfig, prim, fmt, sections);
+      rebuilt = sections;
       if (sIncremental == 2) {
         static PipelineConfig sCheckConfig;
         static uint64_t sChecks = 0, sMismatches = 0;
@@ -555,6 +729,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
                      sizeof(PipelineConfig), sections, state.dirty, static_cast<int>(fmt), static_cast<int>(cache.fmt));
           }
           sScratchConfig = sCheckConfig;
+          rebuilt = PipeAll;
         }
         if (sChecks % 2000000 == 0) {
           Log.info("pipeline config check: {} checks, {} mismatches", sChecks, sMismatches);
@@ -572,6 +747,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       pipelineReused = true;
     } else {
       cache.config = sScratchConfig;
+      cache.identStale |= rebuilt;
     }
   }
   if (!pipelineValid && !pipelineReused) {
@@ -580,6 +756,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     const auto prevSampledIndTextures = cache.shaderInfo.sampledIndTextures;
     if (!(cache.hasPipeline && cache.targetLayoutKey == targetLayoutKey)) {
       populate_pipeline_config(cache.config, prim, fmt);
+      cache.identStale = PipeAll;
     }
     // A race draws with about 120 pipeline configs, and three draws in four switch to another one
     // of them. The lookup behind pipeline_ref hashes the 2.7 KB config twice, copies it twice and
@@ -608,10 +785,55 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       if (v != nullptr && std::strcmp(v, "check") == 0) return 2;
       return 1;
     }();
+    // AURORA_PIPE_IDENT (pipe_ident above): unset or 0 = off, 1 = on in place of the front table,
+    // check = look up and also do the full work, compare (mismatches logged) and use the full work's
+    // answers.
+    static const int sIdentMode = [] {
+      const char* v = std::getenv("AURORA_PIPE_IDENT");
+      if (v != nullptr && std::strcmp(v, "1") == 0) return 1;
+      if (v != nullptr && std::strcmp(v, "check") == 0) return 2;
+      return 0;
+    }();
+    const int frontMode = sIdentMode != 0 ? 0 : sFrontMode;
+    pipe_ident::Entry* identEntry = nullptr;
+    uint8_t identRest[pipe_ident::kRestLen];
+    bool identHit = false;
+    if (sIdentMode != 0) {
+      using namespace pipe_ident;
+      if (sTable.empty()) {
+        sTable.resize(kSlots);
+      }
+      for (int pass = 0; pass < 2 && cache.identStale != 0; ++pass) {
+        for (u8 b = 0; b < BlockCount; ++b) {
+          if ((cache.identStale & kBlockSection[b]) == 0) {
+            continue;
+          }
+          if (!intern(static_cast<Block>(b), cache.config, cache.identIds[b])) {
+            break;
+          }
+          cache.identStale &= ~kBlockSection[b];
+        }
+        if (cache.identStale != 0) {
+          // A table is full: start the interning over. Ids are never reused, so table entries
+          // keyed on dropped ids can only miss.
+          reset_interning();
+          cache.identStale = PipeAll;
+        }
+      }
+      gather_rest(cache.config, identRest);
+      const HashType key = key_hash(cache.identIds, identRest);
+      identEntry = &sTable[(key >> 7) & (kSlots - 1)];
+      identHit = cache.identStale == 0 && identEntry->valid && identEntry->ids[0] == cache.identIds[0] &&
+                 identEntry->ids[1] == cache.identIds[1] && identEntry->ids[2] == cache.identIds[2] &&
+                 identEntry->layoutKey == targetLayoutKey && identEntry->blocking == state.drawsBlocking &&
+                 identEntry->generation == gfx::pipeline_cache_generation() &&
+                 gfx::current_frame() >= identEntry->frame &&
+                 std::memcmp(identEntry->rest, identRest, kRestLen) == 0;
+    }
     PipeFrontEntry* frontEntry = nullptr;
     HashType frontKey = 0;
     bool frontHit = false;
-    if (sFrontMode != 0) {
+    if (frontMode != 0) {
       if (sPipeFront.empty()) {
         sPipeFront.resize(kPipeFrontSlots);
       }
@@ -634,7 +856,10 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
                  gfx::current_frame() >= frontEntry->frame && std::memcmp(stored, cfg, headLen) == 0 &&
                  std::memcmp(stored + tailAt, cfg + tailAt, tailLen) == 0;
     }
-    if (frontHit && sFrontMode == 1) {
+    if (identHit && sIdentMode == 1) {
+      cache.shaderInfo = identEntry->info;
+      cache.pipelineRef = identEntry->ref;
+    } else if (frontHit && frontMode == 1) {
       cache.shaderInfo = frontEntry->info;
       cache.pipelineRef = frontEntry->ref;
     } else {
@@ -664,6 +889,51 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
         if (sFrontChecks % 2000000 == 0) {
           Log.info("pipeline front table check: {} hits checked, {} mismatches", sFrontChecks, sFrontMismatches);
         }
+      }
+      if (sIdentMode == 2) {
+        static uint64_t sIdentLookups = 0, sIdentHits = 0, sIdentMismatches = 0;
+        ++sIdentLookups;
+        if (identHit) {
+          ++sIdentHits;
+          const ShaderInfo& a = identEntry->info;
+          const ShaderInfo& b = cache.shaderInfo;
+          const bool same = identEntry->ref == cache.pipelineRef && a.sampledTexCoords == b.sampledTexCoords &&
+                            a.sampledTextures == b.sampledTextures && a.sampledKColors == b.sampledKColors &&
+                            a.sampledColorChannels == b.sampledColorChannels && a.loadsTevReg == b.loadsTevReg &&
+                            a.writesTevReg == b.writesTevReg && a.usesPTTexMtx == b.usesPTTexMtx &&
+                            a.indexAttr == b.indexAttr && a.usedIndStages == b.usedIndStages &&
+                            a.sampledIndTextures == b.sampledIndTextures && a.usedIndTexMtxs == b.usedIndTexMtxs &&
+                            a.uniformSize == b.uniformSize && a.usesFog == b.usesFog &&
+                            a.usesZTexture == b.usesZTexture && a.lightingEnabled == b.lightingEnabled &&
+                            a.lineMode == b.lineMode && settled &&
+                            std::memcmp(&identEntry->config, &cache.config, sizeof(PipelineConfig)) == 0;
+          if (!same && ++sIdentMismatches <= 20) {
+            Log.warn("pipeline ident check: MISMATCH (ref {:#x} against {:#x}, settled {})", identEntry->ref,
+                     cache.pipelineRef, settled);
+          }
+        }
+        if (sIdentLookups % 1000000 == 0) {
+          Log.info("pipeline ident check: {} lookups, {} hits checked, {} mismatches; {} blocks interned, "
+                   "{} bytes hashed, {} resets",
+                   sIdentLookups, sIdentHits, sIdentMismatches, pipe_ident::sInterned, pipe_ident::sInternHashedBytes,
+                   pipe_ident::sInternResets);
+        }
+      }
+      if (identEntry != nullptr && settled && cache.identStale == 0) {
+        identEntry->ids[0] = cache.identIds[0];
+        identEntry->ids[1] = cache.identIds[1];
+        identEntry->ids[2] = cache.identIds[2];
+        identEntry->layoutKey = targetLayoutKey;
+        identEntry->generation = gfx::pipeline_cache_generation();
+        identEntry->frame = gfx::current_frame();
+        identEntry->blocking = state.drawsBlocking;
+        std::memcpy(identEntry->rest, identRest, pipe_ident::kRestLen);
+        if (sIdentMode == 2) {
+          identEntry->config = cache.config;
+        }
+        identEntry->info = cache.shaderInfo;
+        identEntry->ref = cache.pipelineRef;
+        identEntry->valid = true;
       }
       if (frontEntry != nullptr && settled) {
         frontEntry->key = frontKey;
