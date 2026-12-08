@@ -5,13 +5,18 @@
 #include <gtest/gtest.h>
 #include <xxhash.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace aurora::gx::testing {
 void reset_texture_stubs();
 uint64_t texture_allocations();
+uint64_t texture_writes();
+const std::vector<const gfx::TextureRef*>& written_textures();
+std::optional<uint64_t> uploaded_content(const gfx::TextureHandle& handle);
 uint64_t palette_conversions();
 uint64_t copy_allocations();
 void set_guest_write_generation(uint64_t generation);
@@ -649,6 +654,308 @@ TEST_F(GxTextureCacheTest, ShutdownRestoresContentCacheBudgetAndAccounting) {
   texture::resolve_static_texture(obj);
   EXPECT_EQ(texture_stats().contentCacheBytes, 64);
   EXPECT_EQ(texture_stats().contentCacheEntries, 1);
+}
+
+using Pixels = std::array<uint8_t, 16>;
+
+uint64_t digest_of(const Pixels& pixels) { return XXH64(pixels.data(), pixels.size(), 0); }
+
+// A decoder rewriting the source followed by GXInvalidateTexAll.
+void rewrite(Pixels& pixels, uint8_t value) {
+  pixels[0] = value;
+  texture::invalidate_sources();
+}
+
+// First sighting plus two content changes on consecutive frames: the third resolve promotes the source.
+gfx::TextureHandle promote(Pixels& pixels, const GXTexObj_& obj) {
+  gfx::TextureHandle handle;
+  for (const uint8_t value : {1, 2, 3}) {
+    rewrite(pixels, value);
+    handle = texture::resolve_static_texture(obj);
+    texture::end_frame();
+  }
+  return handle;
+}
+
+bool was_written(const gfx::TextureHandle& handle) {
+  const auto& written = testing::written_textures();
+  return std::find(written.begin(), written.end(), handle.get()) != written.end();
+}
+
+TEST_F(GxTextureCacheTest, RepeatedlyChangingSourceIsPromotedAndUpdatedInPlace) {
+  Pixels pixels{};
+  const auto obj = make_texture(pixels.data(), 1);
+  std::vector<gfx::TextureHandle> beforePromotion;
+  for (const uint8_t value : {1, 2}) {
+    rewrite(pixels, value);
+    beforePromotion.push_back(texture::resolve_static_texture(obj));
+    texture::end_frame();
+  }
+  EXPECT_EQ(testing::texture_allocations(), 2);
+  EXPECT_EQ(texture_stats().contentCacheEntries, 2);
+
+  rewrite(pixels, 3);
+  const auto streaming = texture::resolve_static_texture(obj);
+  texture::end_frame();
+  EXPECT_EQ(testing::texture_allocations(), 3);
+  // The streaming texture is private to its source, never shared through the content cache.
+  EXPECT_EQ(texture_stats().contentCacheEntries, 2);
+  EXPECT_EQ(testing::texture_writes(), 0);
+
+  for (uint8_t value = 4; value < 20; ++value) {
+    rewrite(pixels, value);
+    EXPECT_EQ(texture::resolve_static_texture(obj), streaming);
+    EXPECT_EQ(texture_stats().streamingUpdates, 1);
+    EXPECT_EQ(testing::uploaded_content(streaming), digest_of(pixels));
+    texture::end_frame();
+  }
+  EXPECT_EQ(testing::texture_allocations(), 3);
+  EXPECT_EQ(testing::texture_writes(), 16);
+  EXPECT_EQ(streaming->contentVersion, 16);
+  for (const auto& handle : beforePromotion) {
+    EXPECT_FALSE(was_written(handle));
+  }
+}
+
+TEST_F(GxTextureCacheTest, InfrequentChangesAreNotPromoted) {
+  Pixels pixels{};
+  const auto obj = make_texture(pixels.data(), 1);
+  for (uint8_t value = 1; value < 6; ++value) {
+    rewrite(pixels, value);
+    texture::resolve_static_texture(obj);
+    for (uint64_t i = 0; i <= texture::StreamingChangeWindowFrames; ++i) {
+      texture::end_frame();
+    }
+  }
+  EXPECT_EQ(testing::texture_allocations(), 5);
+  EXPECT_EQ(testing::texture_writes(), 0);
+  EXPECT_EQ(texture_stats().contentCacheEntries, 5);
+}
+
+TEST_F(GxTextureCacheTest, StreamingTextureSampledThisFrameIsReplacedNotRewritten) {
+  Pixels pixels{};
+  g_gxState.loadedTextures[0] = make_texture(pixels.data(), 1);
+  ShaderInfo info{};
+  info.sampledTextures.set(0);
+  const auto streaming = promote(pixels, g_gxState.loadedTextures[0]);
+  const uint64_t allocations = testing::texture_allocations();
+
+  // A draw samples the streaming texture, then the source changes again within the same frame.
+  rewrite(pixels, 4);
+  resolve_sampled_textures(info);
+  EXPECT_EQ(g_gxState.textures[0].ref, streaming);
+  EXPECT_EQ(testing::texture_writes(), 1);
+  rewrite(pixels, 5);
+  resolve_sampled_textures(info);
+
+  const auto fresh = g_gxState.textures[0].ref;
+  EXPECT_NE(fresh, streaming);
+  EXPECT_EQ(testing::texture_allocations(), allocations + 1);
+  EXPECT_EQ(testing::texture_writes(), 1);
+  EXPECT_EQ(streaming->contentVersion, 1);
+  EXPECT_EQ(testing::uploaded_content(fresh), digest_of(pixels));
+
+  // Next frame the replacement owns the source and is updated in place.
+  texture::end_frame();
+  rewrite(pixels, 6);
+  resolve_sampled_textures(info);
+  EXPECT_EQ(g_gxState.textures[0].ref, fresh);
+  EXPECT_EQ(testing::texture_writes(), 2);
+  EXPECT_EQ(testing::uploaded_content(fresh), digest_of(pixels));
+  EXPECT_EQ(testing::texture_allocations(), allocations + 1);
+}
+
+TEST_F(GxTextureCacheTest, BoundFastPathMarksStreamingTextureSampled) {
+  Pixels pixels{};
+  g_gxState.loadedTextures[0] = make_texture(pixels.data(), 1);
+  ShaderInfo info{};
+  info.sampledTextures.set(0);
+  const auto streaming = promote(pixels, g_gxState.loadedTextures[0]);
+  rewrite(pixels, 4);
+  resolve_sampled_textures(info);
+  texture::end_frame();
+
+  // Re-sampled through the bind fast path (no invalidation), then rewritten by another object at the address.
+  resolve_sampled_textures(info);
+  EXPECT_EQ(g_gxState.textures[0].ref, streaming);
+  rewrite(pixels, 5);
+  const auto other = texture::resolve_static_texture(make_texture(pixels.data(), 2));
+  EXPECT_NE(other, streaming);
+  EXPECT_EQ(testing::texture_writes(), 1);
+  EXPECT_EQ(testing::uploaded_content(other), digest_of(pixels));
+}
+
+TEST_F(GxTextureCacheTest, ObjectEntryRejectsStreamingTextureRewrittenThroughAnotherObject) {
+  Pixels pixels{};
+  const auto objA = make_texture(pixels.data(), 1);
+  const auto objB = make_texture(pixels.data(), 2);
+  const auto streaming = promote(pixels, objA);
+
+  // D1 through A, D2 through B (rewrites the shared streaming texture), then the guest restores D1.
+  rewrite(pixels, 10);
+  const Pixels d1 = pixels;
+  EXPECT_EQ(texture::resolve_static_texture(objA), streaming);
+  texture::end_frame();
+  rewrite(pixels, 11);
+  EXPECT_EQ(texture::resolve_static_texture(objB), streaming);
+  EXPECT_EQ(testing::uploaded_content(streaming), digest_of(pixels));
+  texture::end_frame();
+  pixels = d1;
+  texture::invalidate_sources();
+
+  const auto resolved = texture::resolve_static_texture(objA);
+  EXPECT_EQ(testing::uploaded_content(resolved), digest_of(d1));
+  EXPECT_EQ(texture_stats().objectHits, 0);
+}
+
+TEST_F(GxTextureCacheTest, UnchangedStreamingSourceDoesNotUpload) {
+  Pixels pixels{};
+  const auto obj = make_texture(pixels.data(), 1);
+  const auto streaming = promote(pixels, obj);
+  const uint64_t allocations = testing::texture_allocations();
+
+  texture::invalidate_sources();
+  EXPECT_EQ(texture::resolve_static_texture(obj), streaming);
+  EXPECT_EQ(texture_stats().objectHits, 1);
+  // A new texture object for the same unchanged bytes reuses the streaming texture without uploading.
+  EXPECT_EQ(texture::resolve_static_texture(make_texture(pixels.data(), 2)), streaming);
+  EXPECT_EQ(texture_stats().streamingHits, 1);
+  EXPECT_EQ(testing::texture_writes(), 0);
+  EXPECT_EQ(testing::texture_allocations(), allocations);
+}
+
+TEST_F(GxTextureCacheTest, AlternatingCachedContentsStayInContentCache) {
+  Pixels pixels{};
+  const auto obj = make_texture(pixels.data(), 1);
+  for (int frame = 0; frame < 12; ++frame) {
+    rewrite(pixels, frame % 2 == 0 ? 1 : 2);
+    texture::resolve_static_texture(obj);
+    texture::end_frame();
+  }
+  EXPECT_EQ(testing::texture_allocations(), 2);
+  EXPECT_EQ(testing::texture_writes(), 0);
+}
+
+TEST_F(GxTextureCacheTest, ReplacementTakesPrecedenceOverStreaming) {
+  Pixels pixels{};
+  const auto obj = make_texture(pixels.data(), 1);
+  const auto streaming = promote(pixels, obj);
+
+  const auto replacement = testing::make_texture_handle(8, 8);
+  testing::set_replacement(replacement, 5);
+  rewrite(pixels, 4);
+  EXPECT_EQ(texture::resolve_static_texture(obj), replacement);
+  texture::end_frame();
+
+  // A pending replacement keeps today's shared vanilla path: no in-place write.
+  testing::set_replacement({}, 6);
+  rewrite(pixels, 5);
+  const auto vanilla = texture::resolve_static_texture(make_texture(pixels.data(), 2));
+  EXPECT_NE(vanilla, streaming);
+  EXPECT_EQ(testing::texture_writes(), 0);
+  EXPECT_EQ(testing::uploaded_content(vanilla), digest_of(pixels));
+}
+
+TEST_F(GxTextureCacheTest, StaticCacheClearAndShutdownDropStreamingSources) {
+  std::array<Pixels, 2> sources{};
+  for (const bool shutdown : {false, true}) {
+    Pixels& pixels = sources[shutdown ? 1 : 0];
+    const auto obj = make_texture(pixels.data(), shutdown ? 2 : 1);
+    std::weak_ptr<gfx::TextureRef> streaming = promote(pixels, obj);
+    EXPECT_FALSE(streaming.expired());
+    if (shutdown) {
+      texture::shutdown();
+    } else {
+      clear_static_texture_cache();
+      texture::end_frame();
+    }
+    EXPECT_TRUE(streaming.expired());
+    const uint64_t allocations = testing::texture_allocations();
+    rewrite(pixels, 4);
+    texture::resolve_static_texture(obj);
+    EXPECT_EQ(testing::texture_writes(), 0);
+    EXPECT_EQ(testing::texture_allocations(), allocations + 1);
+    texture::end_frame();
+  }
+}
+
+TEST_F(GxTextureCacheTest, SweepDropsIdleStreamingSources) {
+  Pixels pixels{};
+  const auto obj = make_texture(pixels.data(), 1);
+  promote(pixels, obj);
+  for (uint64_t i = 0; i <= texture::StreamingIdleFrames; ++i) {
+    texture::end_frame();
+  }
+  // The idle source lost its texture: the next change allocates instead of writing.
+  rewrite(pixels, 4);
+  texture::resolve_static_texture(obj);
+  EXPECT_EQ(testing::texture_writes(), 0);
+  EXPECT_EQ(testing::texture_allocations(), 4);
+  EXPECT_EQ(texture_stats().contentCacheEntries, 3);
+
+  // After the object idle limit the record itself is gone: a new sighting is not a change, so two more
+  // changes are needed before promotion.
+  for (uint64_t i = 0; i <= texture::ObjectCacheIdleFrames; ++i) {
+    texture::end_frame();
+  }
+  for (const uint8_t value : {5, 6}) {
+    rewrite(pixels, value);
+    texture::resolve_static_texture(obj);
+    texture::end_frame();
+  }
+  EXPECT_EQ(texture_stats().contentCacheEntries, 5);
+  rewrite(pixels, 7);
+  texture::resolve_static_texture(obj);
+  EXPECT_EQ(texture_stats().contentCacheEntries, 5);
+  EXPECT_EQ(testing::texture_allocations(), 7);
+  EXPECT_EQ(testing::texture_writes(), 0);
+}
+
+TEST_F(GxTextureCacheTest, InvalidateTexAllStillRevalidatesStreamingSource) {
+  Pixels pixels{};
+  const auto obj = make_texture(pixels.data(), 1);
+  const auto streaming = promote(pixels, obj);
+  const uint64_t staleContent = digest_of(pixels);
+
+  pixels[0] = 4;
+  EXPECT_EQ(texture::resolve_static_texture(obj), streaming);
+  EXPECT_EQ(testing::uploaded_content(streaming), staleContent);
+  EXPECT_EQ(testing::texture_writes(), 0);
+
+  texture::invalidate_sources();
+  EXPECT_EQ(texture::resolve_static_texture(obj), streaming);
+  EXPECT_EQ(testing::uploaded_content(streaming), digest_of(pixels));
+  EXPECT_EQ(testing::texture_writes(), 1);
+}
+
+TEST_F(GxTextureCacheTest, MissReusesValidationDigest) {
+  Pixels pixels{};
+  const auto obj = make_texture(pixels.data(), 1);
+  texture::resolve_static_texture(obj);
+  texture::end_frame();
+  rewrite(pixels, 1);
+  texture::resolve_static_texture(obj);
+  EXPECT_EQ(texture_stats().hashedBytes, pixels.size());
+}
+
+TEST_F(GxTextureCacheTest, CopyDestinationNeverReceivesStaleStreamingPixels) {
+  Pixels pixels{};
+  g_gxState.loadedTextures[0] = make_texture(pixels.data(), 1);
+  ShaderInfo info{};
+  info.sampledTextures.set(0);
+  const auto streaming = promote(pixels, g_gxState.loadedTextures[0]);
+
+  const auto copy = copy_texture(pixels.data(), 2, 2).handle;
+  resolve_sampled_textures(info);
+  EXPECT_EQ(g_gxState.textures[0].ref, copy);
+  texture::end_frame();
+
+  // The copy goes away and the guest bytes at the address changed meanwhile.
+  evict_copy_texture(pixels.data());
+  rewrite(pixels, 9);
+  resolve_sampled_textures(info);
+  EXPECT_EQ(g_gxState.textures[0].ref, streaming);
+  EXPECT_EQ(testing::uploaded_content(streaming), digest_of(pixels));
 }
 } // namespace
 } // namespace aurora::gx
