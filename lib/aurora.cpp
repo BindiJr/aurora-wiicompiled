@@ -1,3 +1,4 @@
+#include "render_profile.hpp"
 #include <aurora/aurora.h>
 #include <aurora/pad_cache.h>
 #include <aurora/time.hpp>
@@ -863,9 +864,11 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       const bool capturing = finalPresent && !capturePath.empty() && presentSource.texture &&
                              frame_capture::record(encoder, presentSource, capturePath, capture);
       const wgpu::CommandBufferDescriptor cmdBufDescriptor{.label = "Redraw command buffer"};
-      const auto buffer = encoder.Finish(&cmdBufDescriptor);
+      wgpu::CommandBuffer buffer;
       {
         ZoneScopedN("Queue Submit");
+        rprof::Scope profile{rprof::RwSubmit};
+        buffer = encoder.Finish(&cmdBufDescriptor);
         g_queue.Submit(1, &buffer);
       }
       if (capturing) {
@@ -885,7 +888,10 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         if (reportNativeReady) {
           gfx::presentation::report_native_ready(schedule, readyNanos);
         }
-        gfx::presentation::wait_until(presentAt);
+        {
+          rprof::Scope profile{rprof::RwPresentWait};
+          gfx::presentation::wait_until(presentAt);
+        }
         const uint64_t wakeNanos = gfx::presentation::now_nanos();
         wgpu::ConvertibleStatus status = wgpu::Status::Error;
         uint64_t presentCallNanos = 0;
@@ -894,6 +900,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
 
           if (window::is_presentable()) {
             presentCallNanos = gfx::presentation::now_nanos();
+            rprof::Scope profile{rprof::RwPresent};
             status = g_surface.Present();
             surfaceWaitNanos += gfx::presentation::now_nanos() - presentCallNanos;
           }

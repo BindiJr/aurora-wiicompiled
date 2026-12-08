@@ -1,3 +1,4 @@
+#include "../render_profile.hpp"
 #include <condition_variable>
 #include "../gx/frame_interpolation.hpp"
 #include "encoding.hpp"
@@ -791,6 +792,7 @@ void end_frame(EndFrameCallback callback) {
   const size_t stagingSlot = frame.stagingBuffer;
   render_worker::enqueue_end_frame(frameId, [frameSlot, stagingSlot, interpolationSlots,
                                              callback = std::move(callback)]() mutable {
+    rprof::Scope profile{rprof::RwEnd}; // items can also run inline on the worker, so the scopes sit in the work itself
     auto& packet = g_framePackets[frameSlot];
     g_stagingBuffers[stagingSlot].Unmap();
     g_mappingStates[stagingSlot].store(BufferMapState::Unmapped, std::memory_order_release);
@@ -832,6 +834,7 @@ void end_frame(EndFrameCallback callback) {
     expire_cached_bind_groups();
     map_staging_buffer(stagingSlot, true);
     process_events();
+    rprof::frame_done();
   });
 }
 

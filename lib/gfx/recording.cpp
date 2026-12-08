@@ -1,3 +1,4 @@
+#include "../render_profile.hpp"
 #include "recording.hpp"
 
 #include "encoding.hpp"
@@ -558,6 +559,8 @@ void enqueue_op(FramePacket& frame, uint32_t opIndex) {
   }
   auto op = frame.ops[opIndex];
   render_worker::enqueue_encode_pass(frame.frameId, opIndex, [packet = &frame, op = std::move(op)] {
+    rprof::Scope profile{rprof::RwEncode};
+    rprof::count(rprof::EncodeItems);
     if (op.renderPass == nullptr && op.textureCopy == nullptr && op.encoderTask == nullptr &&
         op.readbackTask == nullptr) {
       return;

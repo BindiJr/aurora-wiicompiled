@@ -1,5 +1,7 @@
+#include "../render_profile.hpp"
 #include "render_worker.hpp"
 
+#include "../internal.hpp"
 #include "../thread.hpp"
 
 #include <algorithm>
@@ -7,6 +9,11 @@
 #include <chrono>
 
 #include <tracy/Tracy.hpp>
+#include <fmt/format.h>
+
+#include <array>
+#include <cstdio>
+#include <string>
 
 namespace aurora::gfx::render_worker {
 namespace {
@@ -36,6 +43,7 @@ void complete_sync(const std::shared_ptr<SyncState>& sync) {
 
 void worker_main(std::stop_token token) {
   g_workerThreadId = std::this_thread::get_id();
+  rprof::thread_base(rprof::RwWait);
 
   while (true) {
     bool closed = false;
@@ -48,11 +56,17 @@ void worker_main(std::stop_token token) {
     }
 
     const auto busyStart = std::chrono::steady_clock::now();
-    if (item->work) {
-      ZoneScopedN("QueueItem work");
-      item->work();
+    {
+      rprof::Scope profile{item->type == ItemType::BeginFrame   ? rprof::RwBegin
+                           : item->type == ItemType::EncodePass ? rprof::RwEncode
+                           : item->type == ItemType::EndFrame   ? rprof::RwEnd
+                                                                : rprof::RwOther};
+      if (item->work) {
+        ZoneScopedN("QueueItem work");
+        item->work();
+      }
+      complete_sync(item->sync);
     }
-    complete_sync(item->sync);
     g_busyNs.fetch_add(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - busyStart).count(),
         std::memory_order_relaxed);
@@ -314,4 +328,67 @@ void service_producer_wait() noexcept {
 // Total time the render worker has spent running queue items, for per-thread profiling.
 extern "C" uint64_t aurora_get_render_worker_busy_ns() {
   return aurora::gfx::render_worker::g_busyNs.load(std::memory_order_relaxed);
+}
+
+
+// AURORA_RENDER_PROFILE: one log block per 600 frames (render_profile.hpp).
+void aurora::rprof::frame_done() noexcept {
+  if (!on()) {
+    return;
+  }
+  count(Frames);
+  static constexpr uint64_t kWindow = 600;
+  static constexpr Module ProfLog{"aurora::rprof"};
+  static uint64_t sFrames = 0;
+  if (sFrames == 0) {
+    ProfLog.info("render profile: on (AURORA_RENDER_PROFILE={}), a report every {} frames", mode(), kWindow);
+  }
+  static std::array<uint64_t, CatCount> sTicks{};
+  static std::array<uint64_t, CtrCount> sCtr{};
+  static uint64_t sTickStart = ticks();
+  static auto sTimeStart = std::chrono::steady_clock::now();
+  if (++sFrames % kWindow != 0) {
+    return;
+  }
+  const uint64_t tickNow = ticks();
+  const auto timeNow = std::chrono::steady_clock::now();
+  const double ms = std::chrono::duration<double, std::milli>(timeNow - sTimeStart).count();
+  const double msPerTick = tickNow != sTickStart ? ms / static_cast<double>(tickNow - sTickStart) : 0.0;
+  static constexpr const char* kCat[CatCount] = {
+      "fifo wait",   "decode+registers", "vertex copy", "index build", "array upload", "target layout", "pipeline",
+      "textures",    "bind groups",      "uniform",     "draw record", "profile hashing", "rw wait",    "rw begin",
+      "rw encode",   "rw end",           "rw submit",   "rw present wait", "rw present", "rw other"};
+  static constexpr const char* kCtr[CtrCount] = {
+      "frames", "prims", "draws", "merged prims", "vertex bytes", "index bytes", "array pushes", "array bytes",
+      "pipeline valid", "pipeline reused", "pipeline lookups", "bind rebuilds", "uniform builds", "uniform bytes",
+      "encode items", "dup array pushes", "dup array bytes", "dup stream draws", "dup stream bytes",
+      "prev-frame array pushes", "prev-frame array bytes", "prev-frame stream draws", "prev-frame stream bytes",
+      "stream draws hashed", "BP writes", "CP writes", "XF loads", "XF words", "FIFO bytes"};
+  std::string line;
+  // Vertex copy and the merged-primitive index build are timed for one primitive in kPrimSample: scaled up
+  // here, and the untimed share taken out of decode, where it was counted.
+  std::array<double, CatCount> msCat{};
+  for (int c = 0; c < CatCount; ++c) {
+    const uint64_t now = g_ticks[c].load(std::memory_order_relaxed);
+    msCat[c] = static_cast<double>(now - sTicks[c]) * msPerTick / kWindow;
+    sTicks[c] = now;
+  }
+  for (const int c : {static_cast<int>(VertexCopy), static_cast<int>(IndexBuild)}) {
+    const double untimed = msCat[c] * (kPrimSample - 1);
+    msCat[c] += untimed;
+    msCat[Decode] -= untimed;
+  }
+  for (int c = 0; c < CatCount; ++c) {
+    line += fmt::format("{} {:.3f}{}", kCat[c], msCat[c], c + 1 < CatCount ? " | " : "");
+  }
+  ProfLog.info("render profile: ms per frame over {} frames ({:.2f} ms wall): {}", kWindow, ms / kWindow, line);
+  line.clear();
+  for (int c = 0; c < CtrCount; ++c) {
+    const uint64_t now = g_ctr[c].load(std::memory_order_relaxed);
+    line += fmt::format("{} {:.1f}{}", kCtr[c], static_cast<double>(now - sCtr[c]) / kWindow, c + 1 < CtrCount ? " | " : "");
+    sCtr[c] = now;
+  }
+  ProfLog.info("render profile: per frame: {}", line);
+  sTickStart = tickNow;
+  sTimeStart = timeNow;
 }

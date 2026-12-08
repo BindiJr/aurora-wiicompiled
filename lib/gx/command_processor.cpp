@@ -1,5 +1,9 @@
 #include "command_processor.hpp"
 
+#include "../render_profile.hpp"
+#include <absl/container/flat_hash_set.h>
+#include <xxhash.h>
+
 #include "../gfx/frame.hpp"
 #include "../gfx/pipeline_cache.hpp"
 #include "../gfx/recording.hpp"
@@ -457,6 +461,7 @@ static void handle_aurora(ByteReader& reader) noexcept;
 ProcessResult process(const u8* data, u32 size) noexcept {
   ZoneScoped;
   ByteReader reader{{data, size}};
+  rprof::count(rprof::FifoBytes, size);
 
   while (!reader.empty()) {
     const u8 cmd = reader.read<u8>();
@@ -468,6 +473,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
 
     case CP_CMD_LOAD_BP_REG: {
       const u32 value = reader.read<u32>();
+      rprof::count(rprof::BpWrites);
       handle_bp(value);
       if (reg_get(value, 8, 24) == 0x48) {
         return {static_cast<u32>(reader.offset()), false, true, static_cast<u16>(value)};
@@ -480,6 +486,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
 
     case CP_CMD_LOAD_CP_REG: {
       const u8 addr = reader.read<u8>();
+      rprof::count(rprof::CpWrites);
       handle_cp(addr, reader.read<u32>());
       break;
     }
@@ -488,6 +495,8 @@ ProcessResult process(const u8* data, u32 size) noexcept {
       const u32 header = reader.read<u32>();
       const u32 count = ((header >> 16) & 0xFFFF) + 1;
       const u16 addr = header & 0xFFFF;
+      rprof::count(rprof::XfLoads);
+      rprof::count(rprof::XfWords, count);
       handle_xf(addr, reader.take(count * sizeof(u32)));
       break;
     }
@@ -676,13 +685,34 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     }
     auto& array = state.arrays[i];
     if (array.cachedRange.size == 0) {
+      rprof::Scope profile{rprof::ArrayUpload};
       array.cachedRange = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
+      rprof::count(rprof::ArrayPushes);
+      rprof::count(rprof::ArrayBytes, array.size);
+      if (rprof::mode() >= 2) {
+        const unsigned seen = rprof::note_content(
+            rprof::hash_bytes(static_cast<const uint8_t*>(array.data), array.size, array.size), true);
+        if (seen & 1u) {
+          rprof::count(rprof::DupArrayPushes);
+          rprof::count(rprof::DupArrayBytes, array.size);
+        }
+        if (seen & 2u) {
+          rprof::count(rprof::PrevArrayPushes);
+          rprof::count(rprof::PrevArrayBytes, array.size);
+        }
+      }
     }
     immediates.arrayStart[i - GX_VA_POS] = array.cachedRange.offset;
   }
 
   const u8 lineMode = line_mode_for_prim(prim);
-  const auto targetLayoutKey = gfx::get_render_target_layout().key;
+  rprof::count(rprof::Draws);
+  HashType targetLayoutKey;
+  {
+    rprof::Scope profile{rprof::TargetLayout};
+    targetLayoutKey = gfx::get_render_target_layout().key;
+  }
+  rprof::Scope profilePipeline{rprof::Pipeline};
   const bool pipelineValid = cache.hasPipeline && (state.dirty & DirtyPipeline) == 0 && cache.fmt == fmt &&
                              cache.lineMode == lineMode && cache.targetLayoutKey == targetLayoutKey;
   // Games often re-send the same pipeline state between draws. When the rebuilt config is identical
@@ -960,11 +990,18 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     }
   }
 
+  rprof::count(pipelineValid ? rprof::PipeValid : pipelineReused ? rprof::PipeReused : rprof::PipeLookups);
+  if (rprof::on()) rprof::switch_to(rprof::DrawRecord); // the pipeline part ends here; the rest is DrawRecord unless scoped
   const bool bindGroupsValid =
       (state.dirty & DirtyTextures) == 0 && cache.bindGeneration == texture::current_bind_generation();
   if (!bindGroupsValid) {
     const auto prevBindGroup = cache.bindGroups.textureBindGroup;
-    resolve_sampled_textures(cache.shaderInfo);
+    rprof::count(rprof::BindRebuilds);
+    {
+      rprof::Scope profile{rprof::Textures};
+      resolve_sampled_textures(cache.shaderInfo);
+    }
+    rprof::Scope profile{rprof::BindGroups};
     cache.bindGroups = build_bind_groups(cache.shaderInfo);
     cache.bindGeneration = texture::current_bind_generation();
     state.dirty &= ~DirtyTextures;
@@ -992,8 +1029,13 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   }
   if (!uniformValid) {
     const bool recordInterpolation = interpolate && vertices != nullptr;
-    cache.uniformRange = recordInterpolation ? build_uniform(cache.shaderInfo, sInterpolationUniform)
-                                             : build_uniform(cache.shaderInfo);
+    {
+      rprof::Scope profile{rprof::Uniform};
+      cache.uniformRange = recordInterpolation ? build_uniform(cache.shaderInfo, sInterpolationUniform)
+                                               : build_uniform(cache.shaderInfo);
+      rprof::count(rprof::UniformBuilds);
+      rprof::count(rprof::UniformBytes, cache.uniformRange.size);
+    }
     state.dirty &= ~DirtyUniform;
     cache.interpUniformBase = UINT32_MAX;
     cache.interpRecorded = false;
@@ -1081,9 +1123,11 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, c
 
   if (prim != GX_TRIANGLES) {
     ZoneScopedN("build idx buffer");
+    rprof::Scope profile{rprof::IndexBuild};
     static ByteBuffer idxBuf;
     numIndices = prepare_idx_buffer(idxBuf, prim, 0, vtxCount);
     idxRange = gfx::push_indices(idxBuf.data(), idxBuf.size(), 4);
+    rprof::count(rprof::IndexBytes, idxBuf.size());
     idxBuf.clear();
   }
 
@@ -1129,10 +1173,26 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
 
   // Push raw vertex data to buffer. Merged draws must remain contiguous with the previous range.
   const auto vertexData = reader.take(totalVtxBytes);
-  gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), canMerge ? 0 : 4);
+  gfx::Range vertRange;
+  const bool timedPrim = rprof::sample_prim();
+  {
+    rprof::ScopeIf profile{rprof::VertexCopy, timedPrim};
+    vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), canMerge ? 0 : 4);
+  }
+  rprof::count(rprof::Prims);
+  rprof::count(rprof::VertexBytes, totalVtxBytes);
+  if (rprof::mode() >= 2) {
+    if (canMerge) {
+      rprof::stream_extend(vertexData.data(), vertexData.size());
+    } else {
+      rprof::stream_begin(vertexData.data(), vertexData.size());
+    }
+  }
 
   // Try to merge with previous draw call
   if (canMerge) {
+    rprof::ScopeIf profile{rprof::IndexBuild, timedPrim};
+    rprof::count(rprof::MergedPrims);
     u32 numIndices = 0;
     gfx::Range idxRange;
     static ByteBuffer idxBuf;
@@ -1429,6 +1489,84 @@ void handle_aurora(ByteReader& reader) noexcept {
   }
 }
 
+} // namespace aurora::gx::fifo
+
+// AURORA_RENDER_PROFILE=2: the content of every array and every draw's vertex stream staged this frame
+// and the frame before, by hash.
+namespace {
+struct ProfContent {
+  absl::flat_hash_set<uint64_t> now[2], before[2];
+  uint32_t frame = UINT32_MAX;
+  uint64_t streamHash = 0;
+  uint64_t streamBytes = 0;
+  bool streamOpen = false;
+};
+ProfContent& prof_content() {
+  static ProfContent sContent;
+  return sContent;
+}
+void prof_stream_flush(ProfContent& c) noexcept {
+  using namespace aurora::rprof;
+  if (!c.streamOpen) {
+    return;
+  }
+  c.streamOpen = false;
+  count(StreamDraws);
+  const unsigned seen = note_content(c.streamHash ^ (c.streamBytes * 0x9E3779B97F4A7C15ull), false);
+  if (seen & 1u) {
+    count(DupStreamDraws);
+    count(DupStreamBytes, c.streamBytes);
+  }
+  if (seen & 2u) {
+    count(PrevStreamDraws);
+    count(PrevStreamBytes, c.streamBytes);
+  }
+}
+} // namespace
+
+uint64_t aurora::rprof::hash_bytes(const uint8_t* data, size_t size, uint64_t seed) noexcept {
+  return data == nullptr || size == 0 ? seed : XXH3_64bits_withSeed(data, size, seed);
+}
+
+unsigned aurora::rprof::note_content(uint64_t hash, bool array) noexcept {
+  Scope profile{ProfHash};
+  ProfContent& c = prof_content();
+  if (const uint32_t frame = gfx::current_frame(); frame != c.frame) {
+    c.frame = frame;
+    for (int k = 0; k < 2; ++k) {
+      c.before[k].swap(c.now[k]);
+      c.now[k].clear();
+    }
+  }
+  const int k = array ? 1 : 0;
+  unsigned seen = c.now[k].insert(hash).second ? 0u : 1u;
+  if (c.before[k].contains(hash)) {
+    seen |= 2u;
+  }
+  return seen;
+}
+
+void aurora::rprof::stream_begin(const uint8_t* data, size_t size) noexcept {
+  Scope profile{ProfHash};
+  ProfContent& c = prof_content();
+  prof_stream_flush(c);
+  c.streamOpen = true;
+  c.streamBytes = size;
+  c.streamHash = hash_bytes(data, size, 0x51ED270B);
+}
+
+void aurora::rprof::stream_extend(const uint8_t* data, size_t size) noexcept {
+  Scope profile{ProfHash};
+  ProfContent& c = prof_content();
+  if (!c.streamOpen) {
+    stream_begin(data, size);
+    return;
+  }
+  c.streamBytes += size;
+  c.streamHash = hash_bytes(data, size, c.streamHash);
+}
+
+namespace aurora::gx::fifo {
 void clear_draw_cache() noexcept {
   sDrawCache.bindGeneration = 0;
   sDrawCache.uniformRange = {};

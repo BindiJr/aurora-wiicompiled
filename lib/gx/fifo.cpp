@@ -1,3 +1,4 @@
+#include "../render_profile.hpp"
 #include "fifo.hpp"
 
 #include "../thread.hpp"
@@ -95,11 +96,13 @@ void process_to(uint64_t target, std::memory_order order) noexcept {
 
 void worker_main(std::stop_token token) noexcept {
   std::stop_callback wakeOnStop{token, wake_worker};
+  rprof::thread_base(rprof::FifoWait);
   while (true) {
     const uint32_t event = sWorkerWake.load(std::memory_order_acquire);
     const uint64_t processed = sProcessed.load(std::memory_order_relaxed);
     const uint64_t published = sPublished.load(std::memory_order_acquire);
     if (published != processed) {
+      rprof::Scope profile{rprof::Decode};
       process_to(published, std::memory_order_release);
       continue;
     }
