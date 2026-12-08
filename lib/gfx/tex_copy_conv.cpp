@@ -93,7 +93,7 @@ fn sample_efb(uv: vec2f) -> vec4f {
 // plain sample.
 fn sample_mask(uv: vec2f) -> vec4f {
     let center = sample_efb(uv);
-    if (ubuf.blur.x <= 0.0 || center.a <= 0.0) {
+    if (ubuf.blur.x <= 0.0) {
         return center;
     }
     let texel = vec2f(1.0, 1.0) / vec2f(textureDimensions(src));
@@ -109,7 +109,8 @@ fn sample_mask(uv: vec2f) -> vec4f {
         acc = acc + sample_efb(clamp(uv + d * r, lo, hi));
         weight = weight + 3.0;
     }
-    return acc / weight;
+    // (selected after sampling: textureSample needs uniform control flow)
+    return select(acc / weight, center, center.a <= 0.0);
 }
 
 fn intensity(rgb: vec3f) -> f32 {
