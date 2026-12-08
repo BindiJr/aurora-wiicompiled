@@ -1,3 +1,7 @@
+#include <chrono>
+#include <vector>
+#include "../gfx/frame.hpp"
+#include "../render_profile.hpp"
 #include "fifo.hpp"
 
 #include "../thread.hpp"
@@ -95,12 +99,45 @@ void process_to(uint64_t target, std::memory_order order) noexcept {
 
 void worker_main(std::stop_token token) noexcept {
   std::stop_callback wakeOnStop{token, wake_worker};
+  rprof::thread_base(rprof::FifoWait);
   while (true) {
     const uint32_t event = sWorkerWake.load(std::memory_order_acquire);
     const uint64_t processed = sProcessed.load(std::memory_order_relaxed);
     const uint64_t published = sPublished.load(std::memory_order_acquire);
     if (published != processed) {
+      rprof::Scope profile{rprof::Decode};
+      if (!rprof::frame_times()) {
+        process_to(published, std::memory_order_release);
+        continue;
+      }
+      // AURORA_RENDER_PROFILE: this thread's busy time per frame.
+      static std::vector<uint64_t> sFrameTicks;
+      static uint64_t sBusy = 0, sWindowTicks = rprof::ticks();
+      static uint32_t sFrame = gfx::current_frame();
+      static auto sWindowStart = std::chrono::steady_clock::now();
+      const uint64_t start = rprof::ticks();
       process_to(published, std::memory_order_release);
+      sBusy += rprof::ticks() - start;
+      if (const uint32_t frame = gfx::current_frame(); frame != sFrame) {
+        sFrame = frame;
+        sFrameTicks.push_back(sBusy);
+        sBusy = 0;
+        if (sFrameTicks.size() == 600) {
+          const uint64_t nowTicks = rprof::ticks();
+          const auto now = std::chrono::steady_clock::now();
+          const double msPerTick = std::chrono::duration<double, std::milli>(now - sWindowStart).count() /
+                                   static_cast<double>(nowTicks - sWindowTicks);
+          std::sort(sFrameTicks.begin(), sFrameTicks.end());
+          uint64_t sum = 0;
+          for (const uint64_t t : sFrameTicks) sum += t;
+          Log.info("fifo frame times: 600 frames: mean {:.3f} ms, median {:.3f}, 99th percentile {:.3f}, max {:.3f}",
+                   static_cast<double>(sum) / 600.0 * msPerTick, static_cast<double>(sFrameTicks[300]) * msPerTick,
+                   static_cast<double>(sFrameTicks[593]) * msPerTick, static_cast<double>(sFrameTicks[599]) * msPerTick);
+          sFrameTicks.clear();
+          sWindowTicks = nowTicks;
+          sWindowStart = now;
+        }
+      }
       continue;
     }
 

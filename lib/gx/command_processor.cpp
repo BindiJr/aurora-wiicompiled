@@ -1,5 +1,10 @@
 #include "command_processor.hpp"
 
+#include "../render_profile.hpp"
+#include <absl/container/flat_hash_map.h>
+#include <absl/container/flat_hash_set.h>
+#include <xxhash.h>
+
 #include "../gfx/frame.hpp"
 #include "../gfx/pipeline_cache.hpp"
 #include "../gfx/recording.hpp"
@@ -161,6 +166,103 @@ struct DrawCache {
   bool interpRecorded = false;
 };
 DrawCache sDrawCache;
+
+// AURORA_INDEX_ONCE (off by default; docs/8-player/58-render-side-profile.md, option 2): a primitive that
+// merges into the open draw no longer builds and stages its indices on the spot. It is noted as a segment
+// (primitive type, first vertex, vertex count), and the draw's indices are built and staged in one piece
+// when the run of draw commands ends: before any other command is handled, before a draw that does not
+// merge, and when process() returns. Nothing else stages indices or reads the open draw in between, so the
+// index bytes, their place in the staging buffer and the draw's ranges are the ones the per-primitive path
+// produces.
+//   1      on
+//   check  the per-primitive path as before, and the segments are built too and compared with the bytes it
+//          staged (mismatches logged and counted)
+struct PendingIndices {
+  struct Segment {
+    u8 prim;
+    u16 start;
+    u16 count;
+  };
+  // A flat array with its own count: noting a segment is the per-primitive cost of this path, and it has to
+  // stay a couple of inline stores (a std::vector::push_back is an out-of-line call here).
+  static constexpr u32 kMaxSegments = 4096;
+  DrawData* draw = nullptr;
+  u32 segmentCount = 0;
+  Segment segments[kMaxSegments];
+  ByteBuffer built;    // the segments' indices, built at the flush
+  ByteBuffer expected; // check mode: what the per-primitive path staged
+};
+PendingIndices sPendingIdx;
+
+int geometry_reuse_mode() noexcept;
+
+int index_once_mode() noexcept {
+  static const int sMode = [] {
+    if (geometry_reuse_mode() != 0) return 1; // the geometry cache builds on the per-draw index path
+    const char* v = std::getenv("AURORA_INDEX_ONCE");
+    if (v != nullptr && std::strcmp(v, "1") == 0) return 1;
+    if (v != nullptr && std::strcmp(v, "check") == 0) return 2;
+    return 0;
+  }();
+  return sMode;
+}
+
+// AURORA_GEOMETRY_REUSE (off by default; docs/8-player/59-geometry-reuse.md): a first, within-frame cache
+// of staged geometry. A run of consecutive draw commands that would form one draw of its own is hashed as
+// it stands in the command stream (headers and vertex bytes, XXH3-128, with the vertex format and stride).
+// The first time a run is seen in a frame it is processed as usual and the draw's staged vertex and index
+// ranges are remembered; when the same bytes come again in that frame (the same model on another screen),
+// the draw is recorded straight from the remembered ranges: no per-primitive decode, no vertex copy, no
+// index build. Everything per draw (pipeline, textures, uniforms) runs as before.
+//   1      on (implies AURORA_INDEX_ONCE)
+//   check  every run is processed as usual; a run that would have been reused is compared with the
+//          remembered one (counts, the vertex bytes, the index bytes) and mismatches are logged and counted
+// Not cached (the usual path runs): lines and points, runs with a partial trailing primitive, runs over
+// 65535 vertices, a run whose first primitive would merge into the draw before it, and culled-all state.
+// Frame interpolation: the draw is recorded from the run's first primitive exactly as the usual path does
+// (its vertices give the draw's identity and matrix usage), and the matrix slots the merged primitives add
+// are remembered with the entry and applied in one step.
+struct GeometryEntry {
+  gfx::Range vertRange{};
+  gfx::Range idxRange{};
+  u32 vtxCount = 0;
+  u32 indexCount = 0;
+  // Frame interpolation: the position-matrix slots the primitives after the first one read (per-vertex
+  // matrix indices), computed when first needed.
+  bool hasMergedMask = false;
+  uint16_t mergedMask = 0;
+  ByteBuffer vertexBytes; // check mode only
+  ByteBuffer indexBytes;  // check mode only
+};
+struct GeometryKey {
+  uint64_t low = 0, high = 0;
+  bool operator==(const GeometryKey&) const = default;
+  template <typename H>
+  friend H AbslHashValue(H h, const GeometryKey& key) { return H::combine(std::move(h), key.low, key.high); }
+};
+struct GeometryCache {
+  absl::flat_hash_map<GeometryKey, GeometryEntry> entries; // this frame's
+  uint32_t frame = UINT32_MAX;
+  bool noMerge = false;     // the open draw came from the cache: nothing may merge into it
+  uint64_t drawPushes = 0;  // push_gx_draw calls, to see that a run made exactly one draw
+  ByteBuffer lastBuilt;     // check mode: the index bytes of the last flush
+  // statistics, per log window
+  uint64_t frames = 0, runs = 0, hits = 0, stored = 0, notOneDraw = 0, wouldMerge = 0, skippedOther = 0;
+  uint64_t prims = 0, hitPrims = 0, runBytes = 0, hitBytes = 0, hashedBytes = 0, hashTicks = 0;
+  uint64_t checks = 0, mismatches = 0, interpFrames = 0, interpHits = 0;
+  size_t peakEntries = 0;
+};
+GeometryCache sGeometry;
+
+int geometry_reuse_mode() noexcept {
+  static const int sMode = [] {
+    const char* v = std::getenv("AURORA_GEOMETRY_REUSE");
+    if (v != nullptr && std::strcmp(v, "1") == 0) return 1;
+    if (v != nullptr && std::strcmp(v, "check") == 0) return 2;
+    return 0;
+  }();
+  return sMode;
+}
 // Uniform block of the draw being recorded for interpolation, in memory it can read back.
 ByteBuffer sInterpolationUniform;
 
@@ -455,9 +557,17 @@ u8 line_mode_for_prim(GXPrimitive prim) noexcept {
 static void handle_draw(u8 cmd, ByteReader& reader) noexcept;
 static void handle_aurora(ByteReader& reader) noexcept;
 
+static void flush_pending_indices() noexcept;
+static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept;
+
 ProcessResult process(const u8* data, u32 size) noexcept {
   ZoneScoped;
   ByteReader reader{{data, size}};
+  rprof::count(rprof::FifoBytes, size);
+  // AURORA_INDEX_ONCE: the open draw's indices are staged before this call returns, whichever way it does.
+  struct FlushPendingIndices {
+    ~FlushPendingIndices() { flush_pending_indices(); }
+  } flushPendingIndices;
 
   while (!reader.empty()) {
     const u8 cmd = reader.read<u8>();
@@ -468,7 +578,9 @@ ProcessResult process(const u8* data, u32 size) noexcept {
       continue;
 
     case CP_CMD_LOAD_BP_REG: {
+      flush_pending_indices();
       const u32 value = reader.read<u32>();
+      rprof::count(rprof::BpWrites);
       handle_bp(value);
       if (reg_get(value, 8, 24) == 0x48) {
         return {static_cast<u32>(reader.offset()), false, true, static_cast<u16>(value)};
@@ -480,15 +592,20 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     }
 
     case CP_CMD_LOAD_CP_REG: {
+      flush_pending_indices();
       const u8 addr = reader.read<u8>();
+      rprof::count(rprof::CpWrites);
       handle_cp(addr, reader.read<u32>());
       break;
     }
 
     case CP_CMD_LOAD_XF_REG: {
+      flush_pending_indices();
       const u32 header = reader.read<u32>();
       const u32 count = ((header >> 16) & 0xFFFF) + 1;
       const u16 addr = header & 0xFFFF;
+      rprof::count(rprof::XfLoads);
+      rprof::count(rprof::XfWords, count);
       handle_xf(addr, reader.take(count * sizeof(u32)));
       break;
     }
@@ -498,6 +615,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     case CP_CMD_LOAD_INDX_C:
     case CP_CMD_LOAD_INDX_D: {
       ZoneScopedN("LOAD_INDX");
+      flush_pending_indices();
       const u32 arrayType = GX_POS_MTX_ARRAY + (opcode - CP_CMD_LOAD_INDX_A) / 0x08;
       const u16 srcArrayIdx = reader.read<u16>();
       const u16 addrLen = reader.read<u16>();
@@ -526,6 +644,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     }
 
     case CP_CMD_CALL_DL: {
+      flush_pending_indices();
       // Call display list: 8 bytes (address + size)
       Log.warn("Ignoring nested GX_CMD_CALL_DL");
       reader.skip(8);
@@ -533,6 +652,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     }
 
     case CP_CMD_INVAL_VTX: {
+      flush_pending_indices();
       for (auto& array : g_gxState.arrays) {
         array.cachedRange = {};
       }
@@ -541,6 +661,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     }
 
     case GX_AURORA: {
+      flush_pending_indices();
       handle_aurora(reader);
       break;
     }
@@ -553,6 +674,9 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     case GX_DRAW_LINES:
     case GX_DRAW_LINE_STRIP:
     case GX_DRAW_POINTS: {
+      if (geometry_reuse_mode() != 0 && handle_draw_run(cmd, reader)) {
+        break;
+      }
       handle_draw(cmd, reader);
       break;
     }
@@ -560,8 +684,12 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     default:
       // Check if it's a draw command (0x80-0xBF range)
       if (cmd >= 0x80) {
+        if (geometry_reuse_mode() != 0 && handle_draw_run(cmd, reader)) {
+          break;
+        }
         handle_draw(cmd, reader);
       } else {
+        flush_pending_indices();
         // Hex dump surrounding bytes for debugging
         {
           const size_t pos = reader.offset();
@@ -680,13 +808,35 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     }
     auto& array = state.arrays[i];
     if (array.cachedRange.size == 0) {
+      rprof::Scope profile{rprof::ArrayUpload};
       array.cachedRange = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
+      rprof::count(rprof::ArrayPushes);
+      rprof::count(rprof::ArrayBytes, array.size);
+      if (rprof::mode() >= 2) {
+        const unsigned seen = rprof::note_content(
+            rprof::hash_bytes(static_cast<const uint8_t*>(array.data), array.size, array.size), true);
+        if (seen & 1u) {
+          rprof::count(rprof::DupArrayPushes);
+          rprof::count(rprof::DupArrayBytes, array.size);
+        }
+        if (seen & 2u) {
+          rprof::count(rprof::PrevArrayPushes);
+          rprof::count(rprof::PrevArrayBytes, array.size);
+        }
+      }
     }
     immediates.arrayStart[i - GX_VA_POS] = array.cachedRange.offset;
   }
 
   const u8 lineMode = line_mode_for_prim(prim);
-  const auto targetLayoutKey = gfx::get_render_target_layout().key;
+  ++sGeometry.drawPushes;
+  rprof::count(rprof::Draws);
+  HashType targetLayoutKey;
+  {
+    rprof::Scope profile{rprof::TargetLayout};
+    targetLayoutKey = gfx::get_render_target_layout().key;
+  }
+  rprof::Scope profilePipeline{rprof::Pipeline};
   const bool pipelineValid = cache.hasPipeline && (state.dirty & DirtyPipeline) == 0 && cache.fmt == fmt &&
                              cache.lineMode == lineMode && cache.targetLayoutKey == targetLayoutKey;
   // Games often re-send the same pipeline state between draws. When the rebuilt config is identical
@@ -964,11 +1114,18 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     }
   }
 
+  rprof::count(pipelineValid ? rprof::PipeValid : pipelineReused ? rprof::PipeReused : rprof::PipeLookups);
+  if (rprof::on()) rprof::switch_to(rprof::DrawRecord); // the pipeline part ends here; the rest is DrawRecord unless scoped
   const bool bindGroupsValid =
       (state.dirty & DirtyTextures) == 0 && cache.bindGeneration == texture::current_bind_generation();
   if (!bindGroupsValid) {
     const auto prevBindGroup = cache.bindGroups.textureBindGroup;
-    resolve_sampled_textures(cache.shaderInfo);
+    rprof::count(rprof::BindRebuilds);
+    {
+      rprof::Scope profile{rprof::Textures};
+      resolve_sampled_textures(cache.shaderInfo);
+    }
+    rprof::Scope profile{rprof::BindGroups};
     cache.bindGroups = build_bind_groups(cache.shaderInfo);
     cache.bindGeneration = texture::current_bind_generation();
     state.dirty &= ~DirtyTextures;
@@ -996,8 +1153,13 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   }
   if (!uniformValid) {
     const bool recordInterpolation = interpolate && vertices != nullptr;
-    cache.uniformRange = recordInterpolation ? build_uniform(cache.shaderInfo, sInterpolationUniform)
-                                             : build_uniform(cache.shaderInfo);
+    {
+      rprof::Scope profile{rprof::Uniform};
+      cache.uniformRange = recordInterpolation ? build_uniform(cache.shaderInfo, sInterpolationUniform)
+                                               : build_uniform(cache.shaderInfo);
+      rprof::count(rprof::UniformBuilds);
+      rprof::count(rprof::UniformBytes, cache.uniformRange.size);
+    }
     state.dirty &= ~DirtyUniform;
     cache.interpUniformBase = UINT32_MAX;
     cache.interpRecorded = false;
@@ -1085,13 +1247,73 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, c
 
   if (prim != GX_TRIANGLES) {
     ZoneScopedN("build idx buffer");
+    rprof::Scope profile{rprof::IndexBuild};
     static ByteBuffer idxBuf;
     numIndices = prepare_idx_buffer(idxBuf, prim, 0, vtxCount);
     idxRange = gfx::push_indices(idxBuf.data(), idxBuf.size(), 4);
+    rprof::count(rprof::IndexBytes, idxBuf.size());
     idxBuf.clear();
   }
 
   push_gx_draw(prim, fmt, vtxCount, vertexData, vertRange, idxRange, numIndices);
+}
+
+// The number of indices prepare_idx_buffer appends for a primitive (the same arithmetic).
+static u32 index_count_for(GXPrimitive prim, u16 vtxCount) noexcept {
+  if (prim == GX_QUADS) {
+    return (u32(vtxCount) / 4) * 6 + (vtxCount % 4 == 3 ? 3 : 0);
+  }
+  if (prim == GX_TRIANGLES) {
+    return vtxCount - vtxCount % 3;
+  }
+  return vtxCount > 3 ? (u32(vtxCount) - 2) * 3 : vtxCount; // strips and fans
+}
+
+// AURORA_INDEX_ONCE: builds the noted segments' indices and stages them as one range of the open draw.
+static void flush_pending_indices() noexcept {
+  auto& pending = sPendingIdx;
+  if (pending.segmentCount == 0) {
+    pending.draw = nullptr;
+    return;
+  }
+  rprof::Scope profile{rprof::IndexOnce};
+  for (u32 i = 0; i < pending.segmentCount; ++i) {
+    const auto& segment = pending.segments[i];
+    prepare_idx_buffer(pending.built, static_cast<GXPrimitive>(segment.prim), segment.start, segment.count);
+  }
+  if (index_once_mode() == 2) {
+    static uint64_t sChecks = 0, sMismatches = 0;
+    ++sChecks;
+    if (pending.built.size() != pending.expected.size() ||
+        std::memcmp(pending.built.data(), pending.expected.data(), pending.built.size()) != 0) {
+      if (++sMismatches <= 20) {
+        Log.warn("index once check: MISMATCH ({} bytes built, {} staged by the per-primitive path, {} segments)",
+                 pending.built.size(), pending.expected.size(), pending.segmentCount);
+      }
+    }
+    if (sChecks % 200000 == 0) {
+      Log.info("index once check: {} draws checked, {} mismatches", sChecks, sMismatches);
+    }
+    pending.expected.clear();
+  } else {
+    DrawData* draw = pending.draw;
+    const bool hadIndexRange = draw->idxRange.size != 0;
+    const gfx::Range idxRange = gfx::push_indices(pending.built.data(), pending.built.size(), hadIndexRange ? 0 : 4);
+    rprof::count(rprof::IndexBytes, pending.built.size());
+    if (hadIndexRange) {
+      CHECK(draw->idxRange.offset + draw->idxRange.size == idxRange.offset,
+            "Non-consecutive index ranges ({} < {})", draw->idxRange.offset + draw->idxRange.size, idxRange.offset);
+      draw->idxRange.size += idxRange.size;
+    } else {
+      draw->idxRange = idxRange;
+    }
+  }
+  if (geometry_reuse_mode() == 2) {
+    sGeometry.lastBuilt.append(pending.built.data(), pending.built.size());
+  }
+  pending.built.clear();
+  pending.segmentCount = 0;
+  pending.draw = nullptr;
 }
 
 static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& reader) noexcept {
@@ -1126,17 +1348,80 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   }
 
   const bool cleanState = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
-                          prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
+                          prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS && !sGeometry.noMerge;
   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
   const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1 &&
                         u32(lastDraw->vtxCount) + vtxCount <= 0xffff;
 
   // Push raw vertex data to buffer. Merged draws must remain contiguous with the previous range.
   const auto vertexData = reader.take(totalVtxBytes);
-  gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), canMerge ? 0 : 4);
+  gfx::Range vertRange;
+  const bool timedPrim = rprof::sample_prim();
+  {
+    rprof::ScopeIf profile{rprof::VertexCopy, timedPrim};
+    vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), canMerge ? 0 : 4);
+  }
+  rprof::count(rprof::Prims);
+  rprof::count(rprof::VertexBytes, totalVtxBytes);
+  if (rprof::mode() >= 2) {
+    if (canMerge) {
+      rprof::stream_extend(vertexData.data(), vertexData.size());
+    } else {
+      rprof::stream_begin(vertexData.data(), vertexData.size());
+    }
+  }
 
   // Try to merge with previous draw call
+  const int indexOnce = index_once_mode();
+  if (canMerge && indexOnce != 0) {
+    // The per-primitive path below, with the index bytes noted instead of built: the counts are the same
+    // arithmetic prepare_idx_buffer does.
+    // Room for this primitive's two possible segments; a full array is flushed (the staged bytes stay
+    // contiguous: nothing else stages indices in between).
+    if (sPendingIdx.draw != lastDraw || sPendingIdx.segmentCount + 2 > PendingIndices::kMaxSegments) {
+      flush_pending_indices();
+      sPendingIdx.draw = lastDraw;
+    }
+    if (lastDraw->indexCount == 0 && prim != GX_TRIANGLES) {
+      const u32 prefix = index_count_for(GX_TRIANGLES, lastDraw->vtxCount);
+      if (prefix != 0) {
+        sPendingIdx.segments[sPendingIdx.segmentCount++] = {static_cast<u8>(GX_TRIANGLES), 0,
+                                                            static_cast<u16>(lastDraw->vtxCount)};
+      }
+      if (indexOnce == 1) {
+        lastDraw->indexCount = prefix;
+      }
+    }
+    const bool indexed = indexOnce == 1 ? lastDraw->indexCount != 0
+                                        : (lastDraw->indexCount != 0 || sPendingIdx.segmentCount != 0);
+    if (indexed) {
+      const u32 added = index_count_for(prim, vtxCount);
+      if (added != 0) {
+        sPendingIdx.segments[sPendingIdx.segmentCount++] = {static_cast<u8>(prim),
+                                                            static_cast<u16>(lastDraw->vtxCount), vtxCount};
+      }
+      if (indexOnce == 1) {
+        lastDraw->indexCount += added;
+      }
+    }
+    if (indexOnce == 1) {
+      rprof::ScopeIf profile{rprof::IndexBuild, timedPrim};
+      rprof::count(rprof::MergedPrims);
+      CHECK(lastDraw->vertRange.offset + lastDraw->vertRange.size == vertRange.offset,
+            "Non-consecutive vertex ranges ({} < {})", lastDraw->vertRange.offset + lastDraw->vertRange.size,
+            vertRange.offset);
+      lastDraw->vertRange.size += vertRange.size;
+      lastDraw->vtxCount += vtxCount;
+      if (sDrawCache.interpRecorded && frame_interpolation_active() && vtxCount != 0) {
+        extend_interpolation_draw(pn_mtx_usage(vertexData.data(), vtxCount, vtxSize).mask);
+      }
+      gfx::detail::increment_merged_draw_count();
+      return;
+    }
+  }
   if (canMerge) {
+    rprof::ScopeIf profile{rprof::IndexBuild, timedPrim};
+    rprof::count(rprof::MergedPrims);
     u32 numIndices = 0;
     gfx::Range idxRange;
     static ByteBuffer idxBuf;
@@ -1148,6 +1433,9 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     if (lastDraw->indexCount != 0) {
       numIndices += prepare_idx_buffer(idxBuf, prim, lastDraw->vtxCount, vtxCount);
       idxRange = gfx::push_indices(idxBuf.data(), idxBuf.size(), hadIndexRange ? 0 : 4);
+      if (indexOnce == 2) {
+        sPendingIdx.expected.append(idxBuf.data(), idxBuf.size());
+      }
       idxBuf.clear();
     }
     CHECK(lastDraw->vertRange.offset + lastDraw->vertRange.size == vertRange.offset,
@@ -1173,6 +1461,8 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     return;
   }
 
+  flush_pending_indices(); // the open draw is done: the next command is a draw of its own
+  sGeometry.noMerge = false;
   handle_draw_unmerged(prim, fmt, vtxCount, vertexData.data(), vertRange);
 }
 
@@ -1184,6 +1474,237 @@ static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
     prim = GX_QUADS;
   }
   draw_prim(prim, fmt, reader.read<u16>(), reader);
+}
+
+// AURORA_GEOMETRY_REUSE: `cmd` (already read) starts a run of draw commands. True: the whole run was handled
+// here (from the cache, or as usual and remembered). False: nothing was consumed, the usual path runs.
+static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept {
+  auto& geo = sGeometry;
+  const int mode = geometry_reuse_mode();
+  const auto fmt = static_cast<GXVtxFmt>(cmd & CP_VAT_MASK);
+  const auto primOf = [](u8 c) {
+    auto prim = static_cast<GXPrimitive>(c & CP_OPCODE_MASK);
+    return prim == static_cast<GXPrimitive>(0x88) ? GX_QUADS : prim;
+  };
+  const auto cacheable = [](GXPrimitive prim) {
+    return prim == GX_QUADS || prim == GX_TRIANGLES || prim == GX_TRIANGLESTRIP || prim == GX_TRIANGLEFAN;
+  };
+  const GXPrimitive firstPrim = primOf(cmd);
+  if (!cacheable(firstPrim) || g_gxState.cullMode == GX_CULL_ALL) {
+    ++geo.skippedOther;
+    return false;
+  }
+  const u32 vtxSize = g_gxState.lastVtxFmt == fmt ? g_gxState.lastVtxSize : calc_vtx_size(fmt);
+  if (vtxSize == 0) {
+    ++geo.skippedOther;
+    return false;
+  }
+
+  // The run: consecutive draw commands of this format, whole primitives only, inside this buffer.
+  const u8* const base = reader.data() + reader.offset() - 1;
+  const size_t avail = reader.remaining() + 1;
+  size_t pos = 0;
+  u32 totalVerts = 0;
+  u32 prims = 0;
+  u16 firstCount = 0;
+  while (pos + 3 <= avail) {
+    const u8 c = base[pos];
+    if (c < 0x80 || (c & CP_VAT_MASK) != fmt) {
+      break;
+    }
+    const GXPrimitive prim = primOf(c);
+    if (!cacheable(prim)) {
+      break;
+    }
+    const u16 count = static_cast<u16>((u16(base[pos + 1]) << 8) | base[pos + 2]);
+    const size_t bytes = size_t(count) * vtxSize;
+    if (pos + 3 + bytes > avail || count == 0 || usable_vertex_count(prim, count) != count ||
+        totalVerts + count > 0xffff) {
+      break;
+    }
+    if (prims == 0) {
+      firstCount = count;
+    }
+    totalVerts += count;
+    ++prims;
+    pos += 3 + bytes;
+  }
+  if (prims == 0) {
+    ++geo.skippedOther;
+    return false;
+  }
+
+  // A run whose first primitive would join the draw before it is not a draw of its own.
+  {
+    const bool cleanState = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
+                            !geo.noMerge;
+    const auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
+    if (lastDraw != nullptr && lastDraw->instanceCount == 1 && u32(lastDraw->vtxCount) + firstCount <= 0xffff) {
+      ++geo.wouldMerge;
+      return false;
+    }
+  }
+
+  if (const uint32_t frame = gfx::current_frame(); frame != geo.frame) {
+    geo.frame = frame;
+    geo.peakEntries = std::max(geo.peakEntries, geo.entries.size());
+    geo.entries.clear();
+    ++geo.frames;
+    if (frame_interpolation_active()) {
+      ++geo.interpFrames;
+    }
+    if (geo.frames % 600 == 0) {
+      const double f = 600.0;
+      Log.info("geometry reuse: per frame: {:.0f} runs ({:.0f} primitives, {:.0f} bytes), {:.0f} reused ({:.0f} "
+               "primitives, {:.0f} bytes), {:.0f} remembered, {:.0f} not one draw, {:.0f} would merge, {:.0f} other; "
+               "{:.0f} bytes hashed in {:.3f} ms ({:.0f} ticks a run); most entries in a frame {}; check: {} compared, {} mismatches; "
+               "interpolation recording in {} of these frames, {} reused draws with it",
+               geo.runs / f, geo.prims / f, geo.runBytes / f, geo.hits / f, geo.hitPrims / f, geo.hitBytes / f, geo.stored / f,
+               geo.notOneDraw / f, geo.wouldMerge / f, geo.skippedOther / f, geo.hashedBytes / f,
+               0.0, geo.runs != 0 ? double(geo.hashTicks) / double(geo.runs) : 0.0, geo.peakEntries, geo.checks, geo.mismatches,
+               geo.interpFrames, geo.interpHits);
+      geo.interpFrames = geo.interpHits = 0;
+      geo.runs = geo.hits = geo.stored = geo.notOneDraw = geo.wouldMerge = geo.skippedOther = 0;
+      geo.prims = geo.hitPrims = geo.runBytes = geo.hitBytes = geo.hashedBytes = geo.hashTicks = 0;
+    }
+  }
+
+  const uint64_t hashStart = rprof::ticks();
+  // The per-vertex matrix index is the first byte of a vertex only when that attribute is direct: part of what
+  // the bytes mean, so part of the key.
+  const bool directPnMtx = g_gxState.vtxDesc[GX_VA_PNMTXIDX] == GX_DIRECT;
+  const XXH128_hash_t digest =
+      XXH3_128bits_withSeed(base, pos, (uint64_t(directPnMtx) << 40) | (uint64_t(vtxSize) << 8) | uint64_t(fmt));
+  // The matrix slots the primitives after the first read (pn_mtx_usage's mask, for the merged primitives).
+  const auto mergedMaskOf = [&]() -> uint16_t {
+    if (!directPnMtx) {
+      return static_cast<uint16_t>(1u << std::min<uint32_t>(g_gxState.currentPnMtx, MaxPnMtx - 1));
+    }
+    uint16_t mask = 0;
+    size_t at = 3 + size_t(firstCount) * vtxSize;
+    while (at < pos) {
+      const u16 count = static_cast<u16>((u16(base[at + 1]) << 8) | base[at + 2]);
+      const u8* vertices = base + at + 3;
+      for (u16 vertex = 0; vertex < count; ++vertex) {
+        const uint8_t row = vertices[size_t(vertex) * vtxSize] & 0x3fu;
+        if (const uint32_t index = row / 3u; index < MaxPnMtx) {
+          mask |= static_cast<uint16_t>(1u << index);
+        }
+      }
+      at += 3 + size_t(count) * vtxSize;
+    }
+    return mask;
+  };
+  geo.hashTicks += rprof::ticks() - hashStart;
+  geo.hashedBytes += pos;
+  const GeometryKey key{digest.low64, digest.high64};
+  ++geo.runs;
+  geo.prims += prims;
+  geo.runBytes += pos;
+
+  const auto found = geo.entries.find(key);
+  if (found != geo.entries.end() && mode == 1) {
+    // Reuse: one draw over the ranges staged for the first copy of these bytes.
+    GeometryEntry& entry = found->second;
+    flush_pending_indices();
+    // Recorded as the usual path records the run's first primitive (count, vertices and a range of its
+    // size: frame interpolation takes the draw's identity and matrix usage from them), then widened to the
+    // whole run as the merges would have.
+    const uint64_t pushesBefore = geo.drawPushes;
+    push_gx_draw(firstPrim, fmt, firstCount, base + 3, gfx::Range{entry.vertRange.offset, firstCount * vtxSize},
+                 entry.idxRange, entry.indexCount);
+    if (auto* draw = gfx::get_last_draw_command<DrawData>(); draw != nullptr && geo.drawPushes == pushesBefore + 1) {
+      draw->vertRange = entry.vertRange;
+      draw->vtxCount = entry.vtxCount;
+    }
+    if (prims > 1 && sDrawCache.interpRecorded && frame_interpolation_active()) {
+      if (!directPnMtx) {
+        extend_interpolation_draw(mergedMaskOf());
+      } else {
+        if (!entry.hasMergedMask) {
+          entry.mergedMask = mergedMaskOf();
+          entry.hasMergedMask = true;
+        }
+        extend_interpolation_draw(entry.mergedMask);
+      }
+      ++geo.interpHits;
+    }
+    geo.noMerge = true;
+    reader.skip(pos - 1);
+    ++geo.hits;
+    geo.hitPrims += prims;
+    geo.hitBytes += pos;
+    return true;
+  }
+
+  // As usual, primitive by primitive, then see what it made.
+  const uint64_t pushesBefore = geo.drawPushes;
+  geo.lastBuilt.clear();
+  {
+    const size_t end = reader.offset() - 1 + pos;
+    handle_draw(cmd, reader);
+    while (reader.offset() < end) {
+      handle_draw(reader.read<u8>(), reader);
+    }
+  }
+  flush_pending_indices();
+  const auto* draw = gfx::get_last_draw_command<DrawData>();
+  const bool oneDraw = geo.drawPushes == pushesBefore + 1 && draw != nullptr && draw->vtxCount == totalVerts &&
+                       draw->vertRange.size == totalVerts * vtxSize && draw->instanceCount == 1;
+  if (!oneDraw) {
+    ++geo.notOneDraw;
+    return true;
+  }
+  if (found != geo.entries.end()) {
+    // Check mode: what the cache would have used against what the usual path just made.
+    const GeometryEntry& entry = found->second;
+    ++geo.checks;
+    static ByteBuffer sVertexBytes;
+    sVertexBytes.clear();
+    for (size_t at = 0; at < pos;) {
+      const size_t bytes = size_t((u16(base[at + 1]) << 8) | base[at + 2]) * vtxSize;
+      sVertexBytes.append(base + at + 3, bytes);
+      at += 3 + bytes;
+    }
+    if (frame_interpolation_active()) {
+      ++geo.interpHits;
+    }
+    const bool same = entry.vtxCount == draw->vtxCount && entry.indexCount == draw->indexCount &&
+                      (!entry.hasMergedMask || !directPnMtx || entry.mergedMask == mergedMaskOf()) &&
+                      entry.vertRange.size == draw->vertRange.size && entry.idxRange.size == draw->idxRange.size &&
+                      entry.vertexBytes.size() == sVertexBytes.size() &&
+                      std::memcmp(entry.vertexBytes.data(), sVertexBytes.data(), sVertexBytes.size()) == 0 &&
+                      entry.indexBytes.size() == geo.lastBuilt.size() &&
+                      std::memcmp(entry.indexBytes.data(), geo.lastBuilt.data(), geo.lastBuilt.size()) == 0;
+    if (!same && ++geo.mismatches <= 20) {
+      Log.warn("geometry reuse check: MISMATCH ({} primitives, {} vertices against {}, {} indices against {})", prims,
+               draw->vtxCount, entry.vtxCount, draw->indexCount, entry.indexCount);
+    }
+    ++geo.hits;
+    geo.hitPrims += prims;
+    geo.hitBytes += pos;
+    return true;
+  }
+  GeometryEntry entry;
+  entry.vertRange = draw->vertRange;
+  entry.idxRange = draw->idxRange;
+  entry.vtxCount = draw->vtxCount;
+  entry.indexCount = draw->indexCount;
+  if (mode == 2 && directPnMtx) {
+    entry.mergedMask = mergedMaskOf();
+    entry.hasMergedMask = true;
+  }
+  if (mode == 2) {
+    for (size_t at = 0; at < pos;) {
+      const size_t bytes = size_t((u16(base[at + 1]) << 8) | base[at + 2]) * vtxSize;
+      entry.vertexBytes.append(base + at + 3, bytes);
+      at += 3 + bytes;
+    }
+    entry.indexBytes.append(geo.lastBuilt.data(), geo.lastBuilt.size());
+  }
+  geo.entries.emplace(key, std::move(entry));
+  ++geo.stored;
+  return true;
 }
 
 void handle_aurora(ByteReader& reader) noexcept {
@@ -1452,6 +1973,84 @@ void handle_aurora(ByteReader& reader) noexcept {
   }
 }
 
+} // namespace aurora::gx::fifo
+
+// AURORA_RENDER_PROFILE=2: the content of every array and every draw's vertex stream staged this frame
+// and the frame before, by hash.
+namespace {
+struct ProfContent {
+  absl::flat_hash_set<uint64_t> now[2], before[2];
+  uint32_t frame = UINT32_MAX;
+  uint64_t streamHash = 0;
+  uint64_t streamBytes = 0;
+  bool streamOpen = false;
+};
+ProfContent& prof_content() {
+  static ProfContent sContent;
+  return sContent;
+}
+void prof_stream_flush(ProfContent& c) noexcept {
+  using namespace aurora::rprof;
+  if (!c.streamOpen) {
+    return;
+  }
+  c.streamOpen = false;
+  count(StreamDraws);
+  const unsigned seen = note_content(c.streamHash ^ (c.streamBytes * 0x9E3779B97F4A7C15ull), false);
+  if (seen & 1u) {
+    count(DupStreamDraws);
+    count(DupStreamBytes, c.streamBytes);
+  }
+  if (seen & 2u) {
+    count(PrevStreamDraws);
+    count(PrevStreamBytes, c.streamBytes);
+  }
+}
+} // namespace
+
+uint64_t aurora::rprof::hash_bytes(const uint8_t* data, size_t size, uint64_t seed) noexcept {
+  return data == nullptr || size == 0 ? seed : XXH3_64bits_withSeed(data, size, seed);
+}
+
+unsigned aurora::rprof::note_content(uint64_t hash, bool array) noexcept {
+  Scope profile{ProfHash};
+  ProfContent& c = prof_content();
+  if (const uint32_t frame = gfx::current_frame(); frame != c.frame) {
+    c.frame = frame;
+    for (int k = 0; k < 2; ++k) {
+      c.before[k].swap(c.now[k]);
+      c.now[k].clear();
+    }
+  }
+  const int k = array ? 1 : 0;
+  unsigned seen = c.now[k].insert(hash).second ? 0u : 1u;
+  if (c.before[k].contains(hash)) {
+    seen |= 2u;
+  }
+  return seen;
+}
+
+void aurora::rprof::stream_begin(const uint8_t* data, size_t size) noexcept {
+  Scope profile{ProfHash};
+  ProfContent& c = prof_content();
+  prof_stream_flush(c);
+  c.streamOpen = true;
+  c.streamBytes = size;
+  c.streamHash = hash_bytes(data, size, 0x51ED270B);
+}
+
+void aurora::rprof::stream_extend(const uint8_t* data, size_t size) noexcept {
+  Scope profile{ProfHash};
+  ProfContent& c = prof_content();
+  if (!c.streamOpen) {
+    stream_begin(data, size);
+    return;
+  }
+  c.streamBytes += size;
+  c.streamHash = hash_bytes(data, size, c.streamHash);
+}
+
+namespace aurora::gx::fifo {
 void clear_draw_cache() noexcept {
   sDrawCache.bindGeneration = 0;
   sDrawCache.uniformRange = {};
