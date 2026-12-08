@@ -61,7 +61,13 @@ inline int mode() noexcept {
   }();
   return sMode;
 }
-inline bool on() noexcept { return mode() != 0; }
+inline bool on() noexcept {
+  const int m = mode();
+  return m == 1 || m == 2;
+}
+// 3: only the FIFO processor's busy time per frame (two timestamp reads per processed batch), logged every
+// 600 frames as median, 99th percentile and maximum. Modes 1 and 2 log it too.
+inline bool frame_times() noexcept { return mode() != 0; }
 inline std::array<std::atomic<uint64_t>, CatCount> g_ticks{};
 inline std::array<std::atomic<uint64_t>, CtrCount> g_ctr{};
 inline thread_local uint8_t t_cur = CatCount; // CatCount: this thread is not tracked yet

@@ -1,6 +1,7 @@
 #include "command_processor.hpp"
 
 #include "../render_profile.hpp"
+#include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 #include <xxhash.h>
 
@@ -192,9 +193,63 @@ struct PendingIndices {
 };
 PendingIndices sPendingIdx;
 
+int geometry_reuse_mode() noexcept;
+
 int index_once_mode() noexcept {
   static const int sMode = [] {
+    if (geometry_reuse_mode() != 0) return 1; // the geometry cache builds on the per-draw index path
     const char* v = std::getenv("AURORA_INDEX_ONCE");
+    if (v != nullptr && std::strcmp(v, "1") == 0) return 1;
+    if (v != nullptr && std::strcmp(v, "check") == 0) return 2;
+    return 0;
+  }();
+  return sMode;
+}
+
+// AURORA_GEOMETRY_REUSE (off by default; docs/8-player/59-geometry-reuse.md): a first, within-frame cache
+// of staged geometry. A run of consecutive draw commands that would form one draw of its own is hashed as
+// it stands in the command stream (headers and vertex bytes, XXH3-128, with the vertex format and stride).
+// The first time a run is seen in a frame it is processed as usual and the draw's staged vertex and index
+// ranges are remembered; when the same bytes come again in that frame (the same model on another screen),
+// the draw is recorded straight from the remembered ranges: no per-primitive decode, no vertex copy, no
+// index build. Everything per draw (pipeline, textures, uniforms) runs as before.
+//   1      on (implies AURORA_INDEX_ONCE)
+//   check  every run is processed as usual; a run that would have been reused is compared with the
+//          remembered one (counts, the vertex bytes, the index bytes) and mismatches are logged and counted
+// Not cached (the usual path runs): lines and points, runs with a partial trailing primitive, runs over
+// 65535 vertices, a run whose first primitive would merge into the draw before it, culled-all state, and
+// everything while frame interpolation is recording.
+struct GeometryEntry {
+  gfx::Range vertRange{};
+  gfx::Range idxRange{};
+  u32 vtxCount = 0;
+  u32 indexCount = 0;
+  ByteBuffer vertexBytes; // check mode only
+  ByteBuffer indexBytes;  // check mode only
+};
+struct GeometryKey {
+  uint64_t low = 0, high = 0;
+  bool operator==(const GeometryKey&) const = default;
+  template <typename H>
+  friend H AbslHashValue(H h, const GeometryKey& key) { return H::combine(std::move(h), key.low, key.high); }
+};
+struct GeometryCache {
+  absl::flat_hash_map<GeometryKey, GeometryEntry> entries; // this frame's
+  uint32_t frame = UINT32_MAX;
+  bool noMerge = false;     // the open draw came from the cache: nothing may merge into it
+  uint64_t drawPushes = 0;  // push_gx_draw calls, to see that a run made exactly one draw
+  ByteBuffer lastBuilt;     // check mode: the index bytes of the last flush
+  // statistics, per log window
+  uint64_t frames = 0, runs = 0, hits = 0, stored = 0, notOneDraw = 0, wouldMerge = 0, skippedOther = 0;
+  uint64_t prims = 0, hitPrims = 0, runBytes = 0, hitBytes = 0, hashedBytes = 0, hashTicks = 0;
+  uint64_t checks = 0, mismatches = 0;
+  size_t peakEntries = 0;
+};
+GeometryCache sGeometry;
+
+int geometry_reuse_mode() noexcept {
+  static const int sMode = [] {
+    const char* v = std::getenv("AURORA_GEOMETRY_REUSE");
     if (v != nullptr && std::strcmp(v, "1") == 0) return 1;
     if (v != nullptr && std::strcmp(v, "check") == 0) return 2;
     return 0;
@@ -496,6 +551,7 @@ static void handle_draw(u8 cmd, ByteReader& reader) noexcept;
 static void handle_aurora(ByteReader& reader) noexcept;
 
 static void flush_pending_indices() noexcept;
+static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept;
 
 ProcessResult process(const u8* data, u32 size) noexcept {
   ZoneScoped;
@@ -611,6 +667,9 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     case GX_DRAW_LINES:
     case GX_DRAW_LINE_STRIP:
     case GX_DRAW_POINTS: {
+      if (geometry_reuse_mode() != 0 && handle_draw_run(cmd, reader)) {
+        break;
+      }
       handle_draw(cmd, reader);
       break;
     }
@@ -618,6 +677,9 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     default:
       // Check if it's a draw command (0x80-0xBF range)
       if (cmd >= 0x80) {
+        if (geometry_reuse_mode() != 0 && handle_draw_run(cmd, reader)) {
+          break;
+        }
         handle_draw(cmd, reader);
       } else {
         flush_pending_indices();
@@ -757,6 +819,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   }
 
   const u8 lineMode = line_mode_for_prim(prim);
+  ++sGeometry.drawPushes;
   rprof::count(rprof::Draws);
   HashType targetLayoutKey;
   {
@@ -1235,6 +1298,9 @@ static void flush_pending_indices() noexcept {
       draw->idxRange = idxRange;
     }
   }
+  if (geometry_reuse_mode() == 2) {
+    sGeometry.lastBuilt.append(pending.built.data(), pending.built.size());
+  }
   pending.built.clear();
   pending.segmentCount = 0;
   pending.draw = nullptr;
@@ -1272,7 +1338,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   }
 
   const bool cleanState = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
-                          prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
+                          prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS && !sGeometry.noMerge;
   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
   const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1 &&
                         u32(lastDraw->vtxCount) + vtxCount <= 0xffff;
@@ -1386,6 +1452,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   }
 
   flush_pending_indices(); // the open draw is done: the next command is a draw of its own
+  sGeometry.noMerge = false;
   handle_draw_unmerged(prim, fmt, vtxCount, vertexData.data(), vertRange);
 }
 
@@ -1397,6 +1464,179 @@ static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
     prim = GX_QUADS;
   }
   draw_prim(prim, fmt, reader.read<u16>(), reader);
+}
+
+// AURORA_GEOMETRY_REUSE: `cmd` (already read) starts a run of draw commands. True: the whole run was handled
+// here (from the cache, or as usual and remembered). False: nothing was consumed, the usual path runs.
+static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept {
+  auto& geo = sGeometry;
+  const int mode = geometry_reuse_mode();
+  const auto fmt = static_cast<GXVtxFmt>(cmd & CP_VAT_MASK);
+  const auto primOf = [](u8 c) {
+    auto prim = static_cast<GXPrimitive>(c & CP_OPCODE_MASK);
+    return prim == static_cast<GXPrimitive>(0x88) ? GX_QUADS : prim;
+  };
+  const auto cacheable = [](GXPrimitive prim) {
+    return prim == GX_QUADS || prim == GX_TRIANGLES || prim == GX_TRIANGLESTRIP || prim == GX_TRIANGLEFAN;
+  };
+  const GXPrimitive firstPrim = primOf(cmd);
+  if (!cacheable(firstPrim) || frame_interpolation_active() || g_gxState.cullMode == GX_CULL_ALL) {
+    ++geo.skippedOther;
+    return false;
+  }
+  const u32 vtxSize = g_gxState.lastVtxFmt == fmt ? g_gxState.lastVtxSize : calc_vtx_size(fmt);
+  if (vtxSize == 0) {
+    ++geo.skippedOther;
+    return false;
+  }
+
+  // The run: consecutive draw commands of this format, whole primitives only, inside this buffer.
+  const u8* const base = reader.data() + reader.offset() - 1;
+  const size_t avail = reader.remaining() + 1;
+  size_t pos = 0;
+  u32 totalVerts = 0;
+  u32 prims = 0;
+  u16 firstCount = 0;
+  while (pos + 3 <= avail) {
+    const u8 c = base[pos];
+    if (c < 0x80 || (c & CP_VAT_MASK) != fmt) {
+      break;
+    }
+    const GXPrimitive prim = primOf(c);
+    if (!cacheable(prim)) {
+      break;
+    }
+    const u16 count = static_cast<u16>((u16(base[pos + 1]) << 8) | base[pos + 2]);
+    const size_t bytes = size_t(count) * vtxSize;
+    if (pos + 3 + bytes > avail || count == 0 || usable_vertex_count(prim, count) != count ||
+        totalVerts + count > 0xffff) {
+      break;
+    }
+    if (prims == 0) {
+      firstCount = count;
+    }
+    totalVerts += count;
+    ++prims;
+    pos += 3 + bytes;
+  }
+  if (prims == 0) {
+    ++geo.skippedOther;
+    return false;
+  }
+
+  // A run whose first primitive would join the draw before it is not a draw of its own.
+  {
+    const bool cleanState = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
+                            !geo.noMerge;
+    const auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
+    if (lastDraw != nullptr && lastDraw->instanceCount == 1 && u32(lastDraw->vtxCount) + firstCount <= 0xffff) {
+      ++geo.wouldMerge;
+      return false;
+    }
+  }
+
+  if (const uint32_t frame = gfx::current_frame(); frame != geo.frame) {
+    geo.frame = frame;
+    geo.peakEntries = std::max(geo.peakEntries, geo.entries.size());
+    geo.entries.clear();
+    ++geo.frames;
+    if (geo.frames % 600 == 0) {
+      const double f = 600.0;
+      Log.info("geometry reuse: per frame: {:.0f} runs ({:.0f} primitives, {:.0f} bytes), {:.0f} reused ({:.0f} "
+               "primitives, {:.0f} bytes), {:.0f} remembered, {:.0f} not one draw, {:.0f} would merge, {:.0f} other; "
+               "{:.0f} bytes hashed in {:.3f} ms ({:.0f} ticks a run); most entries in a frame {}; check: {} compared, {} mismatches",
+               geo.runs / f, geo.prims / f, geo.runBytes / f, geo.hits / f, geo.hitPrims / f, geo.hitBytes / f, geo.stored / f,
+               geo.notOneDraw / f, geo.wouldMerge / f, geo.skippedOther / f, geo.hashedBytes / f,
+               0.0, geo.runs != 0 ? double(geo.hashTicks) / double(geo.runs) : 0.0, geo.peakEntries, geo.checks, geo.mismatches);
+      geo.runs = geo.hits = geo.stored = geo.notOneDraw = geo.wouldMerge = geo.skippedOther = 0;
+      geo.prims = geo.hitPrims = geo.runBytes = geo.hitBytes = geo.hashedBytes = geo.hashTicks = 0;
+    }
+  }
+
+  const uint64_t hashStart = rprof::ticks();
+  const XXH128_hash_t digest = XXH3_128bits_withSeed(base, pos, (uint64_t(vtxSize) << 8) | uint64_t(fmt));
+  geo.hashTicks += rprof::ticks() - hashStart;
+  geo.hashedBytes += pos;
+  const GeometryKey key{digest.low64, digest.high64};
+  ++geo.runs;
+  geo.prims += prims;
+  geo.runBytes += pos;
+
+  const auto found = geo.entries.find(key);
+  if (found != geo.entries.end() && mode == 1) {
+    // Reuse: one draw over the ranges staged for the first copy of these bytes.
+    const GeometryEntry& entry = found->second;
+    flush_pending_indices();
+    push_gx_draw(firstPrim, fmt, static_cast<u16>(entry.vtxCount), base + 3, entry.vertRange, entry.idxRange,
+                 entry.indexCount);
+    geo.noMerge = true;
+    reader.skip(pos - 1);
+    ++geo.hits;
+    geo.hitPrims += prims;
+    geo.hitBytes += pos;
+    return true;
+  }
+
+  // As usual, primitive by primitive, then see what it made.
+  const uint64_t pushesBefore = geo.drawPushes;
+  geo.lastBuilt.clear();
+  {
+    const size_t end = reader.offset() - 1 + pos;
+    handle_draw(cmd, reader);
+    while (reader.offset() < end) {
+      handle_draw(reader.read<u8>(), reader);
+    }
+  }
+  flush_pending_indices();
+  const auto* draw = gfx::get_last_draw_command<DrawData>();
+  const bool oneDraw = geo.drawPushes == pushesBefore + 1 && draw != nullptr && draw->vtxCount == totalVerts &&
+                       draw->vertRange.size == totalVerts * vtxSize && draw->instanceCount == 1;
+  if (!oneDraw) {
+    ++geo.notOneDraw;
+    return true;
+  }
+  if (found != geo.entries.end()) {
+    // Check mode: what the cache would have used against what the usual path just made.
+    const GeometryEntry& entry = found->second;
+    ++geo.checks;
+    static ByteBuffer sVertexBytes;
+    sVertexBytes.clear();
+    for (size_t at = 0; at < pos;) {
+      const size_t bytes = size_t((u16(base[at + 1]) << 8) | base[at + 2]) * vtxSize;
+      sVertexBytes.append(base + at + 3, bytes);
+      at += 3 + bytes;
+    }
+    const bool same = entry.vtxCount == draw->vtxCount && entry.indexCount == draw->indexCount &&
+                      entry.vertRange.size == draw->vertRange.size && entry.idxRange.size == draw->idxRange.size &&
+                      entry.vertexBytes.size() == sVertexBytes.size() &&
+                      std::memcmp(entry.vertexBytes.data(), sVertexBytes.data(), sVertexBytes.size()) == 0 &&
+                      entry.indexBytes.size() == geo.lastBuilt.size() &&
+                      std::memcmp(entry.indexBytes.data(), geo.lastBuilt.data(), geo.lastBuilt.size()) == 0;
+    if (!same && ++geo.mismatches <= 20) {
+      Log.warn("geometry reuse check: MISMATCH ({} primitives, {} vertices against {}, {} indices against {})", prims,
+               draw->vtxCount, entry.vtxCount, draw->indexCount, entry.indexCount);
+    }
+    ++geo.hits;
+    geo.hitPrims += prims;
+    geo.hitBytes += pos;
+    return true;
+  }
+  GeometryEntry entry;
+  entry.vertRange = draw->vertRange;
+  entry.idxRange = draw->idxRange;
+  entry.vtxCount = draw->vtxCount;
+  entry.indexCount = draw->indexCount;
+  if (mode == 2) {
+    for (size_t at = 0; at < pos;) {
+      const size_t bytes = size_t((u16(base[at + 1]) << 8) | base[at + 2]) * vtxSize;
+      entry.vertexBytes.append(base + at + 3, bytes);
+      at += 3 + bytes;
+    }
+    entry.indexBytes.append(geo.lastBuilt.data(), geo.lastBuilt.size());
+  }
+  geo.entries.emplace(key, std::move(entry));
+  ++geo.stored;
+  return true;
 }
 
 void handle_aurora(ByteReader& reader) noexcept {
