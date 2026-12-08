@@ -600,6 +600,8 @@ inline u32 gPhase = PhaseNone;
 void set_phase(u32 phase) noexcept;
 void trace_draw(u32 prim, u32 vtxCount) noexcept;
 void trace_copy(const void* dest, bool clear) noexcept;
+// After each texture copy of a bloom pass (GXFrameBuffer.cpp): the soft threshold and modern blur settings.
+void after_copy(const gfx::TextureHandle& tex, GXTexFmt format) noexcept;
 inline bool tracing() noexcept { return (gPhase & PhaseTraceBit) != 0; }
 } // namespace bloom
 

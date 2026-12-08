@@ -197,6 +197,9 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
                              .clampBottom = (copyControl & GX_CLAMP_BOTTOM) != 0,
                              .persistent = persistent,
                          });
+  if ((bloom::gPhase & 0xFFu) == 0) [[unlikely]] {
+    bloom::after_copy(copy.handle, texCopyFmt);
+  }
 }
 } // namespace aurora::gx
 

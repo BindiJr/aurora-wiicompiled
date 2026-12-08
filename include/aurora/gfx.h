@@ -125,6 +125,10 @@ void aurora_set_per_pixel_lighting(bool enabled);
 void aurora_set_shadow_soft_edges(float wiiPixels);
 // Shadows fade where they fall on steep surfaces (walls), rebuilt from the depth (doc 55).
 void aurora_set_shadow_wall_fade(bool enabled);
+// Bloom (doc 57): soft-knee threshold in linear light instead of the game's hard one (AURORA_BLOOM_SOFT=1 too).
+void aurora_set_bloom_soft_threshold(bool enabled);
+// Bloom (doc 57): a multi-step blur in linear light sized to each screen (AURORA_BLOOM_MODERN=1 too).
+void aurora_set_bloom_modern_blur(bool enabled);
 // Whether the runtime should mark the game's shadow volumes (AuroraMarkShadowVolumes): any shadow setting on.
 bool aurora_shadow_markers_wanted();
 // Total draws dropped so far because their pipeline was still compiling.

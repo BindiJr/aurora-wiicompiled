@@ -160,6 +160,7 @@ namespace bloom {
 void set_phase(u32 phase) noexcept { gPhase = phase; }
 void trace_draw(u32, u32) noexcept {}
 void trace_copy(const void*, bool) noexcept {}
+void after_copy(const gfx::TextureHandle&, GXTexFmt) noexcept {}
 } // namespace bloom
 } // namespace aurora::gx
 
