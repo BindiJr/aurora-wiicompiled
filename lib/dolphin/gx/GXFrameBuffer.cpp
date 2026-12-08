@@ -171,6 +171,12 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
                            static_cast<unsigned>(g_gxState.texCopyDstWidth),
                            static_cast<unsigned>(g_gxState.texCopyDstHeight), static_cast<int>(clear),
                            mask ? " (mask?)" : "");
+    for (size_t k = 0; k < shadow_probe::gRecent.size(); ++k) {
+      const auto& l = shadow_probe::gRecent[(shadow_probe::gRecentNext + k) % shadow_probe::gRecent.size()];
+      if (!l.empty()) {
+        shadow_probe::Log.info("before mask: {}", l);
+      }
+    }
     shadow_probe::gDraws = mask ? 8 : 0;
   }
   const auto rect = map_logical_scissor(g_gxState.texCopySrc);

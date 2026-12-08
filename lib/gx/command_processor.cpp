@@ -960,8 +960,11 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     }
   }
 
-  if (shadow_probe::gDraws > 0) {
-    --shadow_probe::gDraws;
+  if (shadow_probe::enabled() && shadow_probe::gCopies < 60) {
+    const bool after = shadow_probe::gDraws > 0;
+    if (after) {
+      --shadow_probe::gDraws;
+    }
     const auto& c = cache.config;
     const auto& sc = c.shaderConfig;
     std::string line = fmt::format(
@@ -985,7 +988,18 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       const auto& t = g_gxState.loadedTextures[m];
       line += fmt::format(" tex{} {} fmt {:x} {}x{}", m, t.data, t.format(), t.width(), t.height());
     }
-    shadow_probe::Log.info("{}", line);
+    for (u32 k = 0; k < 4; ++k) {
+      line += fmt::format(" kc{} {:.3f} {:.3f} {:.3f} {:.3f}", k, g_gxState.kcolors[k][0], g_gxState.kcolors[k][1],
+                          g_gxState.kcolors[k][2], g_gxState.kcolors[k][3]);
+    }
+    line += fmt::format(" mat0 {:.3f} {:.3f} {:.3f} {:.3f}", g_gxState.colorChannelState[0].matColor[0],
+                        g_gxState.colorChannelState[0].matColor[1], g_gxState.colorChannelState[0].matColor[2],
+                        g_gxState.colorChannelState[0].matColor[3]);
+    if (after) {
+      shadow_probe::Log.info("after mask: {}", line);
+    } else {
+      shadow_probe::gRecent[shadow_probe::gRecentNext++ % shadow_probe::gRecent.size()] = std::move(line);
+    }
   }
   const bool bindGroupsValid =
       (state.dirty & DirtyTextures) == 0 && cache.bindGeneration == texture::current_bind_generation();

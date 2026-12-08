@@ -10,6 +10,7 @@
 #include <type_traits>
 #include <cstring>
 #include <cstdlib>
+#include <string>
 #include <bitset>
 #include <memory>
 #include <array>
@@ -580,6 +581,9 @@ void set_radius(float wiiPixels) noexcept;
 namespace shadow_probe {
 inline int gDraws = 0;
 inline int gCopies = 0;
+// The last draws' state lines (written only while the probe is on), dumped at each mask copy.
+inline std::array<std::string, 12> gRecent;
+inline size_t gRecentNext = 0;
 inline constexpr Module Log{"aurora::gx::shadow_probe"};
 inline bool enabled() noexcept {
   static const bool sOn = [] {
