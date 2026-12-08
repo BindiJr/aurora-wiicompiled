@@ -120,6 +120,11 @@ void aurora_set_force_texture_anisotropy(bool enabled);
 // Evaluates the game's lighting (same lights and colours) per pixel instead of per vertex on lit models.
 // Applies to materials as their pipelines are next built; set it at start. AURORA_PER_PIXEL_LIGHTING=1 too.
 void aurora_set_per_pixel_lighting(bool enabled);
+// Softer shadow edges (doc 55): the game's shadow mask copy is blurred by this radius in Wii pixels
+// (scaled with the internal resolution); 0 = off. AURORA_SHADOW_SOFT=<radius> too.
+void aurora_set_shadow_soft_edges(float wiiPixels);
+// Whether the runtime should mark the game's shadow volumes (AuroraMarkShadowVolumes): any shadow setting on.
+bool aurora_shadow_markers_wanted();
 // Total draws dropped so far because their pipeline was still compiling.
 uint32_t aurora_get_skipped_draw_count();
 uint32_t aurora_get_queued_pipeline_count();

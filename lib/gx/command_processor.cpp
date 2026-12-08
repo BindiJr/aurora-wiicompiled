@@ -960,6 +960,33 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     }
   }
 
+  if (shadow_probe::gDraws > 0) {
+    --shadow_probe::gDraws;
+    const auto& c = cache.config;
+    const auto& sc = c.shaderConfig;
+    std::string line = fmt::format(
+        "[shadow probe] draw prim {} vtx {} blend {} src {} dst {} op {} dstAlpha {:x} colorUpd {} alphaUpd {} "
+        "z {} upd {} func {} | acmp {} {} op {} {} {} | stages {}",
+        static_cast<int>(prim), vtxCount, static_cast<int>(c.blendMode), static_cast<int>(c.blendFacSrc),
+        static_cast<int>(c.blendFacDst), static_cast<int>(c.blendOp), c.dstAlpha, c.colorUpdate, c.alphaUpdate,
+        c.depthCompare, c.depthUpdate, static_cast<int>(c.depthFunc), static_cast<int>(sc.alphaCompare.comp0),
+        sc.alphaCompare.ref0, static_cast<int>(sc.alphaCompare.op), static_cast<int>(sc.alphaCompare.comp1),
+        sc.alphaCompare.ref1, sc.tevStageCount);
+    for (u32 i = 0; i < sc.tevStageCount && i < 4; ++i) {
+      const auto& st = sc.tevStages[i];
+      line += fmt::format(" [{}: c {} {} {} {} a {} {} {} {} map {} ch {} k {} {}]", i, static_cast<int>(st.colorPass.a),
+                          static_cast<int>(st.colorPass.b), static_cast<int>(st.colorPass.c),
+                          static_cast<int>(st.colorPass.d), static_cast<int>(st.alphaPass.a),
+                          static_cast<int>(st.alphaPass.b), static_cast<int>(st.alphaPass.c),
+                          static_cast<int>(st.alphaPass.d), static_cast<int>(st.texMapId),
+                          static_cast<int>(st.channelId), static_cast<int>(st.kcSel), static_cast<int>(st.kaSel));
+    }
+    for (u32 m = 0; m < 2; ++m) {
+      const auto& t = g_gxState.loadedTextures[m];
+      line += fmt::format(" tex{} {} fmt {:x} {}x{}", m, t.data, t.format(), t.width(), t.height());
+    }
+    shadow_probe::Log.info("{}", line);
+  }
   const bool bindGroupsValid =
       (state.dirty & DirtyTextures) == 0 && cache.bindGeneration == texture::current_bind_generation();
   if (!bindGroupsValid) {
@@ -1339,6 +1366,8 @@ void handle_aurora(ByteReader& reader) noexcept {
       g_gxState.drawsBlocking = blocking;
       g_gxState.dirty |= DirtyPipeline;
     }
+  } else if (subCmd == GX_AURORA_SHADOW_VOLUMES) {
+    shadow_soft::gMaskPending = true;
   } else if (subCmd == GX_AURORA_INVALIDATE_TEX_ALL) {
     texture::invalidate_sources();
   } else if (subCmd == GX_AURORA_LOAD_COPY_SRC) {

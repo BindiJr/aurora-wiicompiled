@@ -161,6 +161,18 @@ void copy_disp(GXBool clear, u32 copyControl) noexcept {
 }
 
 void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
+  if (shadow_probe::enabled() && shadow_probe::gCopies < 60 &&
+      (g_gxState.texCopyFmt == GX_CTF_A8 || g_gxState.texCopyFmt == GX_CTF_R8)) {
+    ++shadow_probe::gCopies;
+    const auto s = g_gxState.texCopySrc;
+    const bool mask = true;
+    shadow_probe::Log.info("copy {} fmt 0x{:x} src {},{} {}x{} dst {} {}x{} clear {}{}", shadow_probe::gCopies,
+                           static_cast<unsigned>(g_gxState.texCopyFmt), s.x, s.y, s.width, s.height, dest,
+                           static_cast<unsigned>(g_gxState.texCopyDstWidth),
+                           static_cast<unsigned>(g_gxState.texCopyDstHeight), static_cast<int>(clear),
+                           mask ? " (mask?)" : "");
+    shadow_probe::gDraws = mask ? 8 : 0;
+  }
   const auto rect = map_logical_scissor(g_gxState.texCopySrc);
   const auto [dstWidth, dstHeight] = scale_copy_dst(g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight);
   const auto texCopyFmt = g_gxState.texCopyFmt;
@@ -179,6 +191,15 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
   const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);
   const auto clearDepth = clear && g_gxState.depthUpdate;
   const auto src = g_gxState.texCopySrc;
+  // Soft shadow edges (doc 55): the first A8/R8 copy after the game's shadow volumes is the mask.
+  float maskBlurTexels = 0.f;
+  if (shadow_soft::gMaskPending && (texCopyFmt == GX_CTF_A8 || texCopyFmt == GX_CTF_R8)) {
+    shadow_soft::gMaskPending = false;
+    const float radius = shadow_soft::radius();
+    if (radius > 0.f && src.width > 0) {
+      maskBlurTexels = radius * static_cast<float>(rect.width) / static_cast<float>(src.width);
+    }
+  }
   const auto [fbWidth, fbHeight] = logical_fb_size();
   const bool smallCopy = static_cast<u64>(std::max(src.width, 0)) * std::max(src.height, 0) * SmallCopyAreaDivisor <=
                          static_cast<u64>(fbWidth) * fbHeight;
@@ -193,6 +214,7 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
                              .clampTop = (copyControl & GX_CLAMP_TOP) != 0,
                              .clampBottom = (copyControl & GX_CLAMP_BOTTOM) != 0,
                              .persistent = persistent,
+                             .maskBlurTexels = maskBlurTexels,
                          });
 }
 } // namespace aurora::gx

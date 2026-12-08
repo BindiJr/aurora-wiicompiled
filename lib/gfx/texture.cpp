@@ -358,9 +358,15 @@ wgpu::SamplerDescriptor TextureBind::get_descriptor() const noexcept {
 
 namespace aurora::gx {
 void set_per_pixel_lighting(bool enabled) noexcept;
+namespace shadow_soft {
+float radius() noexcept;
+void set_radius(float wiiPixels) noexcept;
+} // namespace shadow_soft
 } // namespace aurora::gx
 
 void aurora_set_per_pixel_lighting(bool enabled) { aurora::gx::set_per_pixel_lighting(enabled); }
+void aurora_set_shadow_soft_edges(float wiiPixels) { aurora::gx::shadow_soft::set_radius(wiiPixels); }
+bool aurora_shadow_markers_wanted() { return aurora::gx::shadow_soft::radius() > 0.f; }
 
 void aurora_set_force_texture_anisotropy(bool enabled) {
   if (aurora::gfx::g_forceAnisotropy.exchange(enabled, std::memory_order_relaxed) != enabled) {

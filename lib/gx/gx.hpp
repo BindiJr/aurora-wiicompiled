@@ -9,6 +9,7 @@
 #include <absl/container/flat_hash_map.h>
 #include <type_traits>
 #include <cstring>
+#include <cstdlib>
 #include <bitset>
 #include <memory>
 #include <array>
@@ -566,6 +567,28 @@ struct PipelineConfig;
 struct PipelineOptions;
 
 bool per_pixel_lighting() noexcept;
+
+// Soft shadow edges (doc 55): set by GX_AURORA_SHADOW_VOLUMES, used by the next A8/R8 copy.
+namespace shadow_soft {
+inline bool gMaskPending = false;
+float radius() noexcept; // Wii pixels, 0 = off
+void set_radius(float wiiPixels) noexcept;
+} // namespace shadow_soft
+
+// AURORA_SHADOW_PROBE=1 (diagnostic, temporary): logs EFB texture copies and the GX state of the draws
+// after an A8/R8 copy (the game's shadow mask), to see how the mask becomes the shadow tint.
+namespace shadow_probe {
+inline int gDraws = 0;
+inline int gCopies = 0;
+inline constexpr Module Log{"aurora::gx::shadow_probe"};
+inline bool enabled() noexcept {
+  static const bool sOn = [] {
+    const char* v = std::getenv("AURORA_SHADOW_PROBE");
+    return v != nullptr && v[0] == '1';
+  }();
+  return sOn;
+}
+} // namespace shadow_probe
 void set_per_pixel_lighting(bool enabled) noexcept;
 
 struct GXBindGroups {

@@ -533,6 +533,20 @@ bool per_pixel_lighting() noexcept {
 
 void set_per_pixel_lighting(bool enabled) noexcept { sPerPixelLighting.store(enabled, std::memory_order_relaxed); }
 
+namespace shadow_soft {
+namespace {
+std::atomic<float> sRadius = 0.f;
+} // namespace
+float radius() noexcept {
+  static const float sEnv = [] {
+    const char* v = std::getenv("AURORA_SHADOW_SOFT");
+    return v != nullptr ? std::strtof(v, nullptr) : 0.f;
+  }();
+  return sEnv > 0.f ? sEnv : sRadius.load(std::memory_order_relaxed);
+}
+void set_radius(float wiiPixels) noexcept { sRadius.store(std::max(wiiPixels, 0.f), std::memory_order_relaxed); }
+} // namespace shadow_soft
+
 void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept {
   ZoneScoped;
   // Every byte of the result is set below (the struct has no padding), so nothing of the old

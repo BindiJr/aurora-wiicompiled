@@ -875,6 +875,7 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
                      prevPass.resolveCopyFilterActive ? 1.f : 0.f},
       .flags = {gx::efb_has_alpha(sourceFormat) ? 0.f : 1.f, std::max(options.copyFilterRowStride, 1.f),
                 (clampTopPixels + 0.5f) / srcH, (clampBottomPixels - 0.5f) / srcH},
+      .blur = {options.maskBlurTexels, 0.f, 0.f, 0.f},
   };
   prevPass.resolveUniformRange = push_uniform(uniforms);
   enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);

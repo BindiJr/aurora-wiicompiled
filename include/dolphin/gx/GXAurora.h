@@ -134,6 +134,12 @@ extern "C" {
  */
 #define GX_AURORA_READBACK_CAPTURE_COPIES 0x0051
 
+/**
+ * The game's shadow volumes were just drawn (runtime, around ShadowModelsMgr::Draw): the next A8/R8
+ * texture copy is the shadow mask (doc 55). No payload.
+ */
+#define GX_AURORA_SHADOW_VOLUMES 0x0060
+
 #define GX2_SET_POLYGON_OFFSET 0x1000
 
 /*
@@ -201,6 +207,8 @@ void AuroraGXSync(void);
  * Defaults to false ("async pipelines"). Applies to all future draws.
  */
 void AuroraSetDrawsBlocking(bool blocking);
+// Marks the end of the game's shadow-volume draws; see GX_AURORA_SHADOW_VOLUMES.
+void AuroraMarkShadowVolumes();
 
 /**
  * Sets the actual render viewport in native framebuffer coordinates.

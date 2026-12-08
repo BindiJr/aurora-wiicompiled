@@ -32,6 +32,8 @@ struct Uniforms {
     copy_filter: vec4f,
     // x: opaque alpha, y: filter row stride in texels, z/w: clamp UV range for the filter taps.
     flags: vec4f,
+    // x: blur radius in source texels (the shadow mask, doc 55), 0 = none.
+    blur: vec4f,
 };
 @group(0) @binding(2) var<uniform> ubuf: Uniforms;
 
@@ -85,6 +87,28 @@ fn sample_efb(uv: vec2f) -> vec4f {
     return apply_opaque_alpha(vec4f(filtered_rgb / 255.0, current.a));
 }
 
+// The shadow mask (doc 55): a 17-tap disc blur of radius ubuf.blur.x source texels, kept inside the
+// copied rectangle so another screen's pixels never bleed in. Without a radius, the plain sample.
+fn sample_mask(uv: vec2f) -> vec4f {
+    if (ubuf.blur.x <= 0.0) {
+        return sample_efb(uv);
+    }
+    let texel = vec2f(1.0, 1.0) / vec2f(textureDimensions(src));
+    let lo = ubuf.offset + texel * 0.5;
+    let hi = ubuf.offset + ubuf.scale - texel * 0.5;
+    let r = texel * ubuf.blur.x;
+    var acc = sample_efb(uv) * 4.0;
+    var weight = 4.0;
+    for (var i = 0; i < 8; i = i + 1) {
+        let angle = f32(i) * 0.7853982 + 0.3926991 * f32(i & 1);
+        let d = vec2f(cos(angle), sin(angle));
+        acc = acc + sample_efb(clamp(uv + d * r * 0.5, lo, hi)) * 2.0;
+        acc = acc + sample_efb(clamp(uv + d * r, lo, hi));
+        weight = weight + 3.0;
+    }
+    return acc / weight;
+}
+
 fn intensity(rgb: vec3f) -> f32 {
     // ITU-R BT.601 luma coefficients
     return dot(rgb, vec3f(0.257, 0.504, 0.098)) + 16.0 / 255.0;
@@ -103,6 +127,7 @@ struct UVTransform {
     scale: vec2f,
     copy_filter: vec4f,
     flags: vec4f,
+    blur: vec4f,
 };
 @group(0) @binding(1) var<uniform> uv_xf: UVTransform;
 
@@ -253,7 +278,7 @@ static constexpr std::string_view FragRA8 = R"(
 // GX_CTF_A8: 8-bit alpha -> R8Unorm
 static constexpr std::string_view FragA8 = R"(
 @fragment fn fs_main(in: VertexOutput) -> @location(0) vec4f {
-    let a = sample_efb(in.uv).a;
+    let a = sample_mask(in.uv).a;
     return vec4f(a, a, a, a);
 }
 )"sv;
@@ -261,7 +286,7 @@ static constexpr std::string_view FragA8 = R"(
 // GX_CTF_R8: 8-bit red -> R8Unorm
 static constexpr std::string_view FragR8 = R"(
 @fragment fn fs_main(in: VertexOutput) -> @location(0) vec4f {
-    let r = sample_efb(in.uv).r;
+    let r = sample_mask(in.uv).r;
     return vec4f(r, r, r, r);
 }
 )"sv;

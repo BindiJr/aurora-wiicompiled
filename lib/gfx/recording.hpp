@@ -126,6 +126,8 @@ struct ResolveOptions {
   bool clampTop = false;
   bool clampBottom = false;
   bool persistent = false;
+  // Blur radius in source texels (the shadow mask, doc 55); 0 = none.
+  float maskBlurTexels = 0.f;
 };
 
 void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
