@@ -591,6 +591,9 @@ void sweep_object_caches() {
 
   for (auto it = s_streamingSources.begin(); it != s_streamingSources.end();) {
     auto& source = it->second;
+    if (source.handle && source.handle->lastSampledFrame != UINT64_MAX) {
+      source.lastUsedFrame = std::max(source.lastUsedFrame, source.handle->lastSampledFrame);
+    }
     const uint64_t idle = s_frameCount > source.lastUsedFrame ? s_frameCount - source.lastUsedFrame : 0;
     if (source.handle && idle > texture::StreamingIdleFrames) {
       source.handle.reset();

@@ -911,6 +911,28 @@ TEST_F(GxTextureCacheTest, SweepDropsIdleStreamingSources) {
   EXPECT_EQ(testing::texture_writes(), 0);
 }
 
+TEST_F(GxTextureCacheTest, SweepKeepsActivelySampledStreamingSource) {
+  Pixels pixels{};
+  g_gxState.loadedTextures[0] = make_texture(pixels.data(), 1);
+  ShaderInfo info{};
+  info.sampledTextures.set(0);
+  const auto streaming = promote(pixels, g_gxState.loadedTextures[0]);
+  const uint64_t allocations = testing::texture_allocations();
+
+  for (uint64_t i = 0; i <= texture::StreamingIdleFrames; ++i) {
+    resolve_sampled_textures(info);
+    EXPECT_EQ(g_gxState.textures[0].ref, streaming);
+    texture::end_frame();
+  }
+
+  rewrite(pixels, 4);
+  resolve_sampled_textures(info);
+  EXPECT_EQ(g_gxState.textures[0].ref, streaming);
+  EXPECT_EQ(testing::texture_allocations(), allocations);
+  EXPECT_EQ(testing::texture_writes(), 1);
+  EXPECT_EQ(testing::uploaded_content(streaming), digest_of(pixels));
+}
+
 TEST_F(GxTextureCacheTest, InvalidateTexAllStillRevalidatesStreamingSource) {
   Pixels pixels{};
   const auto obj = make_texture(pixels.data(), 1);
