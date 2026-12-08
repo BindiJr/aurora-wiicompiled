@@ -56,6 +56,7 @@ wgpu::RenderPipeline g_CopyDimmedPipeline;
 wgpu::RenderPipeline g_CopyPremultipliedAlphaPipeline;
 wgpu::BindGroup g_CopyBindGroup;
 static AuroraSampler g_Resampler = SAMPLER_BILINEAR;
+static std::atomic_bool g_autoAreaDownscale = true;
 static wgpu::BindGroupLayout g_ResampleBindGroupLayout;
 static wgpu::RenderPipeline g_ResamplePipeline;
 static wgpu::Buffer g_ResampleUniformBuffer;
@@ -330,6 +331,8 @@ void set_resampler(AuroraSampler sampler) noexcept {
 }
 
 AuroraSampler get_resampler() noexcept { return g_Resampler; }
+
+void set_auto_area_downscale(bool enabled) noexcept { g_autoAreaDownscale.store(enabled, std::memory_order_relaxed); }
 
 Viewport calculate_present_viewport(uint32_t surface_width, uint32_t surface_height, uint32_t content_width,
                                     uint32_t content_height) noexcept {
@@ -696,8 +699,13 @@ const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& en
     g_resampledFrameBuffer = create_render_texture(width, height, false);
   }
 
+  // A frame larger than the window (supersampling) is shrunk by averaging every pixel it covers; one
+  // bilinear tap per pixel would skip pixels past 2x. Same size or smaller keeps the chosen resampler.
+  const bool shrinking = source.size.width >= width && source.size.height >= height &&
+                         (source.size.width > width || source.size.height > height);
+  const bool area = g_Resampler == SAMPLER_AREA || (g_autoAreaDownscale.load(std::memory_order_relaxed) && shrinking);
   const ResampleUniformBlock uniform{
-      .samplerMode = sampler_mode(g_Resampler),
+      .samplerMode = sampler_mode(area ? SAMPLER_AREA : SAMPLER_BILINEAR),
       .frameWidth = static_cast<float>(width),
       .frameHeight = static_cast<float>(height),
   };

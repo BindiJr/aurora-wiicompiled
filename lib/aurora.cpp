@@ -291,12 +291,15 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
     g_config.maxTextureAnisotropy = 16;
   }
   Log.info("display: MSAA {}x, max texture anisotropy {}", g_config.msaa, g_config.maxTextureAnisotropy);
-  // AURORA_PRESENT_AREA=1 (off by default): shrink a frame rendered above the window size
-  // (supersampling) by averaging every pixel it covers instead of one bilinear tap, which skips
-  // pixels past 2x. A frame the window's size comes out identical either way.
-  if (const char* area = std::getenv("AURORA_PRESENT_AREA"); area != nullptr && std::strcmp(area, "1") == 0) {
+  // AURORA_PRESENT_AREA: unset = area downscale whenever the frame is larger than the window
+  // (supersampling; one bilinear tap per pixel would skip pixels past 2x), 0 = never (kill switch),
+  // 1 = always. A frame the window's size comes out identical either way.
+  if (const char* area = std::getenv("AURORA_PRESENT_AREA"); area != nullptr && std::strcmp(area, "0") == 0) {
+    webgpu::set_auto_area_downscale(false);
+    Log.info("display: area downscale off (AURORA_PRESENT_AREA=0)");
+  } else if (area != nullptr && std::strcmp(area, "1") == 0) {
     webgpu::set_resampler(SAMPLER_AREA);
-    Log.info("display: area downscale on");
+    Log.info("display: area downscale always on");
   }
 
   AURORA_ASSERT(window::initialize(), "Error initializing window");
