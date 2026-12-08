@@ -22,7 +22,8 @@ enum Cat : uint8_t {
   FifoWait,       // nothing published
   Decode,         // command decode and register state (BP/XF/CP writes), everything not below
   VertexCopy,     // raw vertex bytes of a draw into the staging buffer
-  IndexBuild,     // index buffers for strips, fans and quads
+  IndexBuild,     // index buffers for strips, fans and quads (per merged primitive: sampled)
+  IndexOnce,      // AURORA_INDEX_ONCE: the open draw's indices built and staged in one piece (timed in full)
   ArrayUpload,    // indexed vertex arrays into the storage buffer
   TargetLayout,   // gfx::get_render_target_layout() per draw
   Pipeline,       // pipeline config build, front table, find_pipeline, shader info

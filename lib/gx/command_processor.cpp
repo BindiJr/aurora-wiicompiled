@@ -181,8 +181,12 @@ struct PendingIndices {
     u16 start;
     u16 count;
   };
+  // A flat array with its own count: noting a segment is the per-primitive cost of this path, and it has to
+  // stay a couple of inline stores (a std::vector::push_back is an out-of-line call here).
+  static constexpr u32 kMaxSegments = 4096;
   DrawData* draw = nullptr;
-  std::vector<Segment> segments;
+  u32 segmentCount = 0;
+  Segment segments[kMaxSegments];
   ByteBuffer built;    // the segments' indices, built at the flush
   ByteBuffer expected; // check mode: what the per-primitive path staged
 };
@@ -1195,12 +1199,13 @@ static u32 index_count_for(GXPrimitive prim, u16 vtxCount) noexcept {
 // AURORA_INDEX_ONCE: builds the noted segments' indices and stages them as one range of the open draw.
 static void flush_pending_indices() noexcept {
   auto& pending = sPendingIdx;
-  if (pending.segments.empty()) {
+  if (pending.segmentCount == 0) {
     pending.draw = nullptr;
     return;
   }
-  rprof::Scope profile{rprof::IndexBuild};
-  for (const auto& segment : pending.segments) {
+  rprof::Scope profile{rprof::IndexOnce};
+  for (u32 i = 0; i < pending.segmentCount; ++i) {
+    const auto& segment = pending.segments[i];
     prepare_idx_buffer(pending.built, static_cast<GXPrimitive>(segment.prim), segment.start, segment.count);
   }
   if (index_once_mode() == 2) {
@@ -1210,7 +1215,7 @@ static void flush_pending_indices() noexcept {
         std::memcmp(pending.built.data(), pending.expected.data(), pending.built.size()) != 0) {
       if (++sMismatches <= 20) {
         Log.warn("index once check: MISMATCH ({} bytes built, {} staged by the per-primitive path, {} segments)",
-                 pending.built.size(), pending.expected.size(), pending.segments.size());
+                 pending.built.size(), pending.expected.size(), pending.segmentCount);
       }
     }
     if (sChecks % 200000 == 0) {
@@ -1231,7 +1236,7 @@ static void flush_pending_indices() noexcept {
     }
   }
   pending.built.clear();
-  pending.segments.clear();
+  pending.segmentCount = 0;
   pending.draw = nullptr;
 }
 
@@ -1295,25 +1300,29 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   if (canMerge && indexOnce != 0) {
     // The per-primitive path below, with the index bytes noted instead of built: the counts are the same
     // arithmetic prepare_idx_buffer does.
-    if (sPendingIdx.draw != lastDraw) {
+    // Room for this primitive's two possible segments; a full array is flushed (the staged bytes stay
+    // contiguous: nothing else stages indices in between).
+    if (sPendingIdx.draw != lastDraw || sPendingIdx.segmentCount + 2 > PendingIndices::kMaxSegments) {
       flush_pending_indices();
       sPendingIdx.draw = lastDraw;
     }
     if (lastDraw->indexCount == 0 && prim != GX_TRIANGLES) {
       const u32 prefix = index_count_for(GX_TRIANGLES, lastDraw->vtxCount);
       if (prefix != 0) {
-        sPendingIdx.segments.push_back({static_cast<u8>(GX_TRIANGLES), 0, static_cast<u16>(lastDraw->vtxCount)});
+        sPendingIdx.segments[sPendingIdx.segmentCount++] = {static_cast<u8>(GX_TRIANGLES), 0,
+                                                            static_cast<u16>(lastDraw->vtxCount)};
       }
       if (indexOnce == 1) {
         lastDraw->indexCount = prefix;
       }
     }
     const bool indexed = indexOnce == 1 ? lastDraw->indexCount != 0
-                                        : (lastDraw->indexCount != 0 || !sPendingIdx.segments.empty());
+                                        : (lastDraw->indexCount != 0 || sPendingIdx.segmentCount != 0);
     if (indexed) {
       const u32 added = index_count_for(prim, vtxCount);
       if (added != 0) {
-        sPendingIdx.segments.push_back({static_cast<u8>(prim), static_cast<u16>(lastDraw->vtxCount), vtxCount});
+        sPendingIdx.segments[sPendingIdx.segmentCount++] = {static_cast<u8>(prim),
+                                                            static_cast<u16>(lastDraw->vtxCount), vtxCount};
       }
       if (indexOnce == 1) {
         lastDraw->indexCount += added;

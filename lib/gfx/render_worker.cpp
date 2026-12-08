@@ -355,7 +355,7 @@ void aurora::rprof::frame_done() noexcept {
   const double ms = std::chrono::duration<double, std::milli>(timeNow - sTimeStart).count();
   const double msPerTick = tickNow != sTickStart ? ms / static_cast<double>(tickNow - sTickStart) : 0.0;
   static constexpr const char* kCat[CatCount] = {
-      "fifo wait",   "decode+registers", "vertex copy", "index build", "array upload", "target layout", "pipeline",
+      "fifo wait",   "decode+registers", "vertex copy", "index build", "index once", "array upload", "target layout", "pipeline",
       "textures",    "bind groups",      "uniform",     "draw record", "profile hashing", "rw wait",    "rw begin",
       "rw encode",   "rw end",           "rw submit",   "rw present wait", "rw present", "rw other"};
   static constexpr const char* kCtr[CtrCount] = {
