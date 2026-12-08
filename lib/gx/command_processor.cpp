@@ -164,6 +164,39 @@ struct DrawCache {
   bool interpRecorded = false;
 };
 DrawCache sDrawCache;
+
+// AURORA_INDEX_ONCE (off by default; docs/8-player/58-render-side-profile.md, option 2): a primitive that
+// merges into the open draw no longer builds and stages its indices on the spot. It is noted as a segment
+// (primitive type, first vertex, vertex count), and the draw's indices are built and staged in one piece
+// when the run of draw commands ends: before any other command is handled, before a draw that does not
+// merge, and when process() returns. Nothing else stages indices or reads the open draw in between, so the
+// index bytes, their place in the staging buffer and the draw's ranges are the ones the per-primitive path
+// produces.
+//   1      on
+//   check  the per-primitive path as before, and the segments are built too and compared with the bytes it
+//          staged (mismatches logged and counted)
+struct PendingIndices {
+  struct Segment {
+    u8 prim;
+    u16 start;
+    u16 count;
+  };
+  DrawData* draw = nullptr;
+  std::vector<Segment> segments;
+  ByteBuffer built;    // the segments' indices, built at the flush
+  ByteBuffer expected; // check mode: what the per-primitive path staged
+};
+PendingIndices sPendingIdx;
+
+int index_once_mode() noexcept {
+  static const int sMode = [] {
+    const char* v = std::getenv("AURORA_INDEX_ONCE");
+    if (v != nullptr && std::strcmp(v, "1") == 0) return 1;
+    if (v != nullptr && std::strcmp(v, "check") == 0) return 2;
+    return 0;
+  }();
+  return sMode;
+}
 // Uniform block of the draw being recorded for interpolation, in memory it can read back.
 ByteBuffer sInterpolationUniform;
 
@@ -458,10 +491,16 @@ u8 line_mode_for_prim(GXPrimitive prim) noexcept {
 static void handle_draw(u8 cmd, ByteReader& reader) noexcept;
 static void handle_aurora(ByteReader& reader) noexcept;
 
+static void flush_pending_indices() noexcept;
+
 ProcessResult process(const u8* data, u32 size) noexcept {
   ZoneScoped;
   ByteReader reader{{data, size}};
   rprof::count(rprof::FifoBytes, size);
+  // AURORA_INDEX_ONCE: the open draw's indices are staged before this call returns, whichever way it does.
+  struct FlushPendingIndices {
+    ~FlushPendingIndices() { flush_pending_indices(); }
+  } flushPendingIndices;
 
   while (!reader.empty()) {
     const u8 cmd = reader.read<u8>();
@@ -472,6 +511,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
       continue;
 
     case CP_CMD_LOAD_BP_REG: {
+      flush_pending_indices();
       const u32 value = reader.read<u32>();
       rprof::count(rprof::BpWrites);
       handle_bp(value);
@@ -485,6 +525,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     }
 
     case CP_CMD_LOAD_CP_REG: {
+      flush_pending_indices();
       const u8 addr = reader.read<u8>();
       rprof::count(rprof::CpWrites);
       handle_cp(addr, reader.read<u32>());
@@ -492,6 +533,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     }
 
     case CP_CMD_LOAD_XF_REG: {
+      flush_pending_indices();
       const u32 header = reader.read<u32>();
       const u32 count = ((header >> 16) & 0xFFFF) + 1;
       const u16 addr = header & 0xFFFF;
@@ -506,6 +548,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     case CP_CMD_LOAD_INDX_C:
     case CP_CMD_LOAD_INDX_D: {
       ZoneScopedN("LOAD_INDX");
+      flush_pending_indices();
       const u32 arrayType = GX_POS_MTX_ARRAY + (opcode - CP_CMD_LOAD_INDX_A) / 0x08;
       const u16 srcArrayIdx = reader.read<u16>();
       const u16 addrLen = reader.read<u16>();
@@ -534,6 +577,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     }
 
     case CP_CMD_CALL_DL: {
+      flush_pending_indices();
       // Call display list: 8 bytes (address + size)
       Log.warn("Ignoring nested GX_CMD_CALL_DL");
       reader.skip(8);
@@ -541,6 +585,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     }
 
     case CP_CMD_INVAL_VTX: {
+      flush_pending_indices();
       for (auto& array : g_gxState.arrays) {
         array.cachedRange = {};
       }
@@ -549,6 +594,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     }
 
     case GX_AURORA: {
+      flush_pending_indices();
       handle_aurora(reader);
       break;
     }
@@ -570,6 +616,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
       if (cmd >= 0x80) {
         handle_draw(cmd, reader);
       } else {
+        flush_pending_indices();
         // Hex dump surrounding bytes for debugging
         {
           const size_t pos = reader.offset();
@@ -1134,6 +1181,60 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, c
   push_gx_draw(prim, fmt, vtxCount, vertexData, vertRange, idxRange, numIndices);
 }
 
+// The number of indices prepare_idx_buffer appends for a primitive (the same arithmetic).
+static u32 index_count_for(GXPrimitive prim, u16 vtxCount) noexcept {
+  if (prim == GX_QUADS) {
+    return (u32(vtxCount) / 4) * 6 + (vtxCount % 4 == 3 ? 3 : 0);
+  }
+  if (prim == GX_TRIANGLES) {
+    return vtxCount - vtxCount % 3;
+  }
+  return vtxCount > 3 ? (u32(vtxCount) - 2) * 3 : vtxCount; // strips and fans
+}
+
+// AURORA_INDEX_ONCE: builds the noted segments' indices and stages them as one range of the open draw.
+static void flush_pending_indices() noexcept {
+  auto& pending = sPendingIdx;
+  if (pending.segments.empty()) {
+    pending.draw = nullptr;
+    return;
+  }
+  rprof::Scope profile{rprof::IndexBuild};
+  for (const auto& segment : pending.segments) {
+    prepare_idx_buffer(pending.built, static_cast<GXPrimitive>(segment.prim), segment.start, segment.count);
+  }
+  if (index_once_mode() == 2) {
+    static uint64_t sChecks = 0, sMismatches = 0;
+    ++sChecks;
+    if (pending.built.size() != pending.expected.size() ||
+        std::memcmp(pending.built.data(), pending.expected.data(), pending.built.size()) != 0) {
+      if (++sMismatches <= 20) {
+        Log.warn("index once check: MISMATCH ({} bytes built, {} staged by the per-primitive path, {} segments)",
+                 pending.built.size(), pending.expected.size(), pending.segments.size());
+      }
+    }
+    if (sChecks % 200000 == 0) {
+      Log.info("index once check: {} draws checked, {} mismatches", sChecks, sMismatches);
+    }
+    pending.expected.clear();
+  } else {
+    DrawData* draw = pending.draw;
+    const bool hadIndexRange = draw->idxRange.size != 0;
+    const gfx::Range idxRange = gfx::push_indices(pending.built.data(), pending.built.size(), hadIndexRange ? 0 : 4);
+    rprof::count(rprof::IndexBytes, pending.built.size());
+    if (hadIndexRange) {
+      CHECK(draw->idxRange.offset + draw->idxRange.size == idxRange.offset,
+            "Non-consecutive index ranges ({} < {})", draw->idxRange.offset + draw->idxRange.size, idxRange.offset);
+      draw->idxRange.size += idxRange.size;
+    } else {
+      draw->idxRange = idxRange;
+    }
+  }
+  pending.built.clear();
+  pending.segments.clear();
+  pending.draw = nullptr;
+}
+
 static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& reader) noexcept {
   ZoneScoped;
   u32 vtxSize;
@@ -1190,6 +1291,49 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   }
 
   // Try to merge with previous draw call
+  const int indexOnce = index_once_mode();
+  if (canMerge && indexOnce != 0) {
+    // The per-primitive path below, with the index bytes noted instead of built: the counts are the same
+    // arithmetic prepare_idx_buffer does.
+    if (sPendingIdx.draw != lastDraw) {
+      flush_pending_indices();
+      sPendingIdx.draw = lastDraw;
+    }
+    if (lastDraw->indexCount == 0 && prim != GX_TRIANGLES) {
+      const u32 prefix = index_count_for(GX_TRIANGLES, lastDraw->vtxCount);
+      if (prefix != 0) {
+        sPendingIdx.segments.push_back({static_cast<u8>(GX_TRIANGLES), 0, static_cast<u16>(lastDraw->vtxCount)});
+      }
+      if (indexOnce == 1) {
+        lastDraw->indexCount = prefix;
+      }
+    }
+    const bool indexed = indexOnce == 1 ? lastDraw->indexCount != 0
+                                        : (lastDraw->indexCount != 0 || !sPendingIdx.segments.empty());
+    if (indexed) {
+      const u32 added = index_count_for(prim, vtxCount);
+      if (added != 0) {
+        sPendingIdx.segments.push_back({static_cast<u8>(prim), static_cast<u16>(lastDraw->vtxCount), vtxCount});
+      }
+      if (indexOnce == 1) {
+        lastDraw->indexCount += added;
+      }
+    }
+    if (indexOnce == 1) {
+      rprof::ScopeIf profile{rprof::IndexBuild, timedPrim};
+      rprof::count(rprof::MergedPrims);
+      CHECK(lastDraw->vertRange.offset + lastDraw->vertRange.size == vertRange.offset,
+            "Non-consecutive vertex ranges ({} < {})", lastDraw->vertRange.offset + lastDraw->vertRange.size,
+            vertRange.offset);
+      lastDraw->vertRange.size += vertRange.size;
+      lastDraw->vtxCount += vtxCount;
+      if (sDrawCache.interpRecorded && frame_interpolation_active() && vtxCount != 0) {
+        extend_interpolation_draw(pn_mtx_usage(vertexData.data(), vtxCount, vtxSize).mask);
+      }
+      gfx::detail::increment_merged_draw_count();
+      return;
+    }
+  }
   if (canMerge) {
     rprof::ScopeIf profile{rprof::IndexBuild, timedPrim};
     rprof::count(rprof::MergedPrims);
@@ -1204,6 +1348,9 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     if (lastDraw->indexCount != 0) {
       numIndices += prepare_idx_buffer(idxBuf, prim, lastDraw->vtxCount, vtxCount);
       idxRange = gfx::push_indices(idxBuf.data(), idxBuf.size(), hadIndexRange ? 0 : 4);
+      if (indexOnce == 2) {
+        sPendingIdx.expected.append(idxBuf.data(), idxBuf.size());
+      }
       idxBuf.clear();
     }
     CHECK(lastDraw->vertRange.offset + lastDraw->vertRange.size == vertRange.offset,
@@ -1229,6 +1376,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     return;
   }
 
+  flush_pending_indices(); // the open draw is done: the next command is a draw of its own
   handle_draw_unmerged(prim, fmt, vtxCount, vertexData.data(), vertRange);
 }
 
