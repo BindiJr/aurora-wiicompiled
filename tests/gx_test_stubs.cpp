@@ -155,6 +155,12 @@ void extend_interpolation_draw(uint16_t) noexcept {}
 namespace shadow_soft {
 void before_tint() noexcept {}
 } // namespace shadow_soft
+// bloom.cpp (doc 57) works on the renderer's textures; this target builds without the renderer.
+namespace bloom {
+void set_phase(u32 phase) noexcept { gPhase = phase; }
+void trace_draw(u32, u32) noexcept {}
+void trace_copy(const void*, bool) noexcept {}
+} // namespace bloom
 } // namespace aurora::gx
 
 // --- Shader/pipeline stubs ---
