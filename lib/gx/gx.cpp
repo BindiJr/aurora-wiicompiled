@@ -517,6 +517,22 @@ wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::Ren
   return g_device.CreateRenderPipeline(&descriptor);
 }
 
+namespace {
+std::atomic_bool sPerPixelLighting = false;
+} // namespace
+
+// aurora_set_per_pixel_lighting, or AURORA_PER_PIXEL_LIGHTING=1 (testing). Read when a pipeline config is
+// built, so a change reaches a material the next time its state changes (the game sets it at start).
+bool per_pixel_lighting() noexcept {
+  static const bool sEnv = [] {
+    const char* v = std::getenv("AURORA_PER_PIXEL_LIGHTING");
+    return v != nullptr && v[0] == '1';
+  }();
+  return sEnv || sPerPixelLighting.load(std::memory_order_relaxed);
+}
+
+void set_per_pixel_lighting(bool enabled) noexcept { sPerPixelLighting.store(enabled, std::memory_order_relaxed); }
+
 void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept {
   ZoneScoped;
   // Every byte of the result is set below (the struct has no padding), so nothing of the old
@@ -697,6 +713,12 @@ void populate_pipeline_config_sections(PipelineConfig& config, GXPrimitive primi
   config.depthUpdate = g_gxState.depthUpdate;
   config.alphaUpdate = alphaUpdate;
   config.colorUpdate = g_gxState.colorUpdate;
+  // After the colour channels: per-pixel lighting only marks configs that light something.
+  bool lit = false;
+  for (const auto& cc : config.shaderConfig.colorChannels) {
+    lit = lit || cc.lightingEnabled;
+  }
+  config.shaderConfig.perPixelLighting = lit && per_pixel_lighting();
 }
 
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {

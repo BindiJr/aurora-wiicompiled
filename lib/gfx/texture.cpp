@@ -356,6 +356,12 @@ wgpu::SamplerDescriptor TextureBind::get_descriptor() const noexcept {
 }
 } // namespace aurora::gfx
 
+namespace aurora::gx {
+void set_per_pixel_lighting(bool enabled) noexcept;
+} // namespace aurora::gx
+
+void aurora_set_per_pixel_lighting(bool enabled) { aurora::gx::set_per_pixel_lighting(enabled); }
+
 void aurora_set_force_texture_anisotropy(bool enabled) {
   if (aurora::gfx::g_forceAnisotropy.exchange(enabled, std::memory_order_relaxed) != enabled) {
     // Samplers are part of the cached bind groups: rebuild them so every texture changes at once.

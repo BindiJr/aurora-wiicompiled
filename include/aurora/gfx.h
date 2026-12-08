@@ -117,6 +117,9 @@ void aurora_set_small_copies_wait_for_pipelines(bool enabled);
 // Gives every mipmapped texture the configured anisotropy (16x), not only those the game asks it
 // for, like Dolphin's forced anisotropic filtering. AURORA_FORCE_ANISO=1 turns it on too.
 void aurora_set_force_texture_anisotropy(bool enabled);
+// Evaluates the game's lighting (same lights and colours) per pixel instead of per vertex on lit models.
+// Applies to materials as their pipelines are next built; set it at start. AURORA_PER_PIXEL_LIGHTING=1 too.
+void aurora_set_per_pixel_lighting(bool enabled);
 // Total draws dropped so far because their pipeline was still compiling.
 uint32_t aurora_get_skipped_draw_count();
 uint32_t aurora_get_queued_pipeline_count();

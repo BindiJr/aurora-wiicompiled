@@ -529,7 +529,10 @@ struct ShaderConfig {
   u8 vtxStride = 0;
   u8 lineMode : 2 = 0; // 1 = GX_LINES, 2 = GX_LINESTRIP, 3 = GX_POINTS
   u8 fogRangeEnabled : 1 = false;
-  u8 pad1 : 5 = 0;
+  // Lighting evaluated per pixel instead of per vertex (AURORA_PER_PIXEL_LIGHTING); only set on configs
+  // with a lit colour channel, so configs and pipeline keys are unchanged while it is off.
+  u8 perPixelLighting : 1 = false;
+  u8 pad1 : 4 = 0;
   u8 zTextureOp : 2 = GX_ZT_DISABLE;
   u8 zTextureFormat : 2 = 0;
   u8 forceAlphaOne : 1 = false;
@@ -561,6 +564,9 @@ inline bool tev_stage_uses_coord_state(const ShaderConfig& config, u32 stageIdx)
 
 struct PipelineConfig;
 struct PipelineOptions;
+
+bool per_pixel_lighting() noexcept;
+void set_per_pixel_lighting(bool enabled) noexcept;
 
 struct GXBindGroups {
   gfx::BindGroupRef textureBindGroup;

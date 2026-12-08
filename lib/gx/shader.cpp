@@ -12,6 +12,7 @@
 
 #include <absl/container/flat_hash_set.h>
 #include <mutex>
+#include <vector>
 #include <string_view>
 #include <utility>
 
@@ -879,27 +880,38 @@ std::string vertex_color_attr(const ShaderConfig& config, u8 channel) {
   return "vec4f(1.0)"s;
 }
 
-auto lighting_func(const ShaderConfig& config, const ColorChannelConfig& cc, u8 i, bool alpha) -> std::string {
+// Names the lighting code reads and writes. The defaults are the vertex stage's; per-pixel lighting
+// (ShaderConfig::perPixelLighting) runs the same code in the fragment stage on interpolated inputs.
+struct LightingVars {
+  std::string outVar;    // empty: out.cc<i>
+  std::string posVar = "mv_pos";
+  std::string nrmVar = "mv_nrm";
+  std::string vtxColor;  // empty: the vertex colour attribute
+};
+
+auto lighting_func(const ShaderConfig& config, const ColorChannelConfig& cc, u8 i, bool alpha,
+                   const LightingVars& vars = {}) -> std::string {
   std::string_view swizzle = alpha ? ".a"sv : ".rgb"sv;
   std::string_view intType = alpha ? "i32"sv : "vec3i"sv;
   std::string_view intZero = alpha ? "0"sv : "vec3i(0)"sv;
   std::string_view intMax = alpha ? "255"sv : "vec3i(255)"sv;
   std::string_view shift7 = alpha ? "7u"sv : "vec3u(7u)"sv;
   std::string_view shift8 = alpha ? "8u"sv : "vec3u(8u)"sv;
-  std::string outVar = fmt::format("out.cc{}", i);
-  std::string_view posVar = "mv_pos"sv;
-  std::string_view nrmVar = "mv_nrm"sv;
+  std::string outVar = vars.outVar.empty() ? fmt::format("out.cc{}", i) : vars.outVar;
+  std::string_view posVar = vars.posVar;
+  std::string_view nrmVar = vars.nrmVar;
+  const std::string vtxColor = vars.vtxColor.empty() ? vertex_color_attr(config, i) : vars.vtxColor;
 
   std::string ambSrc, matSrc;
 
   if (cc.ambSrc == GX_SRC_VTX) {
-    ambSrc = vertex_color_attr(config, i);
+    ambSrc = vtxColor;
   } else if (cc.ambSrc == GX_SRC_REG) {
     ambSrc = fmt::format("ubuf.cc{0}{1}_amb", i, alpha ? "a"sv : ""sv);
   }
 
   if (cc.matSrc == GX_SRC_VTX) {
-    matSrc = vertex_color_attr(config, i);
+    matSrc = vtxColor;
   } else if (cc.matSrc == GX_SRC_REG) {
     matSrc = fmt::format("ubuf.cc{0}{1}_mat", i, alpha ? "a"sv : ""sv);
   }
@@ -952,14 +964,14 @@ auto lighting_func(const ShaderConfig& config, const ColorChannelConfig& cc, u8 
                                 posVar);
   }
 
-  std::string_view lightDiffFn;
+  std::string lightDiffFn;
 
   if (diffFn == GX_DF_NONE) {
-    lightDiffFn = "1.0"sv;
+    lightDiffFn = "1.0";
   } else if (diffFn == GX_DF_SIGN) {
-    lightDiffFn = "dot(ldir, mv_nrm)"sv;
+    lightDiffFn = fmt::format("dot(ldir, {})", nrmVar);
   } else if (diffFn == GX_DF_CLAMP) {
-    lightDiffFn = "max(0.0, dot(ldir, mv_nrm))"sv;
+    lightDiffFn = fmt::format("max(0.0, dot(ldir, {}))", nrmVar);
   }
 
   // Accumulate and modulate in the hardware's 8-bit fixed point.
@@ -1465,6 +1477,62 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
     } else {
       vtxXfrAttrs += fmt::format("\n    out.tex{0}_uv = tc{0}_proj.xy;", i);
       fragmentFnPre += fmt::format("\n    var tex{0}_uv = in.tex{0}_uv.xy;", i);
+    }
+  }
+
+  // Per-pixel lighting (ShaderConfig::perPixelLighting, AURORA_PER_PIXEL_LIGHTING): the vertex stage also
+  // passes its view-space position, normal and vertex colours, and the fragment stage runs the same
+  // lighting code (same lights, same 8-bit accumulation) per pixel, replacing the interpolated result.
+  // Texgens that read a colour channel keep the per-vertex value. A shader that would exceed WebGPU's
+  // 16 inter-stage variables stays per-vertex.
+  if (config.perPixelLighting && info.lightingEnabled) {
+    struct PplChannel {
+      int index;
+      bool rgb;
+      bool alpha;
+      bool vtxColor;
+    };
+    std::vector<PplChannel> channels;
+    size_t colorVaryings = 0;
+    for (int i = 0; i < info.sampledColorChannels.size(); ++i) {
+      if (!info.sampledColorChannels.test(i)) {
+        continue;
+      }
+      const auto& cc = config.colorChannels[i];
+      const auto& cca = config.colorChannels[i + GX_ALPHA0];
+      if (!cc.lightingEnabled && !cca.lightingEnabled) {
+        continue;
+      }
+      const auto usesVtx = [](const ColorChannelConfig& c) {
+        return c.lightingEnabled && (c.ambSrc == GX_SRC_VTX || c.matSrc == GX_SRC_VTX);
+      };
+      const bool vtxColor = usesVtx(cc) || usesVtx(cca);
+      colorVaryings += vtxColor ? 1 : 0;
+      channels.push_back({i, cc.lightingEnabled, cca.lightingEnabled, vtxColor});
+    }
+    constexpr size_t MaxInterStageVariables = 16;
+    if (!channels.empty() && vtxOutIdx + 2 + colorVaryings <= MaxInterStageVariables) {
+      vtxOutAttrs += fmt::format("\n    @location({}) ppl_pos: vec3f,", vtxOutIdx++);
+      vtxOutAttrs += fmt::format("\n    @location({}) ppl_nrm: vec3f,", vtxOutIdx++);
+      vtxXfrAttrs += "\n    out.ppl_pos = mv_pos;\n    out.ppl_nrm = mv_nrm;";
+      fragmentFnPre += "\n    let ppl_nrm = select(in.ppl_nrm, normalize(in.ppl_nrm), dot(in.ppl_nrm, in.ppl_nrm) > 1e-10);";
+      for (const auto& ch : channels) {
+        LightingVars vars{.outVar = fmt::format("ppl{}", ch.index), .posVar = "in.ppl_pos", .nrmVar = "ppl_nrm"};
+        if (ch.vtxColor) {
+          vtxOutAttrs += fmt::format("\n    @location({}) ppl_col{}: vec4f,", vtxOutIdx++, ch.index);
+          vtxXfrAttrs += fmt::format("\n    out.ppl_col{} = {};", ch.index, vertex_color_attr(config, ch.index));
+          vars.vtxColor = fmt::format("in.ppl_col{}", ch.index);
+        }
+        fragmentFnPre += fmt::format("\n    var ppl{0} = rast{0};", ch.index);
+        if (ch.rgb) {
+          fragmentFnPre += lighting_func(config, config.colorChannels[ch.index], ch.index, false, vars);
+          fragmentFnPre += fmt::format("\n    ppl{0}.a = rast{0}.a;", ch.index);
+        }
+        if (ch.alpha) {
+          fragmentFnPre += lighting_func(config, config.colorChannels[ch.index + GX_ALPHA0], ch.index, true, vars);
+        }
+        fragmentFnPre += fmt::format("\n    rast{0} = ppl{0};", ch.index);
+      }
     }
   }
 
