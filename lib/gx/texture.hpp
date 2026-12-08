@@ -13,6 +13,8 @@ struct TextureStats {
   uint64_t contentHits = 0;
   uint64_t replacementHits = 0;
   uint64_t misses = 0;
+  uint64_t streamingUpdates = 0;
+  uint64_t streamingHits = 0;
   uint64_t evictions = 0;
   uint64_t contentCacheBytes = 0;
   uint64_t contentCacheEntries = 0;
@@ -32,6 +34,9 @@ const TextureStats& texture_stats() noexcept;
 namespace texture {
 constexpr uint64_t ContentCacheBudgetBytes = 128ull * 1024ull * 1024ull;
 constexpr uint64_t ObjectCacheIdleFrames = 600;
+// A static source whose bytes change twice within this many frames gets one texture updated in place.
+constexpr uint64_t StreamingChangeWindowFrames = 8;
+constexpr uint64_t StreamingIdleFrames = 120;
 constexpr bool AsyncTextureReplacements = true;
 constexpr uint32_t ReplacementThumbnailDim = 64;
 constexpr uint64_t ReplacementPublishBudgetBytes = 12ull * 1024ull * 1024ull;

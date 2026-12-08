@@ -39,6 +39,16 @@ inline wgpu::TextureFormat to_wgpu(u32 gxFormat) noexcept {
   }
 }
 
+// Storage format of a static (guest-memory or replacement) texture. Unmipped GX_TF_I8 is stored as one byte per
+// texel and expanded by an RRRR view swizzle (I8 is R=G=B=A=I); everything else matches to_wgpu, which EFB copy
+// conversion targets still rely on.
+inline wgpu::TextureFormat static_texture_format(u32 gxFormat, uint32_t mips) noexcept {
+  if (gxFormat == GX_TF_I8 && mips == 1 && webgpu::g_textureComponentSwizzleSupported) {
+    return wgpu::TextureFormat::R8Unorm;
+  }
+  return to_wgpu(gxFormat);
+}
+
 struct ConvertedTexture {
   wgpu::TextureFormat format;
   uint32_t width;
@@ -52,6 +62,9 @@ struct ConvertedTexture {
 // Empty data means callers should upload the original bytes directly using to_wgpu(format).
 // hasArbitraryMips is only meaningful for decoded RGBA8 GC formats; PC formats skip that check.
 ConvertedTexture convert_texture(u32 format, uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data);
+// Same, producing `targetFormat`: to_wgpu(format), or R8Unorm for GX_TF_I8 (see static_texture_format).
+ConvertedTexture convert_texture(u32 format, wgpu::TextureFormat targetFormat, uint32_t width, uint32_t height,
+                                 uint32_t mips, ArrayRef<uint8_t> data);
 ConvertedTexture convert_texture_palette(u32 textureFormat, uint32_t width, uint32_t height, uint32_t mips,
                                          ArrayRef<uint8_t> textureData, GXTlutFmt tlutFormat, uint16_t tlutEntries,
                                          ArrayRef<uint8_t> tlutData);

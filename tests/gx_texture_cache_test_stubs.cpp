@@ -7,14 +7,21 @@
 #include "gfx/texture_replacement.hpp"
 #include "internal.hpp"
 
+#include <absl/container/flat_hash_map.h>
+#include <xxhash.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <fmt/format.h>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace {
 uint64_t s_textureAllocations = 0;
+uint64_t s_textureWrites = 0;
+std::vector<const aurora::gfx::TextureRef*> s_writtenTextures;
+absl::flat_hash_map<const aurora::gfx::TextureRef*, uint64_t> s_uploadedContent;
 uint64_t s_paletteConversions = 0;
 uint64_t s_copyAllocations = 0;
 uint64_t s_guestWriteGeneration = AURORA_GUEST_WRITE_UNTRACKED;
@@ -50,6 +57,9 @@ gfx::TextureHandle make_texture_handle(uint32_t width, uint32_t height, u32 form
 
 void reset_texture_stubs() {
   s_textureAllocations = 0;
+  s_textureWrites = 0;
+  s_writtenTextures.clear();
+  s_uploadedContent.clear();
   s_paletteConversions = 0;
   s_copyAllocations = 0;
   s_guestWriteGeneration = AURORA_GUEST_WRITE_UNTRACKED;
@@ -61,6 +71,12 @@ void reset_texture_stubs() {
 }
 
 uint64_t texture_allocations() { return s_textureAllocations; }
+uint64_t texture_writes() { return s_textureWrites; }
+const std::vector<const gfx::TextureRef*>& written_textures() { return s_writtenTextures; }
+std::optional<uint64_t> uploaded_content(const gfx::TextureHandle& handle) {
+  const auto it = s_uploadedContent.find(handle.get());
+  return it != s_uploadedContent.end() ? std::optional{it->second} : std::nullopt;
+}
 uint64_t palette_conversions() { return s_paletteConversions; }
 uint64_t copy_allocations() { return s_copyAllocations; }
 void set_guest_write_generation(uint64_t generation) { s_guestWriteGeneration = generation; }
@@ -94,7 +110,14 @@ TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mi
   ++s_textureAllocations;
   auto handle = gx::testing::make_texture_handle(width, height, gxFormat);
   handle->mipCount = mips;
+  s_uploadedContent[handle.get()] = XXH64(data.data(), data.size(), 0);
   return handle;
+}
+
+void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept {
+  ++s_textureWrites;
+  s_writtenTextures.push_back(&ref);
+  s_uploadedContent[&ref] = XXH64(data.data(), data.size(), 0);
 }
 
 TextureHandle new_conv_texture(uint32_t width, uint32_t height, u32 gxFormat, const char* label) noexcept {
