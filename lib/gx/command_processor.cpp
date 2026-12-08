@@ -960,6 +960,11 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     }
   }
 
+  if (shadow_soft::gMaskPending && cache.config.blendFacSrc == GX_BL_DSTALPHA &&
+      cache.config.blendFacDst == GX_BL_INVDSTALPHA) {
+    shadow_soft::gMaskPending = false;
+    shadow_soft::before_tint();
+  }
   if (shadow_probe::enabled() && shadow_probe::gMarkers > 0 && shadow_probe::gMarkers <= shadow_probe::kMarkers) {
     const bool after = shadow_probe::gDraws > 0;
     if (after) {
@@ -1407,6 +1412,12 @@ void handle_aurora(ByteReader& reader) noexcept {
         shadow_probe::gRecent.fill({});
         shadow_probe::gDraws = 5000;
       }
+    }
+  } else if (subCmd == GX_AURORA_SHADOW_STRENGTH) {
+    const f32 strength = reader.read<f32>();
+    if (strength != shadow_fade::gStrength) {
+      shadow_fade::gStrength = strength;
+      g_gxState.dirty |= DirtyUniform;
     }
   } else if (subCmd == GX_AURORA_INVALIDATE_TEX_ALL) {
     texture::invalidate_sources();

@@ -569,12 +569,19 @@ struct PipelineOptions;
 
 bool per_pixel_lighting() noexcept;
 
-// Soft shadow edges (doc 55): set by GX_AURORA_SHADOW_VOLUMES, used by the next A8/R8 copy.
+// Soft shadow edges (doc 55): set by GX_AURORA_SHADOW_VOLUMES; the next DSTALPHA draw (the game's shadow
+// tint) first gets the screen's EFB alpha blurred (shadow_soft.cpp).
 namespace shadow_soft {
 inline bool gMaskPending = false;
 float radius() noexcept; // Wii pixels, 0 = off
 void set_radius(float wiiPixels) noexcept;
+void before_tint() noexcept;
 } // namespace shadow_soft
+
+// Shadow fade (doc 55): scales the alpha the next shadow-volume passes add (TEV register alpha).
+namespace shadow_fade {
+inline float gStrength = 1.f;
+} // namespace shadow_fade
 
 // AURORA_SHADOW_PROBE=1 (diagnostic, temporary): logs EFB texture copies and the GX state of the draws
 // after an A8/R8 copy (the game's shadow mask), to see how the mask becomes the shadow tint.

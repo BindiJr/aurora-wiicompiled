@@ -139,6 +139,11 @@ extern "C" {
  * texture copy is the shadow mask (doc 55). No payload.
  */
 #define GX_AURORA_SHADOW_VOLUMES 0x0060
+/**
+ * Strength (0-1, f32 payload) of the shadow volumes drawn next (runtime, shadow fade setting, doc 55): the
+ * alpha each volume pass adds to the EFB is scaled by it. 1 = the game's own value.
+ */
+#define GX_AURORA_SHADOW_STRENGTH 0x0061
 
 #define GX2_SET_POLYGON_OFFSET 0x1000
 
@@ -209,6 +214,8 @@ void AuroraGXSync(void);
 void AuroraSetDrawsBlocking(bool blocking);
 // Marks the end of the game's shadow-volume draws; see GX_AURORA_SHADOW_VOLUMES.
 void AuroraMarkShadowVolumes();
+// Sets the strength of the shadow volumes drawn next; see GX_AURORA_SHADOW_STRENGTH.
+void AuroraSetShadowStrength(f32 strength);
 
 /**
  * Sets the actual render viewport in native framebuffer coordinates.

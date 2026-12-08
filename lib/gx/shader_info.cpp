@@ -455,7 +455,14 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
 
   for (int i = 0; i < info.loadsTevReg.size(); ++i) {
     if (info.loadsTevReg.test(i)) {
-      buf.append(g_gxState.colorRegs[i]);
+      if (shadow_fade::gStrength < 1.f) {
+        // Shadow fade (doc 55): a volume pass adds a TEV register's alpha; scale it.
+        auto reg = g_gxState.colorRegs[i];
+        reg[3] *= shadow_fade::gStrength;
+        buf.append(reg);
+      } else {
+        buf.append(g_gxState.colorRegs[i]);
+      }
     }
   }
   if (info.lightingEnabled) {
