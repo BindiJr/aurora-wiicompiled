@@ -37,6 +37,7 @@
 #include "window.hpp"
 
 #include <SDL3/SDL_filesystem.h>
+#include <cstring>
 #include <magic_enum.hpp>
 
 #include "system_info.hpp"
@@ -290,6 +291,13 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
     g_config.maxTextureAnisotropy = 16;
   }
   Log.info("display: MSAA {}x, max texture anisotropy {}", g_config.msaa, g_config.maxTextureAnisotropy);
+  // AURORA_PRESENT_AREA=1 (off by default): shrink a frame rendered above the window size
+  // (supersampling) by averaging every pixel it covers instead of one bilinear tap, which skips
+  // pixels past 2x. A frame the window's size comes out identical either way.
+  if (const char* area = std::getenv("AURORA_PRESENT_AREA"); area != nullptr && std::strcmp(area, "1") == 0) {
+    webgpu::set_resampler(SAMPLER_AREA);
+    Log.info("display: area downscale on");
+  }
 
   AURORA_ASSERT(window::initialize(), "Error initializing window");
 
@@ -860,8 +868,18 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         webgpu::gpu_prof::frame_end(encoder);
       }
       frame_capture::Readback capture;
-      const bool capturing = finalPresent && !capturePath.empty() && presentSource.texture &&
-                             frame_capture::record(encoder, presentSource, capturePath, capture);
+      // AURORA_CAPTURE_PRESENTED=1 (testing): capture the frame shrunk to the window as presented, so
+      // captures at different internal resolutions compare at one size. Default: the rendered frame.
+      static const bool sCapturePresented = [] {
+        const char* v = std::getenv("AURORA_CAPTURE_PRESENTED");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+      }();
+      const bool capturing =
+          finalPresent && !capturePath.empty() && presentSource.texture &&
+          frame_capture::record(encoder,
+                                sCapturePresented ? webgpu::resample_present_source(encoder, viewport, presentSource)
+                                                  : presentSource,
+                                capturePath, capture);
       const wgpu::CommandBufferDescriptor cmdBufDescriptor{.label = "Redraw command buffer"};
       const auto buffer = encoder.Finish(&cmdBufDescriptor);
       {
