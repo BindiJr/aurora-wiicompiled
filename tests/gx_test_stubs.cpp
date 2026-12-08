@@ -151,6 +151,10 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
     const FrameInterpolationDrawIdentity&, const Mat4x4<float>&, uint16_t,
     const InterpolatedUniformLayout&) noexcept { return {}; }
 void extend_interpolation_draw(uint16_t) noexcept {}
+// shadow_soft.cpp records a WebGPU draw; this target builds without the renderer.
+namespace shadow_soft {
+void before_tint() noexcept {}
+} // namespace shadow_soft
 } // namespace aurora::gx
 
 // --- Shader/pipeline stubs ---
