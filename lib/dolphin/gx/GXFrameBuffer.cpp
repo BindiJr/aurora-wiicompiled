@@ -161,23 +161,29 @@ void copy_disp(GXBool clear, u32 copyControl) noexcept {
 }
 
 void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
-  if (shadow_probe::enabled() && shadow_probe::gCopies < 60 &&
-      (g_gxState.texCopyFmt == GX_CTF_A8 || g_gxState.texCopyFmt == GX_CTF_R8)) {
-    ++shadow_probe::gCopies;
+  if (shadow_probe::enabled()) {
     const auto s = g_gxState.texCopySrc;
-    const bool mask = true;
-    shadow_probe::Log.info("copy {} fmt 0x{:x} src {},{} {}x{} dst {} {}x{} clear {}{}", shadow_probe::gCopies,
-                           static_cast<unsigned>(g_gxState.texCopyFmt), s.x, s.y, s.width, s.height, dest,
-                           static_cast<unsigned>(g_gxState.texCopyDstWidth),
-                           static_cast<unsigned>(g_gxState.texCopyDstHeight), static_cast<int>(clear),
-                           mask ? " (mask?)" : "");
-    for (size_t k = 0; k < shadow_probe::gRecent.size(); ++k) {
-      const auto& l = shadow_probe::gRecent[(shadow_probe::gRecentNext + k) % shadow_probe::gRecent.size()];
-      if (!l.empty()) {
-        shadow_probe::Log.info("before mask: {}", l);
-      }
+    std::string line = fmt::format("copy fmt 0x{:x} src {},{} {}x{} dst {} {}x{} clear {}",
+                                   static_cast<unsigned>(g_gxState.texCopyFmt), s.x, s.y, s.width, s.height, dest,
+                                   static_cast<unsigned>(g_gxState.texCopyDstWidth),
+                                   static_cast<unsigned>(g_gxState.texCopyDstHeight), static_cast<int>(clear));
+    if (shadow_probe::gDraws > 0) {
+      shadow_probe::Log.info("  copy in window (draw #{}): {}", 5000 - shadow_probe::gDraws, line);
     }
-    shadow_probe::gDraws = mask ? 8 : 0;
+    if (shadow_probe::gArmCopies > 0) {
+      --shadow_probe::gArmCopies;
+      shadow_probe::Log.info("after marker: {}", line);
+      for (size_t k = 0; k < shadow_probe::gRecent.size(); ++k) {
+        const auto& l = shadow_probe::gRecent[(shadow_probe::gRecentNext + k) % shadow_probe::gRecent.size()];
+        if (!l.empty()) {
+          shadow_probe::Log.info("  draw before: {}", l);
+        }
+      }
+      shadow_probe::gRecent.fill({});
+      shadow_probe::gDraws = 6;
+    } else {
+      shadow_probe::gCopyRecent[shadow_probe::gCopyNext++ % shadow_probe::gCopyRecent.size()] = std::move(line);
+    }
   }
   const auto rect = map_logical_scissor(g_gxState.texCopySrc);
   const auto [dstWidth, dstHeight] = scale_copy_dst(g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight);

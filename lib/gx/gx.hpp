@@ -581,6 +581,12 @@ void set_radius(float wiiPixels) noexcept;
 namespace shadow_probe {
 inline int gDraws = 0;
 inline int gCopies = 0;
+inline int gMarkers = 0;
+inline int gMarkerCalls = 0;
+inline int gArmCopies = 0;
+inline constexpr int kMarkers = 4;
+inline std::array<std::string, 8> gCopyRecent;
+inline size_t gCopyNext = 0;
 // The last draws' state lines (written only while the probe is on), dumped at each mask copy.
 inline std::array<std::string, 12> gRecent;
 inline size_t gRecentNext = 0;

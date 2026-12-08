@@ -960,7 +960,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     }
   }
 
-  if (shadow_probe::enabled() && shadow_probe::gCopies < 60) {
+  if (shadow_probe::enabled() && shadow_probe::gMarkers > 0 && shadow_probe::gMarkers <= shadow_probe::kMarkers) {
     const bool after = shadow_probe::gDraws > 0;
     if (after) {
       --shadow_probe::gDraws;
@@ -996,7 +996,12 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
                         g_gxState.colorChannelState[0].matColor[1], g_gxState.colorChannelState[0].matColor[2],
                         g_gxState.colorChannelState[0].matColor[3]);
     if (after) {
-      shadow_probe::Log.info("after mask: {}", line);
+      const int idx = 5000 - shadow_probe::gDraws;
+      const bool dstA = c.blendFacSrc == GX_BL_DSTALPHA || c.blendFacSrc == GX_BL_INVDSTALPHA ||
+                        c.blendFacDst == GX_BL_DSTALPHA || c.blendFacDst == GX_BL_INVDSTALPHA;
+      if (idx <= 40 || dstA) {
+        shadow_probe::Log.info("  draw after #{}{}: {}", idx, dstA ? " DSTALPHA" : "", line);
+      }
     } else {
       shadow_probe::gRecent[shadow_probe::gRecentNext++ % shadow_probe::gRecent.size()] = std::move(line);
     }
@@ -1382,6 +1387,27 @@ void handle_aurora(ByteReader& reader) noexcept {
     }
   } else if (subCmd == GX_AURORA_SHADOW_VOLUMES) {
     shadow_soft::gMaskPending = true;
+    if (shadow_probe::enabled() && shadow_probe::gMarkers <= shadow_probe::kMarkers) {
+      // Skip the first frames of the race; log a few markers well into it.
+      if (++shadow_probe::gMarkerCalls > 3000 && shadow_probe::gMarkers < shadow_probe::kMarkers) {
+        ++shadow_probe::gMarkers;
+        shadow_probe::Log.info("marker {} (volumes drawn); copies before it:", shadow_probe::gMarkers);
+        for (size_t k = 0; k < shadow_probe::gCopyRecent.size(); ++k) {
+          const auto& l = shadow_probe::gCopyRecent[(shadow_probe::gCopyNext + k) % shadow_probe::gCopyRecent.size()];
+          if (!l.empty()) {
+            shadow_probe::Log.info("  {}", l);
+          }
+        }
+        for (size_t k = 0; k < shadow_probe::gRecent.size(); ++k) {
+          const auto& l = shadow_probe::gRecent[(shadow_probe::gRecentNext + k) % shadow_probe::gRecent.size()];
+          if (!l.empty()) {
+            shadow_probe::Log.info("  volume draw: {}", l);
+          }
+        }
+        shadow_probe::gRecent.fill({});
+        shadow_probe::gDraws = 5000;
+      }
+    }
   } else if (subCmd == GX_AURORA_INVALIDATE_TEX_ALL) {
     texture::invalidate_sources();
   } else if (subCmd == GX_AURORA_LOAD_COPY_SRC) {
