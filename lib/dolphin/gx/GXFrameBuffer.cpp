@@ -161,6 +161,9 @@ void copy_disp(GXBool clear, u32 copyControl) noexcept {
 }
 
 void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
+  if (bloom::tracing()) [[unlikely]] {
+    bloom::trace_copy(dest, clear);
+  }
   const auto rect = map_logical_scissor(g_gxState.texCopySrc);
   const auto [dstWidth, dstHeight] = scale_copy_dst(g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight);
   const auto texCopyFmt = g_gxState.texCopyFmt;

@@ -28,6 +28,7 @@ add_library(aurora_gx STATIC
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/attr_fmt.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/command_processor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/shadow_soft.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/bloom.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/frame_interpolation.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/regs.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/dl.cpp

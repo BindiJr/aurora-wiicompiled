@@ -669,6 +669,9 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
                          gfx::Range idxRange, u32 numIndices) noexcept {
   auto& state = g_gxState;
   auto& cache = sDrawCache;
+  if (bloom::tracing()) [[unlikely]] {
+    bloom::trace_draw(prim, vtxCount);
+  }
 
   DrawImmediateData immediates{.vtxStart = vertRange.offset, .currentPnMtx = state.currentPnMtx};
   for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
@@ -1351,6 +1354,8 @@ void handle_aurora(ByteReader& reader) noexcept {
     shadow_soft::gUp[0] = reader.read<f32>();
     shadow_soft::gUp[1] = reader.read<f32>();
     shadow_soft::gUp[2] = reader.read<f32>();
+  } else if (subCmd == GX_AURORA_BLOOM_PHASE) {
+    bloom::set_phase(reader.read<u32>());
   } else if (subCmd == GX_AURORA_SHADOW_STRENGTH) {
     const f32 strength = reader.read<f32>();
     if (strength != shadow_fade::gStrength) {

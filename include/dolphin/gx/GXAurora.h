@@ -149,6 +149,11 @@ extern "C" {
  * before GX_AURORA_SHADOW_VOLUMES.
  */
 #define GX_AURORA_SHADOW_VIEW_UP 0x0062
+/**
+ * The game's bloom pass (runtime, around EGG::DrawPathBloom::DrawImpl, doc 57): u32 payload, the pass
+ * (0 = build the glow texture, 2 = add it to the screen, 0xFF = outside), bit 8 = trace it (testing only).
+ */
+#define GX_AURORA_BLOOM_PHASE 0x0063
 
 #define GX2_SET_POLYGON_OFFSET 0x1000
 
@@ -223,6 +228,8 @@ void AuroraMarkShadowVolumes();
 void AuroraSetShadowStrength(f32 strength);
 // Sets the view-space up direction for the shadow wall fade; see GX_AURORA_SHADOW_VIEW_UP.
 void AuroraSetShadowViewUp(f32 x, f32 y, f32 z);
+// Marks the game's bloom passes; see GX_AURORA_BLOOM_PHASE.
+void AuroraSetBloomPhase(u32 phase);
 
 /**
  * Sets the actual render viewport in native framebuffer coordinates.

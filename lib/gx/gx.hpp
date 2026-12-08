@@ -591,6 +591,18 @@ namespace shadow_fade {
 inline float gStrength = 1.f;
 } // namespace shadow_fade
 
+// Bloom (doc 57): the runtime marks the game's bloom passes (EGG::DrawPathBloom::DrawImpl) with
+// GX_AURORA_BLOOM_PHASE (bloom.cpp).
+namespace bloom {
+constexpr u32 PhaseNone = 0xFFu;
+constexpr u32 PhaseTraceBit = 0x100u; // testing only: log the draws and copies of this pass
+inline u32 gPhase = PhaseNone;
+void set_phase(u32 phase) noexcept;
+void trace_draw(u32 prim, u32 vtxCount) noexcept;
+void trace_copy(const void* dest, bool clear) noexcept;
+inline bool tracing() noexcept { return (gPhase & PhaseTraceBit) != 0; }
+} // namespace bloom
+
 void set_per_pixel_lighting(bool enabled) noexcept;
 
 struct GXBindGroups {
