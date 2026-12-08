@@ -144,6 +144,11 @@ extern "C" {
  * alpha each volume pass adds to the EFB is scaled by it. 1 = the game's own value.
  */
 #define GX_AURORA_SHADOW_STRENGTH 0x0061
+/**
+ * The world's up direction in view space (3 x f32) for the shadow wall fade (doc 55). Sent by the runtime
+ * before GX_AURORA_SHADOW_VOLUMES.
+ */
+#define GX_AURORA_SHADOW_VIEW_UP 0x0062
 
 #define GX2_SET_POLYGON_OFFSET 0x1000
 
@@ -216,6 +221,8 @@ void AuroraSetDrawsBlocking(bool blocking);
 void AuroraMarkShadowVolumes();
 // Sets the strength of the shadow volumes drawn next; see GX_AURORA_SHADOW_STRENGTH.
 void AuroraSetShadowStrength(f32 strength);
+// Sets the view-space up direction for the shadow wall fade; see GX_AURORA_SHADOW_VIEW_UP.
+void AuroraSetShadowViewUp(f32 x, f32 y, f32 z);
 
 /**
  * Sets the actual render viewport in native framebuffer coordinates.

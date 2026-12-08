@@ -982,7 +982,8 @@ RenderTargetLayout get_render_target_layout() noexcept {
   return g_recorder.cachedLayout;
 }
 
-bool push_custom_draw(DrawTypeId type, const void* payload, size_t payloadSize) {
+namespace {
+bool push_custom_draw_impl(DrawTypeId type, const void* payload, size_t payloadSize, bool drain) {
   if (type == InvalidDrawType) {
     Log.warn("push_custom_draw: invalid draw type");
     return false;
@@ -1000,7 +1001,9 @@ bool push_custom_draw(DrawTypeId type, const void* payload, size_t payloadSize) 
     return false;
   }
 
-  gx::fifo::drain();
+  if (drain) {
+    gx::fifo::drain();
+  }
 
   if (!g_recorder.active() || g_recorder.currentRenderPass == UINT32_MAX) {
     Log.warn("push_custom_draw: called outside an active render pass");
@@ -1016,6 +1019,16 @@ bool push_custom_draw(DrawTypeId type, const void* payload, size_t payloadSize) 
   push_command(CommandType::CustomDraw, Command::Data{.customDraw = draw});
   ++g_recorder.drawCallCount;
   return true;
+}
+} // namespace
+
+bool push_custom_draw(DrawTypeId type, const void* payload, size_t payloadSize) {
+  return push_custom_draw_impl(type, payload, payloadSize, true);
+}
+
+// From the FIFO processor itself (aurora-internal draws in command order): no drain.
+bool push_custom_draw_from_fifo(DrawTypeId type, const void* payload, size_t payloadSize) {
+  return push_custom_draw_impl(type, payload, payloadSize, false);
 }
 
 void begin_offscreen(uint32_t width, uint32_t height) {

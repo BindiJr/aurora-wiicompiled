@@ -88,16 +88,19 @@ fn sample_efb(uv: vec2f) -> vec4f {
 }
 
 // The shadow mask (doc 55): a 17-tap disc blur of radius ubuf.blur.x source texels, kept inside the
-// copied rectangle so another screen's pixels never bleed in. Without a radius, the plain sample.
+// copied rectangle so another screen's pixels never bleed in. Inward only: a pixel outside every shadow
+// stays unshadowed, so nothing next to a shadow (a kart's lower edge) gets darker. Without a radius, the
+// plain sample.
 fn sample_mask(uv: vec2f) -> vec4f {
-    if (ubuf.blur.x <= 0.0) {
-        return sample_efb(uv);
+    let center = sample_efb(uv);
+    if (ubuf.blur.x <= 0.0 || center.a <= 0.0) {
+        return center;
     }
     let texel = vec2f(1.0, 1.0) / vec2f(textureDimensions(src));
     let lo = ubuf.offset + texel * 0.5;
     let hi = ubuf.offset + ubuf.scale - texel * 0.5;
     let r = texel * ubuf.blur.x;
-    var acc = sample_efb(uv) * 4.0;
+    var acc = center * 4.0;
     var weight = 4.0;
     for (var i = 0; i < 8; i = i + 1) {
         let angle = f32(i) * 0.7853982 + 0.3926991 * f32(i & 1);

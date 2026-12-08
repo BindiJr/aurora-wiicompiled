@@ -536,6 +536,7 @@ void set_per_pixel_lighting(bool enabled) noexcept { sPerPixelLighting.store(ena
 namespace shadow_soft {
 namespace {
 std::atomic<float> sRadius = 0.f;
+std::atomic<bool> sWallFade = false;
 } // namespace
 float radius() noexcept {
   static const float sEnv = [] {
@@ -545,6 +546,8 @@ float radius() noexcept {
   return sEnv > 0.f ? sEnv : sRadius.load(std::memory_order_relaxed);
 }
 void set_radius(float wiiPixels) noexcept { sRadius.store(std::max(wiiPixels, 0.f), std::memory_order_relaxed); }
+bool wall_fade() noexcept { return sWallFade.load(std::memory_order_relaxed); }
+void set_wall_fade(bool enabled) noexcept { sWallFade.store(enabled, std::memory_order_relaxed); }
 } // namespace shadow_soft
 
 void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept {

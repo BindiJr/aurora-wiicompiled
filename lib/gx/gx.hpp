@@ -569,13 +569,21 @@ struct PipelineOptions;
 
 bool per_pixel_lighting() noexcept;
 
-// Soft shadow edges (doc 55): set by GX_AURORA_SHADOW_VOLUMES; the next DSTALPHA draw (the game's shadow
-// tint) first gets the screen's EFB alpha blurred (shadow_soft.cpp).
+// Soft shadow edges and wall fade (doc 55): at GX_AURORA_SHADOW_VOLUMES (after the game's last shadow
+// volumes, just before its DSTALPHA shadow tint) the screen's EFB alpha is blurred and faded on walls
+// (shadow_soft.cpp).
 namespace shadow_soft {
-inline bool gMaskPending = false;
 float radius() noexcept; // Wii pixels, 0 = off
 void set_radius(float wiiPixels) noexcept;
 void before_tint() noexcept;
+bool wall_fade() noexcept;
+void set_wall_fade(bool enabled) noexcept;
+// Scene state at the shadow marker, for the wall fade (shadow_soft.cpp): GX projection p0-p5, the mapped
+// viewport, and the world's up direction in view space (GX_AURORA_SHADOW_VIEW_UP, from the runtime).
+inline std::array<float, 6> gProj{};
+inline bool gProjPerspective = false;
+inline gfx::Viewport gViewport{};
+inline std::array<float, 3> gUp{0.f, 1.f, 0.f};
 } // namespace shadow_soft
 
 // Shadow fade (doc 55): scales the alpha the next shadow-volume passes add (TEV register alpha).
@@ -583,29 +591,6 @@ namespace shadow_fade {
 inline float gStrength = 1.f;
 } // namespace shadow_fade
 
-// AURORA_SHADOW_PROBE=1 (diagnostic, temporary): logs EFB texture copies and the GX state of the draws
-// after an A8/R8 copy (the game's shadow mask), to see how the mask becomes the shadow tint.
-namespace shadow_probe {
-inline int gDraws = 0;
-inline int gCopies = 0;
-inline int gMarkers = 0;
-inline int gMarkerCalls = 0;
-inline int gArmCopies = 0;
-inline constexpr int kMarkers = 4;
-inline std::array<std::string, 8> gCopyRecent;
-inline size_t gCopyNext = 0;
-// The last draws' state lines (written only while the probe is on), dumped at each mask copy.
-inline std::array<std::string, 12> gRecent;
-inline size_t gRecentNext = 0;
-inline constexpr Module Log{"aurora::gx::shadow_probe"};
-inline bool enabled() noexcept {
-  static const bool sOn = [] {
-    const char* v = std::getenv("AURORA_SHADOW_PROBE");
-    return v != nullptr && v[0] == '1';
-  }();
-  return sOn;
-}
-} // namespace shadow_probe
 void set_per_pixel_lighting(bool enabled) noexcept;
 
 struct GXBindGroups {

@@ -80,6 +80,13 @@ void AuroraSetDrawsBlocking(bool blocking) {
 
 void AuroraMarkShadowVolumes() { GX_WRITE_AURORA(GX_AURORA_SHADOW_VOLUMES); }
 
+void AuroraSetShadowViewUp(f32 x, f32 y, f32 z) {
+  GX_WRITE_AURORA(GX_AURORA_SHADOW_VIEW_UP);
+  GX_WRITE_F32(x);
+  GX_WRITE_F32(y);
+  GX_WRITE_F32(z);
+}
+
 void AuroraSetShadowStrength(f32 strength) {
   GX_WRITE_AURORA(GX_AURORA_SHADOW_STRENGTH);
   GX_WRITE_F32(strength);

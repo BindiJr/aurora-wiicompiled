@@ -65,6 +65,7 @@ struct ColorPassDescriptor {
 };
 
 bool push_encoder_task_from_fifo(EncoderTaskId type, const void* payload, size_t payloadSize);
+bool push_custom_draw_from_fifo(DrawTypeId type, const void* payload, size_t payloadSize);
 bool queue_draw_sync(uint16_t token, void (*callback)(uint16_t));
 
 void finish();

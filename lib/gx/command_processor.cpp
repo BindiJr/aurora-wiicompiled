@@ -14,6 +14,7 @@
 #include "shader_info.hpp"
 #include "texture.hpp"
 
+#include <bit>
 #include <tracy/Tracy.hpp>
 #include <cstdlib>
 #include <cstring>
@@ -960,57 +961,6 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     }
   }
 
-  if (shadow_soft::gMaskPending && cache.config.blendFacSrc == GX_BL_DSTALPHA &&
-      cache.config.blendFacDst == GX_BL_INVDSTALPHA) {
-    shadow_soft::gMaskPending = false;
-    shadow_soft::before_tint();
-  }
-  if (shadow_probe::enabled() && shadow_probe::gMarkers > 0 && shadow_probe::gMarkers <= shadow_probe::kMarkers) {
-    const bool after = shadow_probe::gDraws > 0;
-    if (after) {
-      --shadow_probe::gDraws;
-    }
-    const auto& c = cache.config;
-    const auto& sc = c.shaderConfig;
-    std::string line = fmt::format(
-        "[shadow probe] draw prim {} vtx {} blend {} src {} dst {} op {} dstAlpha {:x} colorUpd {} alphaUpd {} "
-        "z {} upd {} func {} | acmp {} {} op {} {} {} | stages {}",
-        static_cast<int>(prim), vtxCount, static_cast<int>(c.blendMode), static_cast<int>(c.blendFacSrc),
-        static_cast<int>(c.blendFacDst), static_cast<int>(c.blendOp), c.dstAlpha, c.colorUpdate, c.alphaUpdate,
-        c.depthCompare, c.depthUpdate, static_cast<int>(c.depthFunc), static_cast<int>(sc.alphaCompare.comp0),
-        sc.alphaCompare.ref0, static_cast<int>(sc.alphaCompare.op), static_cast<int>(sc.alphaCompare.comp1),
-        sc.alphaCompare.ref1, sc.tevStageCount);
-    for (u32 i = 0; i < sc.tevStageCount && i < 4; ++i) {
-      const auto& st = sc.tevStages[i];
-      line += fmt::format(" [{}: c {} {} {} {} a {} {} {} {} map {} ch {} k {} {}]", i, static_cast<int>(st.colorPass.a),
-                          static_cast<int>(st.colorPass.b), static_cast<int>(st.colorPass.c),
-                          static_cast<int>(st.colorPass.d), static_cast<int>(st.alphaPass.a),
-                          static_cast<int>(st.alphaPass.b), static_cast<int>(st.alphaPass.c),
-                          static_cast<int>(st.alphaPass.d), static_cast<int>(st.texMapId),
-                          static_cast<int>(st.channelId), static_cast<int>(st.kcSel), static_cast<int>(st.kaSel));
-    }
-    for (u32 m = 0; m < 2; ++m) {
-      const auto& t = g_gxState.loadedTextures[m];
-      line += fmt::format(" tex{} {} fmt {:x} {}x{}", m, t.data, t.format(), t.width(), t.height());
-    }
-    for (u32 k = 0; k < 4; ++k) {
-      line += fmt::format(" kc{} {:.3f} {:.3f} {:.3f} {:.3f}", k, g_gxState.kcolors[k][0], g_gxState.kcolors[k][1],
-                          g_gxState.kcolors[k][2], g_gxState.kcolors[k][3]);
-    }
-    line += fmt::format(" mat0 {:.3f} {:.3f} {:.3f} {:.3f}", g_gxState.colorChannelState[0].matColor[0],
-                        g_gxState.colorChannelState[0].matColor[1], g_gxState.colorChannelState[0].matColor[2],
-                        g_gxState.colorChannelState[0].matColor[3]);
-    if (after) {
-      const int idx = 5000 - shadow_probe::gDraws;
-      const bool dstA = c.blendFacSrc == GX_BL_DSTALPHA || c.blendFacSrc == GX_BL_INVDSTALPHA ||
-                        c.blendFacDst == GX_BL_DSTALPHA || c.blendFacDst == GX_BL_INVDSTALPHA;
-      if (idx <= 40 || dstA) {
-        shadow_probe::Log.info("  draw after #{}{}: {}", idx, dstA ? " DSTALPHA" : "", line);
-      }
-    } else {
-      shadow_probe::gRecent[shadow_probe::gRecentNext++ % shadow_probe::gRecent.size()] = std::move(line);
-    }
-  }
   const bool bindGroupsValid =
       (state.dirty & DirtyTextures) == 0 && cache.bindGeneration == texture::current_bind_generation();
   if (!bindGroupsValid) {
@@ -1391,28 +1341,16 @@ void handle_aurora(ByteReader& reader) noexcept {
       g_gxState.dirty |= DirtyPipeline;
     }
   } else if (subCmd == GX_AURORA_SHADOW_VOLUMES) {
-    shadow_soft::gMaskPending = true;
-    if (shadow_probe::enabled() && shadow_probe::gMarkers <= shadow_probe::kMarkers) {
-      // Skip the first frames of the race; log a few markers well into it.
-      if (++shadow_probe::gMarkerCalls > 3000 && shadow_probe::gMarkers < shadow_probe::kMarkers) {
-        ++shadow_probe::gMarkers;
-        shadow_probe::Log.info("marker {} (volumes drawn); copies before it:", shadow_probe::gMarkers);
-        for (size_t k = 0; k < shadow_probe::gCopyRecent.size(); ++k) {
-          const auto& l = shadow_probe::gCopyRecent[(shadow_probe::gCopyNext + k) % shadow_probe::gCopyRecent.size()];
-          if (!l.empty()) {
-            shadow_probe::Log.info("  {}", l);
-          }
-        }
-        for (size_t k = 0; k < shadow_probe::gRecent.size(); ++k) {
-          const auto& l = shadow_probe::gRecent[(shadow_probe::gRecentNext + k) % shadow_probe::gRecent.size()];
-          if (!l.empty()) {
-            shadow_probe::Log.info("  volume draw: {}", l);
-          }
-        }
-        shadow_probe::gRecent.fill({});
-        shadow_probe::gDraws = 5000;
-      }
+    for (int i = 0; i < 6; ++i) {
+      shadow_soft::gProj[i] = std::bit_cast<f32>(g_gxState.xfRegCache[0x20 + i]);
     }
+    shadow_soft::gProjPerspective = g_gxState.projType == GX_PERSPECTIVE;
+    shadow_soft::gViewport = mapped_render_viewport();
+    shadow_soft::before_tint();
+  } else if (subCmd == GX_AURORA_SHADOW_VIEW_UP) {
+    shadow_soft::gUp[0] = reader.read<f32>();
+    shadow_soft::gUp[1] = reader.read<f32>();
+    shadow_soft::gUp[2] = reader.read<f32>();
   } else if (subCmd == GX_AURORA_SHADOW_STRENGTH) {
     const f32 strength = reader.read<f32>();
     if (strength != shadow_fade::gStrength) {

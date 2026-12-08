@@ -123,6 +123,8 @@ void aurora_set_per_pixel_lighting(bool enabled);
 // Softer shadow edges (doc 55): the game's shadow mask copy is blurred by this radius in Wii pixels
 // (scaled with the internal resolution); 0 = off. AURORA_SHADOW_SOFT=<radius> too.
 void aurora_set_shadow_soft_edges(float wiiPixels);
+// Shadows fade where they fall on steep surfaces (walls), rebuilt from the depth (doc 55).
+void aurora_set_shadow_wall_fade(bool enabled);
 // Whether the runtime should mark the game's shadow volumes (AuroraMarkShadowVolumes): any shadow setting on.
 bool aurora_shadow_markers_wanted();
 // Total draws dropped so far because their pipeline was still compiling.
