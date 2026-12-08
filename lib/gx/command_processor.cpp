@@ -217,13 +217,19 @@ int index_once_mode() noexcept {
 //   check  every run is processed as usual; a run that would have been reused is compared with the
 //          remembered one (counts, the vertex bytes, the index bytes) and mismatches are logged and counted
 // Not cached (the usual path runs): lines and points, runs with a partial trailing primitive, runs over
-// 65535 vertices, a run whose first primitive would merge into the draw before it, culled-all state, and
-// everything while frame interpolation is recording.
+// 65535 vertices, a run whose first primitive would merge into the draw before it, and culled-all state.
+// Frame interpolation: the draw is recorded from the run's first primitive exactly as the usual path does
+// (its vertices give the draw's identity and matrix usage), and the matrix slots the merged primitives add
+// are remembered with the entry and applied in one step.
 struct GeometryEntry {
   gfx::Range vertRange{};
   gfx::Range idxRange{};
   u32 vtxCount = 0;
   u32 indexCount = 0;
+  // Frame interpolation: the position-matrix slots the primitives after the first one read (per-vertex
+  // matrix indices), computed when first needed.
+  bool hasMergedMask = false;
+  uint16_t mergedMask = 0;
   ByteBuffer vertexBytes; // check mode only
   ByteBuffer indexBytes;  // check mode only
 };
@@ -242,7 +248,7 @@ struct GeometryCache {
   // statistics, per log window
   uint64_t frames = 0, runs = 0, hits = 0, stored = 0, notOneDraw = 0, wouldMerge = 0, skippedOther = 0;
   uint64_t prims = 0, hitPrims = 0, runBytes = 0, hitBytes = 0, hashedBytes = 0, hashTicks = 0;
-  uint64_t checks = 0, mismatches = 0;
+  uint64_t checks = 0, mismatches = 0, interpFrames = 0, interpHits = 0;
   size_t peakEntries = 0;
 };
 GeometryCache sGeometry;
@@ -1480,7 +1486,7 @@ static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept {
     return prim == GX_QUADS || prim == GX_TRIANGLES || prim == GX_TRIANGLESTRIP || prim == GX_TRIANGLEFAN;
   };
   const GXPrimitive firstPrim = primOf(cmd);
-  if (!cacheable(firstPrim) || frame_interpolation_active() || g_gxState.cullMode == GX_CULL_ALL) {
+  if (!cacheable(firstPrim) || g_gxState.cullMode == GX_CULL_ALL) {
     ++geo.skippedOther;
     return false;
   }
@@ -1540,21 +1546,51 @@ static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept {
     geo.peakEntries = std::max(geo.peakEntries, geo.entries.size());
     geo.entries.clear();
     ++geo.frames;
+    if (frame_interpolation_active()) {
+      ++geo.interpFrames;
+    }
     if (geo.frames % 600 == 0) {
       const double f = 600.0;
       Log.info("geometry reuse: per frame: {:.0f} runs ({:.0f} primitives, {:.0f} bytes), {:.0f} reused ({:.0f} "
                "primitives, {:.0f} bytes), {:.0f} remembered, {:.0f} not one draw, {:.0f} would merge, {:.0f} other; "
-               "{:.0f} bytes hashed in {:.3f} ms ({:.0f} ticks a run); most entries in a frame {}; check: {} compared, {} mismatches",
+               "{:.0f} bytes hashed in {:.3f} ms ({:.0f} ticks a run); most entries in a frame {}; check: {} compared, {} mismatches; "
+               "interpolation recording in {} of these frames, {} reused draws with it",
                geo.runs / f, geo.prims / f, geo.runBytes / f, geo.hits / f, geo.hitPrims / f, geo.hitBytes / f, geo.stored / f,
                geo.notOneDraw / f, geo.wouldMerge / f, geo.skippedOther / f, geo.hashedBytes / f,
-               0.0, geo.runs != 0 ? double(geo.hashTicks) / double(geo.runs) : 0.0, geo.peakEntries, geo.checks, geo.mismatches);
+               0.0, geo.runs != 0 ? double(geo.hashTicks) / double(geo.runs) : 0.0, geo.peakEntries, geo.checks, geo.mismatches,
+               geo.interpFrames, geo.interpHits);
+      geo.interpFrames = geo.interpHits = 0;
       geo.runs = geo.hits = geo.stored = geo.notOneDraw = geo.wouldMerge = geo.skippedOther = 0;
       geo.prims = geo.hitPrims = geo.runBytes = geo.hitBytes = geo.hashedBytes = geo.hashTicks = 0;
     }
   }
 
   const uint64_t hashStart = rprof::ticks();
-  const XXH128_hash_t digest = XXH3_128bits_withSeed(base, pos, (uint64_t(vtxSize) << 8) | uint64_t(fmt));
+  // The per-vertex matrix index is the first byte of a vertex only when that attribute is direct: part of what
+  // the bytes mean, so part of the key.
+  const bool directPnMtx = g_gxState.vtxDesc[GX_VA_PNMTXIDX] == GX_DIRECT;
+  const XXH128_hash_t digest =
+      XXH3_128bits_withSeed(base, pos, (uint64_t(directPnMtx) << 40) | (uint64_t(vtxSize) << 8) | uint64_t(fmt));
+  // The matrix slots the primitives after the first read (pn_mtx_usage's mask, for the merged primitives).
+  const auto mergedMaskOf = [&]() -> uint16_t {
+    if (!directPnMtx) {
+      return static_cast<uint16_t>(1u << std::min<uint32_t>(g_gxState.currentPnMtx, MaxPnMtx - 1));
+    }
+    uint16_t mask = 0;
+    size_t at = 3 + size_t(firstCount) * vtxSize;
+    while (at < pos) {
+      const u16 count = static_cast<u16>((u16(base[at + 1]) << 8) | base[at + 2]);
+      const u8* vertices = base + at + 3;
+      for (u16 vertex = 0; vertex < count; ++vertex) {
+        const uint8_t row = vertices[size_t(vertex) * vtxSize] & 0x3fu;
+        if (const uint32_t index = row / 3u; index < MaxPnMtx) {
+          mask |= static_cast<uint16_t>(1u << index);
+        }
+      }
+      at += 3 + size_t(count) * vtxSize;
+    }
+    return mask;
+  };
   geo.hashTicks += rprof::ticks() - hashStart;
   geo.hashedBytes += pos;
   const GeometryKey key{digest.low64, digest.high64};
@@ -1565,10 +1601,30 @@ static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept {
   const auto found = geo.entries.find(key);
   if (found != geo.entries.end() && mode == 1) {
     // Reuse: one draw over the ranges staged for the first copy of these bytes.
-    const GeometryEntry& entry = found->second;
+    GeometryEntry& entry = found->second;
     flush_pending_indices();
-    push_gx_draw(firstPrim, fmt, static_cast<u16>(entry.vtxCount), base + 3, entry.vertRange, entry.idxRange,
-                 entry.indexCount);
+    // Recorded as the usual path records the run's first primitive (count, vertices and a range of its
+    // size: frame interpolation takes the draw's identity and matrix usage from them), then widened to the
+    // whole run as the merges would have.
+    const uint64_t pushesBefore = geo.drawPushes;
+    push_gx_draw(firstPrim, fmt, firstCount, base + 3, gfx::Range{entry.vertRange.offset, firstCount * vtxSize},
+                 entry.idxRange, entry.indexCount);
+    if (auto* draw = gfx::get_last_draw_command<DrawData>(); draw != nullptr && geo.drawPushes == pushesBefore + 1) {
+      draw->vertRange = entry.vertRange;
+      draw->vtxCount = entry.vtxCount;
+    }
+    if (prims > 1 && sDrawCache.interpRecorded && frame_interpolation_active()) {
+      if (!directPnMtx) {
+        extend_interpolation_draw(mergedMaskOf());
+      } else {
+        if (!entry.hasMergedMask) {
+          entry.mergedMask = mergedMaskOf();
+          entry.hasMergedMask = true;
+        }
+        extend_interpolation_draw(entry.mergedMask);
+      }
+      ++geo.interpHits;
+    }
     geo.noMerge = true;
     reader.skip(pos - 1);
     ++geo.hits;
@@ -1606,7 +1662,11 @@ static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept {
       sVertexBytes.append(base + at + 3, bytes);
       at += 3 + bytes;
     }
+    if (frame_interpolation_active()) {
+      ++geo.interpHits;
+    }
     const bool same = entry.vtxCount == draw->vtxCount && entry.indexCount == draw->indexCount &&
+                      (!entry.hasMergedMask || !directPnMtx || entry.mergedMask == mergedMaskOf()) &&
                       entry.vertRange.size == draw->vertRange.size && entry.idxRange.size == draw->idxRange.size &&
                       entry.vertexBytes.size() == sVertexBytes.size() &&
                       std::memcmp(entry.vertexBytes.data(), sVertexBytes.data(), sVertexBytes.size()) == 0 &&
@@ -1626,6 +1686,10 @@ static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept {
   entry.idxRange = draw->idxRange;
   entry.vtxCount = draw->vtxCount;
   entry.indexCount = draw->indexCount;
+  if (mode == 2 && directPnMtx) {
+    entry.mergedMask = mergedMaskOf();
+    entry.hasMergedMask = true;
+  }
   if (mode == 2) {
     for (size_t at = 0; at < pos;) {
       const size_t bytes = size_t((u16(base[at + 1]) << 8) | base[at + 2]) * vtxSize;
