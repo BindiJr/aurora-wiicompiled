@@ -21,8 +21,17 @@ static_assert(UniformStagingOffset + MaxUniformBufferSize <= 268435456, "staging
 
 // The uniform range's current size; it only changes between frames, with the render worker idle.
 uint64_t uniform_buffer_size() noexcept;
-// Asks for a uniform range of at least `bytes` from the next frame on (one step more, up to the cap).
+// Asks for a uniform range of at least `bytes` from the next frame on (one step more, up to the cap): the safety
+// net for a frame that ran short.
 void request_uniform_growth(uint64_t bytes) noexcept;
+// The number of screens the next frames draw (a race's split screen, set while it loads); the uniform range is
+// sized for it and the interpolation rate before the next frame begins.
+void set_expected_views(uint32_t views) noexcept;
+// Sizes the uniform range for the expected screens and the configured interpolation rate (also called when
+// that rate changes).
+void presize_uniform_range() noexcept;
+// A frame staged interpolation copies (starts the race frame-time watch, if armed).
+void note_frame_interpolated() noexcept;
 
 const wgpu::Buffer& staging_buffer(size_t slot);
 

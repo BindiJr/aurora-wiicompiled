@@ -658,10 +658,14 @@ RecordedFrame end_recording() {
   frame.stats.lastTextureUploadSize = frame.textureUpload.size();
   g_lastOwnUniformBytes = frame.uniforms.size() - frame.interpolationUniformBytes;
   log_staging_peaks(frame);
-  // Grow the uniform range (from the next frame) when copies were dropped or a frame used over 3/4 of it (B15).
+  // Safety net (B15): the range is sized for the race while it loads (presize_uniform_range); grow it from the next
+  // frame on only when copies were dropped anyway or a frame used over 7/8 of it.
   if (!frame.uniforms.owned() &&
-      (frame.interpolationUniformsDropped || frame.uniforms.size() > frame.uniforms.capacity() / 4 * 3)) {
-    request_uniform_growth(frame.uniforms.size() / 3 * 4);
+      (frame.interpolationUniformsDropped || frame.uniforms.size() > frame.uniforms.capacity() / 8 * 7)) {
+    request_uniform_growth(frame.uniforms.size() / 7 * 8);
+  }
+  if (frame.interpolationUniformBytes != 0) {
+    note_frame_interpolated();
   }
 
   for (auto& array : gx::g_gxState.arrays) {

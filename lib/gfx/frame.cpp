@@ -74,6 +74,22 @@ std::array<std::atomic<BufferMapState>, StagingBufferCount> g_mappingStates;
 // the render worker reads the size only for MapAsync, never while the size changes (it is idle then).
 std::atomic<uint64_t> g_uniformBufferSize{UniformBufferSize};
 std::atomic<uint64_t> g_uniformGrowTarget{0};
+// Whether the pending resize comes from presize_uniform_range (screens x slots, set while a race loads) or from a
+// frame that ran short (the safety net); only for the log line.
+std::atomic<bool> g_uniformResizeIsPresize{false};
+std::atomic<uint32_t> g_expectedViews{1};
+
+// Race frame-time watch (B15 check): armed when a race's screen count arrives, started by the first frame that
+// stages interpolation copies, it logs the game-thread frame intervals of the next 600 frames (10 s at 60).
+std::atomic<bool> g_frameWatchArmed{false};
+int g_frameWatchFrames = -1;
+uint32_t g_frameWatchStartFrame = 0;
+double g_frameWatchMaxMs = 0.0;
+uint32_t g_frameWatchMaxFrame = 0;
+uint32_t g_frameWatchOver20 = 0;
+uint32_t g_frameWatchResizes = 0;
+std::string g_frameWatchList;
+std::chrono::steady_clock::time_point g_lastBeginFrame{};
 
 uint64_t staging_buffer_size() noexcept {
   return UniformStagingOffset + g_uniformBufferSize.load(std::memory_order_acquire);
@@ -330,8 +346,12 @@ void create_uniform_bind_group() {
 void grow_uniform_buffers() {
   const uint64_t from = g_uniformBufferSize.load(std::memory_order_acquire);
   const uint64_t to = g_uniformGrowTarget.exchange(0, std::memory_order_acq_rel);
-  if (to <= from) {
+  const bool presize = g_uniformResizeIsPresize.exchange(false, std::memory_order_acq_rel);
+  if (to == 0 || to == from) {
     return;
+  }
+  if (g_frameWatchFrames >= 0) {
+    ++g_frameWatchResizes;
   }
   const auto start = PresentClock::now();
   render_worker::synchronize();
@@ -372,10 +392,11 @@ void grow_uniform_buffers() {
   }
   const auto end = PresentClock::now();
   constexpr auto ms = [](auto d) { return std::chrono::duration<double, std::milli>{d}.count(); };
-  Log.info("uniform staging grown {} -> {} MiB before frame {}: stall {:.1f} ms (drain {:.1f}, make {:.1f}, map {:.1f}); "
+  Log.info("uniform staging {} {} -> {} MiB before frame {}: stall {:.1f} ms (drain {:.1f}, make {:.1f}, map {:.1f}); "
            "whole staging buffer {} MiB x {}",
-           from >> 20, to >> 20, g_frameIndex, ms(end - start), ms(drained - start), ms(made - drained),
-           ms(end - made), staging_buffer_size() >> 20, g_stagingBuffers.size());
+           presize ? "sized for the race" : "grown on demand", from >> 20, to >> 20, g_frameIndex, ms(end - start),
+           ms(drained - start), ms(made - drained), ms(end - made), staging_buffer_size() >> 20,
+           g_stagingBuffers.size());
 }
 } // namespace
 
@@ -397,6 +418,53 @@ void request_uniform_growth(uint64_t bytes) noexcept {
   target = std::min(target, MaxUniformBufferSize);
   uint64_t pending = g_uniformGrowTarget.load(std::memory_order_acquire);
   while (pending < target && !g_uniformGrowTarget.compare_exchange_weak(pending, target, std::memory_order_acq_rel)) {
+  }
+}
+
+// Uniform bytes a frame needs, from the peaks measured at 8 screens (doc 59, B15): ~4 MiB of the game's own
+// draws that do not depend on the screen count, 0.45 MiB a screen more, and 1.38 MiB a screen for each
+// interpolated slot (8 screens at 240: 7.2 own + 33.0 copies = 40.2 MiB peak). 30% margin, whole 8 MiB, never
+// below the 24 MiB start, so 1 player and play without interpolation keep 24 MiB.
+uint64_t expected_uniform_bytes(uint32_t views, uint32_t interpolationFps) noexcept {
+  const uint32_t slots =
+      interpolationFps >= 120 ? std::min<uint32_t>(interpolationFps / 60 - 1, gx::MaxInterpolatedFrames) : 0;
+  const double mib = (4.0 + 0.45 * views + 1.38 * views * slots) * 1.3;
+  constexpr uint64_t Granule = 8ull << 20;
+  const auto bytes = static_cast<uint64_t>(mib * 1024.0 * 1024.0);
+  const uint64_t rounded = (bytes + Granule - 1) / Granule * Granule;
+  return std::clamp(rounded, UniformBufferSize, MaxUniformBufferSize);
+}
+
+void presize_uniform_range() noexcept {
+  const uint32_t views = g_expectedViews.load(std::memory_order_acquire);
+  const uint32_t fps = gx::configured_frame_interpolation_fps();
+  const uint64_t target = expected_uniform_bytes(views, fps);
+  // Up or down: a race with fewer screens, or interpolation turned down, gives the memory back. The resize
+  // happens before the next frame begins, so for a race it falls inside the race's loading.
+  g_uniformResizeIsPresize.store(target != g_uniformBufferSize.load(std::memory_order_acquire),
+                                 std::memory_order_release);
+  g_uniformGrowTarget.store(target, std::memory_order_release);
+  if (fps != 0 && views > 1) {
+    g_frameWatchArmed.store(true, std::memory_order_release);
+  }
+  Log.info("uniform staging: {} screens, interpolation {} -> {} MiB ({} MiB now)", views, fps, target >> 20,
+           g_uniformBufferSize.load(std::memory_order_acquire) >> 20);
+}
+
+void set_expected_views(uint32_t views) noexcept {
+  g_expectedViews.store(std::max<uint32_t>(views, 1), std::memory_order_release);
+  presize_uniform_range();
+}
+
+void note_frame_interpolated() noexcept {
+  if (g_frameWatchArmed.exchange(false, std::memory_order_acq_rel)) {
+    g_frameWatchFrames = 0;
+    g_frameWatchStartFrame = g_frameIndex;
+    g_frameWatchMaxMs = 0.0;
+    g_frameWatchMaxFrame = 0;
+    g_frameWatchOver20 = 0;
+    g_frameWatchResizes = 0;
+    g_frameWatchList.clear();
   }
 }
 
@@ -813,6 +881,30 @@ std::optional<size_t> acquire_mapped_staging_buffer() {
 bool begin_frame() {
   ZoneScoped;
   // pace_frame_start();
+  {
+    const auto now = PresentClock::now();
+    if (g_frameWatchFrames >= 0 && g_lastBeginFrame.time_since_epoch().count() != 0) {
+      const double intervalMs = std::chrono::duration<double, std::milli>{now - g_lastBeginFrame}.count();
+      if (intervalMs > g_frameWatchMaxMs) {
+        g_frameWatchMaxMs = intervalMs;
+        g_frameWatchMaxFrame = g_frameIndex;
+      }
+      if (intervalMs > 20.0) {
+        ++g_frameWatchOver20;
+        if (g_frameWatchOver20 <= 8) {
+          g_frameWatchList += fmt::format(" {}:{:.1f}", g_frameIndex, intervalMs);
+        }
+      }
+      if (++g_frameWatchFrames >= 600) {
+        Log.info("race frame times, 600 frames from frame {}: longest {:.1f} ms (frame {}), {} over 20 ms{}{}; "
+                 "uniform resizes in the window: {}",
+                 g_frameWatchStartFrame, g_frameWatchMaxMs, g_frameWatchMaxFrame, g_frameWatchOver20,
+                 g_frameWatchOver20 != 0 ? ", first:" : "", g_frameWatchList, g_frameWatchResizes);
+        g_frameWatchFrames = -1;
+      }
+    }
+    g_lastBeginFrame = now;
+  }
   if (g_uniformGrowTarget.load(std::memory_order_acquire) != 0) {
     grow_uniform_buffers();
   }

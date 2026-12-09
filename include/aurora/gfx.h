@@ -102,6 +102,10 @@ void aurora_get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnost
 // Supported targets are 0 (off), 120, 180, 240, 300 and 360. Guest simulation and VI timing are unchanged.
 void aurora_set_frame_interpolation_fps(uint32_t targetFps);
 uint32_t aurora_get_frame_interpolation_fps();
+// The number of screens the game's next frames draw (a race's split screen). Call while the race loads: the
+// per-frame uniform staging is sized for it and the interpolation rate before the next frame begins, so the
+// race itself never stalls to grow it. 1 screen, or no interpolation, keeps the 24 MiB start.
+void aurora_set_view_count(uint32_t views);
 // The guest's frame rate: 60 (default) or 30. At 30, a target of 60 inserts one frame between
 // consecutive guest frames, 120 three. A target of 60 does nothing while the source is 60.
 void aurora_set_frame_interpolation_source_fps(uint32_t sourceFps);
