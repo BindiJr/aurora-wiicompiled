@@ -265,6 +265,15 @@ void report_display_present_wait(uint64_t waitNanos) noexcept {
 }
 
 bool display_shows_interpolation(uint64_t intervalNanos) noexcept {
+  // Test switch: headless checks that run while the monitor sleeps see a 60 Hz display, and
+  // interpolation would stop recording. AURORA_ASSUME_FAST_DISPLAY=1 keeps it recording.
+  static const bool assumeFast = [] {
+    const char* v = std::getenv("AURORA_ASSUME_FAST_DISPLAY");
+    return v != nullptr && v[0] == '1';
+  }();
+  if (assumeFast) {
+    return true;
+  }
   const uint64_t period = window::refresh_period_nanos();
   return period == 0 || intervalNanos == 0 || period * 20 < intervalNanos * 19;
 }
