@@ -658,6 +658,11 @@ RecordedFrame end_recording() {
   frame.stats.lastTextureUploadSize = frame.textureUpload.size();
   g_lastOwnUniformBytes = frame.uniforms.size() - frame.interpolationUniformBytes;
   log_staging_peaks(frame);
+  // Grow the uniform range (from the next frame) when copies were dropped or a frame used over 3/4 of it (B15).
+  if (!frame.uniforms.owned() &&
+      (frame.interpolationUniformsDropped || frame.uniforms.size() > frame.uniforms.capacity() / 4 * 3)) {
+    request_uniform_growth(frame.uniforms.size() / 3 * 4);
+  }
 
   for (auto& array : gx::g_gxState.arrays) {
     array.cachedRange = {};
@@ -1367,7 +1372,7 @@ bool uniform_space_available(size_t length, size_t count, size_t reserve) noexce
   if (!g_recorder.active()) {
     return false;
   }
-  const auto& frame = current_frame_packet();
+  auto& frame = current_frame_packet();
   const auto& uniforms = frame.uniforms;
   if (uniforms.owned()) {
     return true;
@@ -1378,7 +1383,11 @@ bool uniform_space_available(size_t length, size_t count, size_t reserve) noexce
   const size_t ownStillExpected = g_lastOwnUniformBytes > ownSoFar ? g_lastOwnUniformBytes - ownSoFar : 0;
   const size_t alignment = resources().limits.minUniformBufferOffsetAlignment;
   const size_t needed = count * AURORA_ALIGN(length, alignment) + alignment + reserve + ownStillExpected;
-  return uniforms.size() + needed <= uniforms.capacity();
+  if (uniforms.size() + needed <= uniforms.capacity()) {
+    return true;
+  }
+  frame.interpolationUniformsDropped = true;
+  return false;
 }
 
 Range push_storage(const uint8_t* data, size_t length) {

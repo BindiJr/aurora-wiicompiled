@@ -1730,11 +1730,12 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
   const bool copiesFit =
       wantCopies && gfx::uniform_space_available(uniformLayout.uniformSize, sampleCount, UniformReserve);
   if (wantCopies && !copiesFit) {
-    // Draws past this point present uninterpolated, and they are the frame's last screens: worth one line.
+    // Draws past this point present uninterpolated, and they are the frame's last screens; the uniform range
+    // grows before the next frame (gfx grow_uniform_buffers). Logged the first time only.
     static bool s_warnedFull = false;
     if (!s_warnedFull) {
       s_warnedFull = true;
-      Log.warn("interpolation: uniform staging full at {} slots; the rest of the frame draws uninterpolated",
+      Log.warn("interpolation: uniform staging full at {} slots; the rest of this frame draws uninterpolated",
                sampleCount);
     }
   }

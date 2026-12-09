@@ -21,6 +21,7 @@
 #include "../webgpu/gpu.hpp"
 #include "../webgpu/gpu_prof.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -41,6 +42,8 @@ using namespace detail;
 using webgpu::g_device;
 using webgpu::g_instance;
 using webgpu::g_queue;
+
+bool wait_for_staging_buffer(size_t slot);
 
 namespace {
 constexpr Module Log{"aurora::gfx"};
@@ -67,6 +70,14 @@ enum class BufferMapState {
 
 std::array<wgpu::Buffer, StagingBufferCount> g_stagingBuffers;
 std::array<std::atomic<BufferMapState>, StagingBufferCount> g_mappingStates;
+// Uniform range size now, and the size a frame asked for (B15). Written by the game thread between frames;
+// the render worker reads the size only for MapAsync, never while the size changes (it is idle then).
+std::atomic<uint64_t> g_uniformBufferSize{UniformBufferSize};
+std::atomic<uint64_t> g_uniformGrowTarget{0};
+
+uint64_t staging_buffer_size() noexcept {
+  return UniformStagingOffset + g_uniformBufferSize.load(std::memory_order_acquire);
+}
 uint32_t g_frameIndex = UINT32_MAX;
 
 std::array<FramePacket, FrameSlotCount> g_framePackets;
@@ -269,7 +280,7 @@ void map_staging_buffer(size_t slot, bool releaseSlotOnCompletion = false) {
   }
 
   g_stagingBuffers[slot].MapAsync(
-      wgpu::MapMode::Write, 0, StagingBufferSize, wgpu::CallbackMode::AllowSpontaneous,
+      wgpu::MapMode::Write, 0, staging_buffer_size(), wgpu::CallbackMode::AllowSpontaneous,
       [slot, releaseSlotOnCompletion](wgpu::MapAsyncStatus status, wgpu::StringView message) {
         if (status == wgpu::MapAsyncStatus::CallbackCancelled || status == wgpu::MapAsyncStatus::Aborted) {
           Log.warn("Buffer mapping {}: {}", magic_enum::enum_name(status), message);
@@ -292,11 +303,102 @@ void map_staging_buffer(size_t slot, bool releaseSlotOnCompletion = false) {
         notify_gpu_progress();
       });
 }
+void create_uniform_bind_group() {
+  const std::array entries{
+      wgpu::BindGroupEntry{
+          .binding = 0,
+          .buffer = g_resources.uniformBuffer,
+          .size = gx::MaxUniformSize,
+      },
+  };
+
+  const wgpu::BindGroupDescriptor bindGroupDescriptor{
+      .label = "Uniform bind group",
+      .layout = g_resources.uniformBindGroupLayout,
+      .entryCount = entries.size(),
+      .entries = entries.data(),
+  };
+
+  g_resources.uniformBindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+}
+
+// Grows the uniform range between frames (B15): every staging buffer and the GPU uniform buffer are made anew at
+// the larger size. Safe only with nothing in flight, so it first drains the render worker (every frame slot is
+// released at the end of its frame's work) and waits until each staging buffer is mapped again (all staging slots
+// free). Bind groups made from the old buffer elsewhere are cached by descriptor, so the new buffer gets new ones
+// and the old ones expire. One stall of a few milliseconds per step.
+void grow_uniform_buffers() {
+  const uint64_t from = g_uniformBufferSize.load(std::memory_order_acquire);
+  const uint64_t to = g_uniformGrowTarget.exchange(0, std::memory_order_acq_rel);
+  if (to <= from) {
+    return;
+  }
+  const auto start = PresentClock::now();
+  render_worker::synchronize();
+  for (size_t slot = 0; slot < g_stagingBuffers.size(); ++slot) {
+    while (g_mappingStates[slot].load(std::memory_order_acquire) == BufferMapState::Mapping) {
+      wait_for_gpu_progress(std::chrono::milliseconds{1});
+    }
+  }
+  render_worker::synchronize();
+  const auto drained = PresentClock::now();
+
+  g_uniformBufferSize.store(to, std::memory_order_release);
+  for (size_t slot = 0; slot < g_stagingBuffers.size(); ++slot) {
+    g_stagingBuffers[slot].Destroy();
+    const auto label = fmt::format("Staging Buffer {}", slot);
+    const wgpu::BufferDescriptor descriptor{
+        .label = label.c_str(),
+        .usage = wgpu::BufferUsage::MapWrite | wgpu::BufferUsage::CopySrc,
+        .size = staging_buffer_size(),
+    };
+    g_stagingBuffers[slot] = g_device.CreateBuffer(&descriptor);
+    g_mappingStates[slot].store(BufferMapState::Unmapped, std::memory_order_release);
+  }
+  g_resources.uniformBuffer.Destroy();
+  const wgpu::BufferDescriptor uniformDescriptor{
+      .label = "Shared Uniform Buffer",
+      .usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst,
+      .size = to,
+  };
+  g_resources.uniformBuffer = g_device.CreateBuffer(&uniformDescriptor);
+  create_uniform_bind_group();
+  for (size_t slot = 0; slot < g_stagingBuffers.size(); ++slot) {
+    map_staging_buffer(slot);
+  }
+  const auto made = PresentClock::now();
+  for (size_t slot = 0; slot < g_stagingBuffers.size(); ++slot) {
+    wait_for_staging_buffer(slot);
+  }
+  const auto end = PresentClock::now();
+  constexpr auto ms = [](auto d) { return std::chrono::duration<double, std::milli>{d}.count(); };
+  Log.info("uniform staging grown {} -> {} MiB before frame {}: stall {:.1f} ms (drain {:.1f}, make {:.1f}, map {:.1f}); "
+           "whole staging buffer {} MiB x {}",
+           from >> 20, to >> 20, g_frameIndex, ms(end - start), ms(drained - start), ms(made - drained),
+           ms(end - made), staging_buffer_size() >> 20, g_stagingBuffers.size());
+}
 } // namespace
 
 namespace detail {
 
 Resources& resources() noexcept { return g_resources; }
+
+uint64_t uniform_buffer_size() noexcept { return g_uniformBufferSize.load(std::memory_order_acquire); }
+
+void request_uniform_growth(uint64_t bytes) noexcept {
+  const uint64_t current = g_uniformBufferSize.load(std::memory_order_acquire);
+  if (current >= MaxUniformBufferSize) {
+    return;
+  }
+  uint64_t target = current + UniformBufferGrowStep;
+  while (target < bytes && target < MaxUniformBufferSize) {
+    target += UniformBufferGrowStep;
+  }
+  target = std::min(target, MaxUniformBufferSize);
+  uint64_t pending = g_uniformGrowTarget.load(std::memory_order_acquire);
+  while (pending < target && !g_uniformGrowTarget.compare_exchange_weak(pending, target, std::memory_order_acq_rel)) {
+  }
+}
 
 const wgpu::Buffer& staging_buffer(size_t slot) { return g_stagingBuffers[slot]; }
 
@@ -488,6 +590,8 @@ void initialize() {
     out = g_device.CreateBuffer(&descriptor);
   };
 
+  g_uniformBufferSize.store(UniformBufferSize, std::memory_order_release);
+  g_uniformGrowTarget.store(0, std::memory_order_release);
   createBuffer(g_resources.uniformBuffer, wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst, UniformBufferSize,
                "Shared Uniform Buffer");
   createBuffer(g_resources.vertexBuffer,
@@ -500,7 +604,7 @@ void initialize() {
 
   for (size_t i = 0; i < g_stagingBuffers.size(); ++i) {
     const auto label = fmt::format("Staging Buffer {}", i);
-    createBuffer(g_stagingBuffers[i], wgpu::BufferUsage::MapWrite | wgpu::BufferUsage::CopySrc, StagingBufferSize,
+    createBuffer(g_stagingBuffers[i], wgpu::BufferUsage::MapWrite | wgpu::BufferUsage::CopySrc, staging_buffer_size(),
                  label.c_str());
   }
 
@@ -583,22 +687,7 @@ void initialize() {
     };
 
     g_resources.uniformBindGroupLayout = g_device.CreateBindGroupLayout(&layoutDesc);
-    const std::array entries{
-        wgpu::BindGroupEntry{
-            .binding = 0,
-            .buffer = g_resources.uniformBuffer,
-            .size = gx::MaxUniformSize,
-        },
-    };
-
-    const wgpu::BindGroupDescriptor bindGroupDescriptor{
-        .label = "Uniform bind group",
-        .layout = g_resources.uniformBindGroupLayout,
-        .entryCount = entries.size(),
-        .entries = entries.data(),
-    };
-
-    g_resources.uniformBindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+    create_uniform_bind_group();
   }
 
   gx::initialize();
@@ -724,6 +813,9 @@ std::optional<size_t> acquire_mapped_staging_buffer() {
 bool begin_frame() {
   ZoneScoped;
   // pace_frame_start();
+  if (g_uniformGrowTarget.load(std::memory_order_acquire) != 0) {
+    grow_uniform_buffers();
+  }
   const size_t frameSlot = acquire_frame_slot();
   const auto stagingSlot = acquire_mapped_staging_buffer();
   if (!stagingSlot) {
@@ -747,14 +839,14 @@ bool begin_frame() {
     bufferOffset += size;
   };
 
+  // Same order as the staging offsets in encoding.cpp; uniforms last (UniformStagingOffset).
   mapBuffer(frame.verts, VertexBufferSize);
-  mapBuffer(frame.uniforms, UniformBufferSize);
   mapBuffer(frame.indices, IndexBufferSize);
   mapBuffer(frame.storage, StorageBufferSize);
-
   if constexpr (UseTextureBuffer) {
     mapBuffer(frame.textureUpload, TextureUploadSize);
   }
+  mapBuffer(frame.uniforms, uniform_buffer_size());
 
   begin_recording(frame, frameSlot);
   begin_pipeline_frame();
