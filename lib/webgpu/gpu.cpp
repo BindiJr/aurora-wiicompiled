@@ -24,6 +24,7 @@
 #include "../gx/gx.hpp"
 #include "../gfx/frame.hpp"
 #include "../gfx/recording.hpp"
+#include "../gfx/readback/gpu.hpp"
 #include "../gfx/render_worker.hpp"
 #include "../internal.hpp"
 #include "../window.hpp"
@@ -1372,6 +1373,47 @@ bool refresh_surface(bool recreate) {
 void resize_swapchain(uint32_t width, uint32_t height, uint32_t nativeWidth, uint32_t nativeHeight, bool force) {
   gfx::gpu_synchronize();
   resize_swapchain_internal(width, height, nativeWidth, nativeHeight, force);
+}
+
+// Live MSAA change (aurora_set_msaa): requested from any thread, applied at the next frame begin
+// (window::apply_pending_surface_changes) once the render worker is idle. The scene render targets
+// are recreated with the new sample count; the scene pipeline layout changes with them, so
+// gfx::begin_pipeline_frame queues the warm-up of every known pipeline for it.
+static std::atomic<uint32_t> g_pendingMsaaSamples{0};
+
+void request_msaa_samples(uint32_t samples) noexcept {
+  if (samples == 1 || samples == 2 || samples == 4 || samples == 8) {
+    g_pendingMsaaSamples.store(samples, std::memory_order_release);
+  }
+}
+
+uint32_t current_msaa_samples() noexcept {
+  const uint32_t pending = g_pendingMsaaSamples.load(std::memory_order_acquire);
+  return pending != 0 ? pending : g_graphicsConfig.msaaSamples;
+}
+
+void apply_pending_msaa() noexcept {
+  const uint32_t samples = g_pendingMsaaSamples.exchange(0, std::memory_order_acq_rel);
+  if (samples == 0 || !g_initialized || samples == g_graphicsConfig.msaaSamples) {
+    return;
+  }
+  gfx::gpu_synchronize();
+  const uint32_t previous = g_graphicsConfig.msaaSamples;
+  // GPU readback exists only without MSAA (readback::gpu::initialize).
+  gfx::readback::gpu::shutdown();
+  g_graphicsConfig.msaaSamples = samples;
+  g_config.msaa = samples;
+  // The normal buffer (shadows fading on walls) is single-sampled and only made without MSAA; the
+  // recorder asks for it again when it needs it.
+  g_normalBuffer = {};
+  g_graphicsConfig.normalBuffer = false;
+  if (g_frameBuffer.size.width != 0 && g_frameBuffer.size.height != 0) {
+    resize_swapchain_internal(g_frameBuffer.size.width, g_frameBuffer.size.height,
+                              g_graphicsConfig.surfaceConfiguration.width,
+                              g_graphicsConfig.surfaceConfiguration.height, true);
+  }
+  gfx::readback::gpu::initialize();
+  Log.info("MSAA changed live: {}x -> {}x", previous, samples);
 }
 } // namespace aurora::webgpu
 

@@ -365,6 +365,7 @@ void resize_swapchain() noexcept {
 
 void apply_pending_surface_changes() noexcept {
 #ifdef AURORA_ENABLE_GX
+  webgpu::apply_pending_msaa();
   std::optional<AuroraWindowSize> size;
   {
     std::lock_guard lock{g_pendingSurfaceMutex};

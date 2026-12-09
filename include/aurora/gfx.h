@@ -122,8 +122,14 @@ void aurora_set_small_copies_wait_for_pipelines(bool enabled);
 // for, like Dolphin's forced anisotropic filtering. AURORA_FORCE_ANISO=1 turns it on too.
 void aurora_set_force_texture_anisotropy(bool enabled);
 // Evaluates the game's lighting (same lights and colours) per pixel instead of per vertex on lit models.
-// Applies to materials as their pipelines are next built; set it at start. AURORA_PER_PIXEL_LIGHTING=1 too.
+// AURORA_PER_PIXEL_LIGHTING=1 too. A change during play applies from the next frame and re-queues the
+// pipeline warm-up (aurora_get_queued_pipeline_count), which the caller may wait for.
 void aurora_set_per_pixel_lighting(bool enabled);
+// MSAA samples of the game's frame buffer (1 = off, 2, 4, 8), changed during play: applied at the next
+// frame begin (render targets recreated, pipeline warm-up re-queued for the new sample count).
+void aurora_set_msaa(uint32_t samples);
+// The MSAA samples in use, or the pending ones after aurora_set_msaa.
+uint32_t aurora_get_msaa();
 // Softer shadow edges (doc 55): the game's shadow mask copy is blurred by this radius in Wii pixels
 // (scaled with the internal resolution); 0 = off. AURORA_SHADOW_SOFT=<radius> too.
 void aurora_set_shadow_soft_edges(float wiiPixels);

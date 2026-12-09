@@ -36,6 +36,9 @@ void shutdown_pipeline_cache();
 void begin_pipeline_frame();
 void end_pipeline_frame();
 void rebuild_pipeline_cache();
+// Any thread: queue the warm-up again at the next begin_pipeline_frame (a setting that changes the
+// pipeline configs the game's draws look up, like per-pixel lighting, changed).
+void request_pipeline_rewarm() noexcept;
 
 PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking = false);
 // The same call, also reporting whether it found the pipeline compiled. From then on a repeat with

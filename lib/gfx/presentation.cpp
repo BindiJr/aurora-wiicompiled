@@ -7,6 +7,7 @@
 #include "../gx/frame_interpolation.hpp"
 #include "../internal.hpp"
 #include "../window.hpp"
+#include "../webgpu/gpu.hpp"
 
 #include <aurora/aurora.h>
 #include <dolphin/gx/GXAurora.h>
@@ -419,6 +420,10 @@ void aurora_set_skip_unready_pipelines(bool enabled) {
 bool aurora_get_skip_unready_pipelines() { return g_skipUnreadyPipelines.load(std::memory_order_acquire); }
 
 uint32_t aurora_get_queued_pipeline_count() { return aurora_get_stats()->queuedPipelines; }
+
+void aurora_set_msaa(uint32_t samples) { aurora::webgpu::request_msaa_samples(samples); }
+
+uint32_t aurora_get_msaa() { return aurora::webgpu::current_msaa_samples(); }
 
 uint32_t aurora_get_skipped_draw_count() { return aurora::gfx::skipped_draw_count(); }
 

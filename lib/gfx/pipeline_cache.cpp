@@ -1214,6 +1214,43 @@ void rebuild_pipeline_cache() {
   }
 }
 
+// The warm-up can be thousands of pipelines after a change that invalidates them (MSAA, per-pixel
+// lighting, a driver update), and the game waits for it behind a "Preparing shaders" screen (doc 55),
+// at start-up or after a live settings change. Extra threads, all but two hardware threads besides the
+// regular workers, help build it and exit once it is done. AURORA_WARMUP_THREADS=<n> sets their number
+// (0 = none). Finished threads stay in g_pipelineThreads until shutdown joins them.
+static std::atomic<unsigned> g_runningWarmupThreads{0};
+
+static void start_warmup_threads(const char* when) {
+  if (!g_hasPipelineThread) {
+    return;
+  }
+  const unsigned hw = std::max(std::thread::hardware_concurrency(), 1u);
+  const unsigned regular = std::clamp(hw / 2, 1u, 4u);
+  unsigned extra = hw > 2 + regular ? hw - 2 - regular : 0u;
+  if (const char* v = std::getenv("AURORA_WARMUP_THREADS"); v != nullptr) {
+    extra = static_cast<unsigned>(std::strtoul(v, nullptr, 10));
+  }
+  size_t queued = 0;
+  {
+    std::lock_guard lock{g_pipelineMutex};
+    queued = g_backgroundPipelineQueue.size();
+  }
+  extra = std::min<unsigned>(extra, static_cast<unsigned>(queued / 32));
+  const unsigned running = g_runningWarmupThreads.load(std::memory_order_acquire);
+  extra = extra > running ? extra - running : 0u;
+  for (unsigned i = 0; i < extra; ++i) {
+    g_runningWarmupThreads.fetch_add(1, std::memory_order_acq_rel);
+    g_pipelineThreads.emplace_back([] {
+      pipeline_worker(true);
+      g_runningWarmupThreads.fetch_sub(1, std::memory_order_acq_rel);
+    });
+  }
+  if (queued != 0) {
+    Log.info("Pipeline warm-up ({}): {} pipelines queued, {} extra threads", when, queued, extra);
+  }
+}
+
 void initialize_pipeline_cache() {
   g_pipelineCacheBroken = false;
   g_pipelineCacheWriterStop = false;
@@ -1233,31 +1270,7 @@ void initialize_pipeline_cache() {
 
   const size_t loadedCount = load_pipeline_cache();
   rebuild_pipeline_cache();
-  // The start-up warm-up can be thousands of pipelines after a change that invalidates them (MSAA,
-  // per-pixel lighting, a driver update), and the game waits for it behind a "Preparing shaders" screen
-  // (doc 55). Extra threads, all but two hardware threads, help build it and exit once it is done.
-  // AURORA_WARMUP_THREADS=<n> sets their number (0 = none).
-  if (g_hasPipelineThread) {
-    const unsigned hw = std::max(std::thread::hardware_concurrency(), 1u);
-    unsigned extra = hw > 2 + static_cast<unsigned>(g_pipelineThreads.size())
-                         ? hw - 2 - static_cast<unsigned>(g_pipelineThreads.size())
-                         : 0u;
-    if (const char* v = std::getenv("AURORA_WARMUP_THREADS"); v != nullptr) {
-      extra = static_cast<unsigned>(std::strtoul(v, nullptr, 10));
-    }
-    size_t queued = 0;
-    {
-      std::lock_guard lock{g_pipelineMutex};
-      queued = g_backgroundPipelineQueue.size();
-    }
-    extra = std::min<unsigned>(extra, static_cast<unsigned>(queued / 32));
-    for (unsigned i = 0; i < extra; ++i) {
-      g_pipelineThreads.emplace_back(pipeline_worker, true);
-    }
-    if (queued != 0) {
-      Log.info("Pipeline warm-up: {} pipelines queued, {} extra start-up threads", queued, extra);
-    }
-  }
+  start_warmup_threads("start-up");
   if (!g_pipelineCacheBroken && loadedCount > 0) {
     g_gpuCachePrunePending = true;
   }
@@ -1303,12 +1316,22 @@ void shutdown_pipeline_cache() {
   createdPipelines = 0;
 }
 
+static std::atomic_bool g_rewarmRequested{false};
+
+void request_pipeline_rewarm() noexcept { g_rewarmRequested.store(true, std::memory_order_release); }
+
 void begin_pipeline_frame() {
   if (!g_hasPipelineThread) {
     g_pipelinesPerFrame = 0;
   }
-  if (g_pipelineLayoutKey != scene_render_target_layout().key) {
+  const bool rewarm = g_rewarmRequested.exchange(false, std::memory_order_acq_rel);
+  const bool layoutChanged = g_pipelineLayoutKey != scene_render_target_layout().key;
+  if (rewarm || layoutChanged) {
+    const bool first = !g_pipelineLayoutKey.has_value();
     rebuild_pipeline_cache();
+    if (!first) {
+      start_warmup_threads(rewarm ? "settings change" : "render target change");
+    }
   }
 }
 

@@ -81,6 +81,10 @@ Viewport calculate_present_viewport(uint32_t surface_width, uint32_t surface_hei
                                     uint32_t content_height) noexcept;
 Viewport calculate_present_viewport_for_aspect(uint32_t surface_width, uint32_t surface_height,
                                                float content_aspect) noexcept;
+// Live MSAA change: request from any thread; applied by apply_pending_msaa at a frame begin.
+void request_msaa_samples(uint32_t samples) noexcept;
+uint32_t current_msaa_samples() noexcept;
+void apply_pending_msaa() noexcept;
 // The render size resize_swapchain would use for width x height (the GPU size limit applied).
 render_size_limits::Size fit_render_size_to_budget(uint32_t width, uint32_t height) noexcept;
 const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& encoder, const Viewport& viewport,

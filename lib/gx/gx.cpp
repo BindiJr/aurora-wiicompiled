@@ -8,6 +8,7 @@
 #include "../window.hpp"
 #include "../gfx/resources.hpp"
 #include "../gfx/recording.hpp"
+#include "../gfx/pipeline_cache.hpp"
 #include "../gfx/resource_cache.hpp"
 #include "../gfx/texture.hpp"
 #include "gx_fmt.hpp"
@@ -531,7 +532,13 @@ bool per_pixel_lighting() noexcept {
   return sEnv || sPerPixelLighting.load(std::memory_order_relaxed);
 }
 
-void set_per_pixel_lighting(bool enabled) noexcept { sPerPixelLighting.store(enabled, std::memory_order_relaxed); }
+// A live change (settings menu) re-queues the warm-up of every known pipeline with the new setting,
+// so the game can wait for them behind the "Preparing shaders" box instead of materials blinking out.
+void set_per_pixel_lighting(bool enabled) noexcept {
+  if (sPerPixelLighting.exchange(enabled, std::memory_order_relaxed) != enabled) {
+    gfx::request_pipeline_rewarm();
+  }
+}
 
 void apply_per_pixel_lighting(ShaderConfig& config) noexcept {
   bool lit = false;
