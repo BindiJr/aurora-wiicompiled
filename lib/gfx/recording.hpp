@@ -94,7 +94,10 @@ Range push_indices(ArrayRef<T> data, size_t alignment) {
 Range push_uniform(const uint8_t* data, size_t length);
 // Reserves uniform space to be written later in this frame.
 std::pair<std::span<uint8_t>, Range> map_uniform(size_t length);
-// Whether `count` more aligned uniform blocks of `length` bytes fit while leaving `reserve` bytes free.
+// map_uniform for frame interpolation's per-slot copies: the bytes are counted apart from the frame's own draws.
+std::pair<std::span<uint8_t>, Range> map_interpolation_uniform(size_t length);
+// Whether `count` more aligned uniform blocks of `length` bytes fit while leaving `reserve` bytes free, plus the
+// room the rest of this frame's own draws are expected to need (what the last frame's own draws used).
 bool uniform_space_available(size_t length, size_t count, size_t reserve) noexcept;
 template <typename T>
 Range push_uniform(const T& data) {
