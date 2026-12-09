@@ -64,12 +64,11 @@ constexpr Module Log{"aurora::window"};
 
 SDL_Window* g_window;
 SDL_Renderer* g_renderer;
-float g_frameBufferScale = 0.f;
-std::atomic_bool g_frameBufferAspectFit = true;
+std::atomic<float> g_frameBufferScale{0.f};
 std::atomic_bool g_forceAspect169{false};
 std::atomic_bool g_presentSurfaceFill = false;
-int g_presentAspectWidth = 0;
-int g_presentAspectHeight = 0;
+std::atomic_int g_presentAspectWidth{0};
+std::atomic_int g_presentAspectHeight{0};
 AuroraWindowSize g_windowSize;
 std::vector<AuroraEvent> g_events;
 std::deque<std::string> g_eventStrings;
@@ -256,6 +255,56 @@ Vec2<int> scale_frame_buffer_to_aspect(int w, int h, float scale, float aspect) 
   const auto size = render_size_limits::scale_framebuffer_to_aspect(
       static_cast<uint32_t>(w), static_cast<uint32_t>(h), scale, aspect);
   return {static_cast<int>(size.width), static_cast<int>(size.height)};
+}
+
+// Shape (width / height) of the area the picture is shown in, from the display policy: 16:9 bars,
+// the whole window (stretch), or a locked aspect such as 4:3. 0 when none of them is set, in which
+// case the picture keeps the frame buffer's own shape.
+float shown_aspect(int nativeW, int nativeH) noexcept {
+  if (nativeW <= 0 || nativeH <= 0) {
+    return 0.f;
+  }
+  if (g_forceAspect169.load(std::memory_order_acquire)) {
+    return 16.f / 9.f;
+  }
+  if (g_presentSurfaceFill.load(std::memory_order_acquire)) {
+    return static_cast<float>(nativeW) / static_cast<float>(nativeH);
+  }
+  const int lockW = g_presentAspectWidth.load(std::memory_order_acquire);
+  const int lockH = g_presentAspectHeight.load(std::memory_order_acquire);
+  if (lockW > 0 && lockH > 0) {
+    return static_cast<float>(lockW) / static_cast<float>(lockH) * vi::present_aspect_correction();
+  }
+  return 0.f;
+}
+
+// Render size for a resolution multiplier (0 = Auto) in a window of nativeW x nativeH pixels.
+// Auto renders one pixel per window pixel of the shown picture, so nothing is stretched or scaled.
+// A multiplier scales the Wii's 640x528 height and widens it to the shown shape, so its pixels stay
+// square too; only its size differs from the window's (upscaled or downscaled when shown).
+Vec2<int> frame_buffer_size(int nativeW, int nativeH, float scale, Vec2<int>& shown) noexcept {
+  shown = {nativeW, nativeH};
+  if (nativeW <= 0 || nativeH <= 0) {
+    return {nativeW, nativeH};
+  }
+  const auto [baseW, baseH] = vi::configured_fb_size();
+  float aspect = shown_aspect(nativeW, nativeH);
+  if (aspect <= 0.f && baseW > 0 && baseH > 0) {
+    aspect = static_cast<float>(baseW) / static_cast<float>(baseH);
+  }
+  if (aspect > 0.f) {
+    // Same fit as webgpu::calculate_present_viewport_for_aspect.
+    int w = nativeW;
+    int h = std::min(nativeH, std::max(1, static_cast<int>(std::lround(static_cast<double>(w) / aspect))));
+    if (h == nativeH) {
+      w = std::min(nativeW, std::max(1, static_cast<int>(std::lround(static_cast<double>(h) * aspect))));
+    }
+    shown = {w, h};
+  }
+  if (scale <= 0.f || baseW == 0 || baseH == 0 || aspect <= 0.f) {
+    return shown;
+  }
+  return scale_frame_buffer_to_aspect(static_cast<int>(baseW), static_cast<int>(baseH), scale, aspect);
 }
 
 void update_refresh_period() noexcept {
@@ -948,40 +997,9 @@ AuroraWindowSize get_window_size() {
   AURORA_ASSERT(SDL_GetWindowSizeInPixels(g_window, &native_fb_w, &native_fb_h), "Failed to get window size in pixels: {}",
          SDL_GetError());
 
-  int fb_w = native_fb_w;
-  int fb_h = native_fb_h;
-  const auto [baseW, baseH] = vi::configured_fb_size();
-  if (g_forceAspect169.load(std::memory_order_acquire) && native_fb_w > 0 && native_fb_h > 0) {
-    if (g_frameBufferScale > 0.f && baseW > 0 && baseH > 0) {
-      const auto [scaledW, scaledH] =
-          scale_frame_buffer_to_aspect(static_cast<int>(baseW), static_cast<int>(baseH),
-                                       g_frameBufferScale, 16.f / 9.f);
-      fb_w = scaledW;
-      fb_h = scaledH;
-    } else {
-      fb_w = std::min(native_fb_w,
-                      std::max(1, static_cast<int>(std::lround(native_fb_h * (16.f / 9.f)))));
-      fb_h = std::min(native_fb_h,
-                      std::max(1, static_cast<int>(std::lround(native_fb_w * (9.f / 16.f)))));
-    }
-  } else if (g_frameBufferAspectFit.load(std::memory_order_acquire) && baseW > 0 && baseH > 0) {
-    float renderScale = g_frameBufferScale > 0.f ? g_frameBufferScale : 1.f;
-    if (g_frameBufferScale <= 0.f) {
-      renderScale = std::min(static_cast<float>(native_fb_w) / static_cast<float>(baseW),
-                             static_cast<float>(native_fb_h) / static_cast<float>(baseH));
-      if (renderScale < 1.f) {
-        renderScale = 1.f;
-      }
-    }
-    fb_w = std::max(1, static_cast<int>(std::lround(static_cast<float>(baseW) * renderScale)));
-    fb_h = std::max(1, static_cast<int>(std::lround(static_cast<float>(baseH) * renderScale)));
-  } else if (g_frameBufferScale > 0.f && baseW > 0 && baseH > 0) {
-    const auto [scaledW, scaledH] =
-        scale_frame_buffer_to_aspect(static_cast<int>(baseW), static_cast<int>(baseH), g_frameBufferScale,
-                                     static_cast<float>(fb_w) / static_cast<float>(fb_h));
-    fb_w = scaledW;
-    fb_h = scaledH;
-  }
+  Vec2<int> shown;
+  const auto [fb_w, fb_h] = frame_buffer_size(native_fb_w, native_fb_h,
+                                              g_frameBufferScale.load(std::memory_order_acquire), shown);
 
   const float scale = SDL_GetWindowDisplayScale(g_window);
   return {
@@ -1165,20 +1183,15 @@ void set_frame_buffer_scale(float scale) {
   if (scale < 0.f) {
     scale = 0.f;
   }
-  if (g_frameBufferScale == scale) {
+  if (g_frameBufferScale.exchange(scale, std::memory_order_acq_rel) == scale) {
     return;
   }
-  g_frameBufferScale = scale;
   request_frame_buffer_resize();
 }
 
-void set_frame_buffer_aspect_fit(bool fit) {
-  if (g_frameBufferAspectFit.exchange(fit, std::memory_order_acq_rel) == fit) {
-    return;
-  }
-
-  request_frame_buffer_resize();
-}
+// The render size follows the shown shape (frame_buffer_size), which the policy setters below
+// already cover, so the fit flag itself no longer changes it.
+void set_frame_buffer_aspect_fit(bool) {}
 
 void set_force_aspect_16_9(bool force) {
   if (g_forceAspect169.load(std::memory_order_relaxed) == force) {
@@ -1188,8 +1201,12 @@ void set_force_aspect_16_9(bool force) {
   request_frame_buffer_resize();
 }
 
+// The shown shape decides the render size (frame_buffer_size), so each change resizes it.
 void set_present_surface_fill(bool fill) {
-  g_presentSurfaceFill.store(fill, std::memory_order_release);
+  if (g_presentSurfaceFill.exchange(fill, std::memory_order_acq_rel) == fill) {
+    return;
+  }
+  request_frame_buffer_resize();
 }
 
 void lock_present_aspect_ratio(int width, int height) {
@@ -1197,16 +1214,46 @@ void lock_present_aspect_ratio(int width, int height) {
     unlock_present_aspect_ratio();
     return;
   }
-  if (g_presentAspectWidth == width && g_presentAspectHeight == height) {
+  if (g_presentAspectWidth.load(std::memory_order_acquire) == width &&
+      g_presentAspectHeight.load(std::memory_order_acquire) == height) {
     return;
   }
-  g_presentAspectWidth = width;
-  g_presentAspectHeight = height;
+  g_presentAspectWidth.store(width, std::memory_order_release);
+  g_presentAspectHeight.store(height, std::memory_order_release);
+  request_frame_buffer_resize();
 }
 
 void unlock_present_aspect_ratio() {
-  g_presentAspectWidth = 0;
-  g_presentAspectHeight = 0;
+  if (g_presentAspectWidth.exchange(0, std::memory_order_acq_rel) == 0 &&
+      g_presentAspectHeight.load(std::memory_order_acquire) == 0) {
+    return;
+  }
+  g_presentAspectHeight.store(0, std::memory_order_release);
+  request_frame_buffer_resize();
+}
+
+AuroraRenderSize render_size_for_scale(float scale) noexcept {
+  AuroraRenderSize result{};
+  if (g_window == nullptr) {
+    return result;
+  }
+  int nativeW = 0;
+  int nativeH = 0;
+  if (!SDL_GetWindowSizeInPixels(g_window, &nativeW, &nativeH)) {
+    return result;
+  }
+  Vec2<int> shown;
+  const auto [w, h] = frame_buffer_size(nativeW, nativeH, scale, shown);
+  result.width = static_cast<uint32_t>(std::max(w, 0));
+  result.height = static_cast<uint32_t>(std::max(h, 0));
+#ifdef AURORA_ENABLE_GX
+  const auto budgeted = webgpu::fit_render_size_to_budget(result.width, result.height);
+  result.width = budgeted.width;
+  result.height = budgeted.height;
+#endif
+  result.shown_width = static_cast<uint32_t>(std::max(shown.x, 0));
+  result.shown_height = static_cast<uint32_t>(std::max(shown.y, 0));
+  return result;
 }
 
 bool get_present_aspect_ratio(float& aspect) noexcept {
@@ -1230,12 +1277,13 @@ bool get_present_aspect_ratio(float& aspect) noexcept {
       return true;
     }
   }
-  if (g_presentAspectWidth <= 0 || g_presentAspectHeight <= 0) {
+  const int lockW = g_presentAspectWidth.load(std::memory_order_acquire);
+  const int lockH = g_presentAspectHeight.load(std::memory_order_acquire);
+  if (lockW <= 0 || lockH <= 0) {
     aspect = 0.f;
     return false;
   }
-  aspect = (static_cast<float>(g_presentAspectWidth) / static_cast<float>(g_presentAspectHeight)) *
-           vi::present_aspect_correction();
+  aspect = (static_cast<float>(lockW) / static_cast<float>(lockH)) * vi::present_aspect_correction();
   return aspect > 0.f;
 }
 

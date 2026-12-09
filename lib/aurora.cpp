@@ -402,7 +402,9 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   imgui::create_context();
 #endif
   const auto size = window::get_window_size();
-  Log.info("Using framebuffer size {}x{} scale {}", size.fb_width, size.fb_height, size.scale);
+  // Before the game sets its display policy; the "Render size" lines from the swapchain show the
+  // size actually used once it has.
+  Log.info("Using framebuffer size {}x{} scale {} (start-up)", size.fb_width, size.fb_height, size.scale);
 #ifdef AURORA_ENABLE_GX
   if (g_config.imGuiInitCallback != nullptr) {
     g_config.imGuiInitCallback(&size);
@@ -1089,6 +1091,10 @@ void aurora_end_frame_gx(AuroraImguiFrame* frame) {
 }
 
 SDL_Window* aurora_get_window() { return aurora::window::get_sdl_window(); }
+
+AuroraRenderSize aurora_get_render_size_for_scale(float scale) {
+  return aurora::window::render_size_for_scale(scale);
+}
 
 AuroraWindowSize aurora_get_window_size() {
   return aurora::window::get_sdl_window() != nullptr ? aurora::window::get_window_size() : AuroraWindowSize{};

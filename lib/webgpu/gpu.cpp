@@ -1286,6 +1286,10 @@ void release_surface() noexcept {
   }
 }
 
+render_size_limits::Size fit_render_size_to_budget(uint32_t width, uint32_t height) noexcept {
+  return render_size_limits::fit_framebuffer_to_budget(width, height, g_maxTextureDimension2D);
+}
+
 static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t nativeWidth, uint32_t nativeHeight,
                                       bool force) {
   if (!g_surface || !g_device || width == 0 || height == 0 || nativeHeight == 0 || nativeWidth == 0) {
@@ -1303,6 +1307,9 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
                            g_frameBuffer.size.width != width || g_frameBuffer.size.height != height;
   if (!force && !sizeChanged) {
     return;
+  }
+  if (sizeChanged) {
+    Log.info("Render size {}x{} for window {}x{}", width, height, nativeWidth, nativeHeight);
   }
   g_graphicsConfig.surfaceConfiguration.width = nativeWidth;
   g_graphicsConfig.surfaceConfiguration.height = nativeHeight;

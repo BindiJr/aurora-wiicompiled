@@ -215,6 +215,16 @@ void aurora_set_timescale(float scale);
 SDL_Window* aurora_get_window();
 AuroraWindowSize aurora_get_window_size();
 
+// Render size a resolution multiplier would give in the current window and display policy
+// (0 = Auto), after the GPU size limit, and the size in window pixels the picture is shown at.
+typedef struct {
+  uint32_t width;
+  uint32_t height;
+  uint32_t shown_width;
+  uint32_t shown_height;
+} AuroraRenderSize;
+AuroraRenderSize aurora_get_render_size_for_scale(float scale);
+
 AuroraBackend aurora_get_backend();
 const AuroraBackend* aurora_get_available_backends(size_t* count);
 float aurora_get_timescale();

@@ -2,6 +2,7 @@
 
 #include <aurora/aurora.h>
 #include <aurora/math.hpp>
+#include <aurora/render_size_limits.hpp>
 
 #include "wgpu.hpp"
 
@@ -80,6 +81,8 @@ Viewport calculate_present_viewport(uint32_t surface_width, uint32_t surface_hei
                                     uint32_t content_height) noexcept;
 Viewport calculate_present_viewport_for_aspect(uint32_t surface_width, uint32_t surface_height,
                                                float content_aspect) noexcept;
+// The render size resize_swapchain would use for width x height (the GPU size limit applied).
+render_size_limits::Size fit_render_size_to_budget(uint32_t width, uint32_t height) noexcept;
 const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& encoder, const Viewport& viewport,
                                                   const TextureWithSampler& source);
 void draw_clear(const wgpu::RenderPassEncoder& pass, bool clearColor, bool clearAlpha, bool clearDepth,

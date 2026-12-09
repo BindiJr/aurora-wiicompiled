@@ -76,5 +76,6 @@ void set_present_surface_fill(bool fill);
 void lock_present_aspect_ratio(int width, int height);
 void unlock_present_aspect_ratio();
 bool get_present_aspect_ratio(float& aspect) noexcept;
+AuroraRenderSize render_size_for_scale(float scale) noexcept;
 void set_background_input(bool value);
 }; // namespace aurora::window
