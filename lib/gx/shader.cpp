@@ -1512,14 +1512,20 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
     }
     constexpr size_t MaxInterStageVariables = 16;
     if (!channels.empty() && vtxOutIdx + 2 + colorVaryings <= MaxInterStageVariables) {
-      vtxOutAttrs += fmt::format("\n    @location({}) ppl_pos: vec3f,", vtxOutIdx++);
-      vtxOutAttrs += fmt::format("\n    @location({}) ppl_nrm: vec3f,", vtxOutIdx++);
+      // Centroid: with MSAA a pixel on a triangle's edge is shaded once, at its centre, which can lie
+      // outside the triangle; position and normal would be extrapolated there and light the edge
+      // wrongly. Without MSAA the centroid is the centre, so nothing changes.
+      vtxOutAttrs +=
+          fmt::format("\n    @location({}) @interpolate(perspective, centroid) ppl_pos: vec3f,", vtxOutIdx++);
+      vtxOutAttrs +=
+          fmt::format("\n    @location({}) @interpolate(perspective, centroid) ppl_nrm: vec3f,", vtxOutIdx++);
       vtxXfrAttrs += "\n    out.ppl_pos = mv_pos;\n    out.ppl_nrm = mv_nrm;";
       fragmentFnPre += "\n    let ppl_nrm = select(in.ppl_nrm, normalize(in.ppl_nrm), dot(in.ppl_nrm, in.ppl_nrm) > 1e-10);";
       for (const auto& ch : channels) {
         LightingVars vars{.outVar = fmt::format("ppl{}", ch.index), .posVar = "in.ppl_pos", .nrmVar = "ppl_nrm"};
         if (ch.vtxColor) {
-          vtxOutAttrs += fmt::format("\n    @location({}) ppl_col{}: vec4f,", vtxOutIdx++, ch.index);
+          vtxOutAttrs += fmt::format("\n    @location({}) @interpolate(perspective, centroid) ppl_col{}: vec4f,",
+                                     vtxOutIdx++, ch.index);
           vtxXfrAttrs += fmt::format("\n    out.ppl_col{} = {};", ch.index, vertex_color_attr(config, ch.index));
           vars.vtxColor = fmt::format("in.ppl_col{}", ch.index);
         }

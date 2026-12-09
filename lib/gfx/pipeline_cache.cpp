@@ -1184,15 +1184,27 @@ void rebuild_pipeline_cache() {
     }
   }
   std::ranges::sort(known, {}, &KnownPipeline::firstFrameUsed);
-  for (const auto& pipeline : known) {
-    std::visit(
-        [&](const auto& config) {
-          resolve_pipeline(pipeline.type, config, scene, PipelinePriority::Background);
-          if (offscreen.key != scene.key) {
-            resolve_pipeline(pipeline.type, config, offscreen, PipelinePriority::Background);
-          }
-        },
-        pipeline.config);
+  // With MSAA the scene and the single-sample offscreen layout differ, and every config is warmed up for
+  // both. Scene pipelines first, all of them, then the offscreen ones: interleaved, a race that starts
+  // while the warm-up runs (it takes a minute or more at 8x MSAA) waited twice as long for its own
+  // pipelines, and with "Skip draws while shaders compile" their draws dropped out (doc 55, B17).
+  const bool twoLayouts = offscreen.key != scene.key;
+  for (int pass = 0; pass < (twoLayouts ? 2 : 1); ++pass) {
+    const auto& layout = pass == 0 ? scene : offscreen;
+    for (const auto& pipeline : known) {
+      std::visit(
+          [&](const auto& saved) {
+            auto config = saved;
+            if constexpr (std::is_same_v<std::decay_t<decltype(config)>, gx::PipelineConfig>) {
+              // A saved config carries the per-pixel lighting bit of the run that first used it. Warm up
+              // the config this run's draws will look up: otherwise, with the setting on, no lit
+              // material is warmed up and each one's first draws are skipped while it compiles.
+              gx::apply_per_pixel_lighting(config.shaderConfig);
+            }
+            resolve_pipeline(pipeline.type, config, layout, PipelinePriority::Background);
+          },
+          pipeline.config);
+    }
   }
 }
 

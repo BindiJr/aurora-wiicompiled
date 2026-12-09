@@ -568,6 +568,10 @@ struct PipelineConfig;
 struct PipelineOptions;
 
 bool per_pixel_lighting() noexcept;
+// Sets ShaderConfig::perPixelLighting from the current setting: on for a config that lights something.
+// Used for every config the game builds and for the saved configs the pipeline cache warms up at start
+// (saved with the setting of the run that first used them), so the warm-up compiles what draws will ask for.
+void apply_per_pixel_lighting(ShaderConfig& config) noexcept;
 
 // Soft shadow edges and wall fade (doc 55): at GX_AURORA_SHADOW_VOLUMES (after the game's last shadow
 // volumes, just before its DSTALPHA shadow tint) the screen's EFB alpha is blurred and faded on walls

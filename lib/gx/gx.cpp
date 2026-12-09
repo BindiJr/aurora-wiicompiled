@@ -533,6 +533,14 @@ bool per_pixel_lighting() noexcept {
 
 void set_per_pixel_lighting(bool enabled) noexcept { sPerPixelLighting.store(enabled, std::memory_order_relaxed); }
 
+void apply_per_pixel_lighting(ShaderConfig& config) noexcept {
+  bool lit = false;
+  for (const auto& cc : config.colorChannels) {
+    lit = lit || cc.lightingEnabled;
+  }
+  config.perPixelLighting = lit && per_pixel_lighting();
+}
+
 namespace shadow_soft {
 namespace {
 std::atomic<float> sRadius = 0.f;
@@ -731,11 +739,7 @@ void populate_pipeline_config_sections(PipelineConfig& config, GXPrimitive primi
   config.alphaUpdate = alphaUpdate;
   config.colorUpdate = g_gxState.colorUpdate;
   // After the colour channels: per-pixel lighting only marks configs that light something.
-  bool lit = false;
-  for (const auto& cc : config.shaderConfig.colorChannels) {
-    lit = lit || cc.lightingEnabled;
-  }
-  config.shaderConfig.perPixelLighting = lit && per_pixel_lighting();
+  apply_per_pixel_lighting(config.shaderConfig);
 }
 
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
