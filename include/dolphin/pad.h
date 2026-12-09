@@ -26,9 +26,9 @@
 #define PAD_ERR_TRANSFER -3
 
 // Player slots aurora assigns controllers to (port preferences, mappings, keyboard, bindings). The
-// first PAD_CHANMAX are the console's ports, which PADRead reads; Wiicompiled's players 5-8 are slots
-// 4-7, read with PADReadSlots.
-#define PAD_MAX_CONTROLLERS 8
+// first PAD_CHANMAX are the console's ports, which PADRead reads; Wiicompiled's players 5-12 are slots
+// 4-11, read with PADReadSlots.
+#define PAD_MAX_CONTROLLERS 12
 
 #define PAD_BUTTON_LEFT 0x0001
 #define PAD_BUTTON_RIGHT 0x0002

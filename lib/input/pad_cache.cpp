@@ -207,7 +207,8 @@ void light_thread() {
           handles.emplace_back(job.path, dev);
           it = handles.end() - 1;
         }
-        static constexpr Uint8 kPattern[8] = {0x1, 0x3, 0x7, 0xf, 0x9, 0x5, 0xd, 0x6};
+        // Players 1-12 on the 4 lights: 1-8 as before, 9-12 the patterns not used yet.
+        static constexpr Uint8 kPattern[12] = {0x1, 0x3, 0x7, 0xf, 0x9, 0x5, 0xd, 0x6, 0xa, 0xb, 0xe, 0xc};
         // Output report 0x01: packet number, 8 bytes of rumble (neutral), subcommand 0x30, its argument.
         // Each pad its own packet number, and the packet sent twice (two numbers, ~15 ms apart): a third-party
         // pad that says it is a Pro Controller (8BitDo) kept its lights with one packet (user, Dec 6, 2026),
@@ -224,7 +225,7 @@ void light_thread() {
             SDL_Delay(15);
           }
           Uint8 packet[64] = {0x01, c->second, 0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40, 0x30,
-                              static_cast<Uint8>(job.index >= 0 ? kPattern[job.index % 8] : 0)};
+                              static_cast<Uint8>(job.index >= 0 ? kPattern[job.index % 12] : 0)};
           c->second = (c->second + 1) & 0xF;
           sent = SDL_hid_write(it->second, packet, job.wireless ? 49 : 64);
           if (sent < 0) {
