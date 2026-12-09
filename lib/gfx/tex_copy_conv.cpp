@@ -10,6 +10,7 @@
 #include "../gx/gx_fmt.hpp"
 #include "efb_wgsl.hpp"
 
+#include <algorithm>
 #include <absl/container/flat_hash_map.h>
 
 #include "texture_convert.hpp"
@@ -902,7 +903,7 @@ void snapshot_depth(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& sr
 }
 
 wgpu::TextureView resolve_depth(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& msDepth,
-                                wgpu::Extent3D size) {
+                                wgpu::Extent3D size, const ClipRect* region) {
   if (!g_depthResolvePipeline || !msDepth || size.width == 0 || size.height == 0) {
     return {};
   }
@@ -945,6 +946,17 @@ wgpu::TextureView resolve_depth(const wgpu::CommandEncoder& cmd, const wgpu::Tex
   const auto pass = cmd.BeginRenderPass(&renderPassDescriptor);
   pass.SetPipeline(g_depthResolvePipeline);
   pass.SetBindGroup(0, bindGroup);
+  if (region != nullptr) {
+    // Doc 55 (G2): a depth copy reads only its rectangle; resolving all of an 8x frame with 8 samples cost
+    // up to 1 ms of GPU time per copy.
+    constexpr int32_t Margin = 2;
+    const int32_t x0 = std::clamp(region->x - Margin, 0, static_cast<int32_t>(size.width));
+    const int32_t y0 = std::clamp(region->y - Margin, 0, static_cast<int32_t>(size.height));
+    const int32_t x1 = std::clamp(region->x + region->width + Margin, x0, static_cast<int32_t>(size.width));
+    const int32_t y1 = std::clamp(region->y + region->height + Margin, y0, static_cast<int32_t>(size.height));
+    pass.SetScissorRect(static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(x1 - x0),
+                        static_cast<uint32_t>(y1 - y0));
+  }
   pass.Draw(3);
   pass.End();
   return g_resolvedDepthView;

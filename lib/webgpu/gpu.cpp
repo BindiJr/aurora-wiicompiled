@@ -1086,10 +1086,15 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
         requiredFeatures.push_back(feature);
       }
 #ifdef TRACY_ENABLE
-      if (feature == wgpu::FeatureName::TimestampQuery) {
+      constexpr bool wantTimestamps = true;
+#else
+      // AURORA_GPU_TIMING (gpu_prof.cpp): GPU time per frame and pass in the log, for measurements.
+      const char* timing = std::getenv("AURORA_GPU_TIMING");
+      const bool wantTimestamps = timing != nullptr && std::strtoul(timing, nullptr, 10) != 0;
+#endif
+      if (wantTimestamps && feature == wgpu::FeatureName::TimestampQuery) {
         requiredFeatures.push_back(feature);
       }
-#endif
     }
     // The device is used from several threads at once: the GX producer records (and creates bind
     // groups, textures), the render worker encodes (and creates bind groups for EFB copies), and the

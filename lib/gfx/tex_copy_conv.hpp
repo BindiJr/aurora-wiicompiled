@@ -43,9 +43,10 @@ void blit(const wgpu::CommandEncoder& cmd, const ConvRequest& req);
 
 bool snapshot_depth_supported() noexcept;
 // Multisampled depth -> a single-sampled Depth32Float view (sample 0), valid until the next call;
-// empty when MSAA is off or depth copies are unsupported.
+// empty when MSAA is off or depth copies are unsupported. With `region`, only that part (plus a two-pixel
+// margin for filtered reads) is resolved; the rest of the view is left as it was and must not be read.
 wgpu::TextureView resolve_depth(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& msDepth,
-                                wgpu::Extent3D size);
+                                wgpu::Extent3D size, const ClipRect* region = nullptr);
 void snapshot_depth(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& srcDepth, uint32_t msaaSamples,
                     const wgpu::TextureView& dst);
 

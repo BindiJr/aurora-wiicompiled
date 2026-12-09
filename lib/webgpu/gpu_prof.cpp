@@ -5,9 +5,17 @@
 
 #include <tracy/Tracy.hpp>
 
+// GPU timestamps per pass and per zone. In Tracy builds they go to Tracy. In any build,
+// AURORA_GPU_TIMING=<frames> (doc 55, G2) logs the average GPU time per frame, the busy time (sum of the
+// top-level passes and zones) and the largest passes by name every <frames> frames (0 or unset = off).
 #ifdef TRACY_ENABLE
-
 #include <tracy/TracyC.h>
+#endif
+#include <cctype>
+#include <cstdlib>
+#include <map>
+
+#include <fmt/format.h>
 
 #include <algorithm>
 #include <array>
@@ -28,7 +36,7 @@ Module Log("aurora::webgpu::gpu_prof");
 
 // Each zone consumes a begin/end timestamp pair.
 // The last pair is reserved for the frame zone.
-constexpr uint32_t MaxZones = 127;
+constexpr uint32_t MaxZones = 255;
 constexpr uint32_t QueryCount = MaxZones * 2 + 2;
 constexpr uint32_t FrameBeginQuery = MaxZones * 2;
 constexpr uint32_t FrameEndQuery = MaxZones * 2 + 1;
@@ -107,6 +115,7 @@ const char* intern_name(std::string_view name) {
   return stable;
 }
 
+#ifdef TRACY_ENABLE
 // tracy::GpuContextType not exposed through TracyC.h
 uint8_t tracy_context_type(wgpu::BackendType backend) {
   switch (backend) {
@@ -125,7 +134,9 @@ uint8_t tracy_context_type(wgpu::BackendType backend) {
     return 7; // Custom
   }
 }
+#endif
 
+#ifdef TRACY_ENABLE
 void emit_context(const Slot& slot, uint64_t frameBegin) {
   // Tracy has no notion of WebGPU's opaque timestamp epoch, so the context
   // anchor pairs a GPU timestamp with "now" at emission. Shift the timestamp
@@ -160,6 +171,100 @@ void emit_zone_end(uint64_t gpuNs) {
   const uint16_t queryId = g_queryId++;
   ___tracy_emit_gpu_zone_end_serial({.queryId = queryId, .context = ContextId});
   ___tracy_emit_gpu_time_serial({.gpuTime = int64_t(gpuNs), .queryId = queryId, .context = ContextId});
+}
+#else
+void emit_context(const Slot&, uint64_t) {}
+void emit_zone_begin(const char*, uint64_t) {}
+void emit_zone_end(uint64_t) {}
+#endif
+
+// AURORA_GPU_TIMING: frames per log line (0 = off).
+uint32_t timing_interval() {
+  static const uint32_t sInterval = [] {
+    const char* v = std::getenv("AURORA_GPU_TIMING");
+    return v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 0u;
+  }();
+  return sInterval;
+}
+
+struct Timing {
+  uint32_t frames = 0;
+  double frameMs = 0;
+  double busyMs = 0;
+  std::map<std::string, std::pair<double, uint32_t>> byName; // ms, count
+} g_timing;
+
+// A pass label without its trailing number ("Render pass 12" -> "Render pass").
+std::string timing_name(const char* name) {
+  std::string_view v{name};
+  while (!v.empty() && (std::isdigit(static_cast<unsigned char>(v.back())) != 0)) {
+    v.remove_suffix(1);
+  }
+  while (!v.empty() && v.back() == ' ') {
+    v.remove_suffix(1);
+  }
+  return std::string{v};
+}
+
+void accumulate_timing(const Slot& slot, const uint64_t* ts, uint64_t frameBegin, uint64_t frameEnd) {
+  const uint32_t interval = timing_interval();
+  if (interval == 0) {
+    return;
+  }
+  double busyNs = 0;
+  uint32_t depth = 0;
+  uint64_t topBegin = 0;
+  struct Open {
+    const char* name;
+    uint64_t begin;
+  };
+  std::vector<Open> open;
+  for (const auto& event : slot.events) {
+    if (event.kind == EventKind::End) {
+      if (open.empty()) {
+        continue;
+      }
+      const Open o = open.back();
+      open.pop_back();
+      const uint64_t t = ts[event.query];
+      if (o.begin != 0 && t > o.begin) {
+        auto& e = g_timing.byName[timing_name(o.name)];
+        e.first += double(t - o.begin) * 1e-6;
+        ++e.second;
+        if (open.empty() && topBegin != 0) {
+          busyNs += double(t - topBegin);
+        }
+      }
+      if (open.empty()) {
+        topBegin = 0;
+      }
+    } else {
+      const uint64_t t = ts[event.query];
+      if (open.empty()) {
+        topBegin = t;
+      }
+      open.push_back({event.name, t});
+    }
+  }
+  (void)depth;
+  g_timing.busyMs += busyNs * 1e-6;
+  g_timing.frameMs += double(frameEnd - frameBegin) * 1e-6;
+  if (++g_timing.frames < interval) {
+    return;
+  }
+  const double n = g_timing.frames;
+  std::vector<std::pair<double, std::string>> top;
+  for (const auto& [name, e] : g_timing.byName) {
+    top.emplace_back(e.first / n, fmt::format("{} {:.3f} ({:.1f}x)", name, e.first / n, e.second / n));
+  }
+  std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+  std::string list;
+  for (size_t i = 0; i < top.size() && i < 14; ++i) {
+    list += (i == 0 ? "" : ", ") + top[i].second;
+  }
+  Log.info("gpu timing over {} frames: frame {:.3f} ms, busy {:.3f} ms | {}", g_timing.frames,
+           g_timing.frameMs / n, g_timing.busyMs / n, list);
+  g_timing = {};
 }
 
 TimestampBounds event_bounds(const Slot& slot, const uint64_t* ts) {
@@ -214,6 +319,7 @@ void emit_frame(Slot& slot) {
     }
   }
 
+  accumulate_timing(slot, ts, frameBegin, frameEnd);
   if (!TracyIsConnected) {
     return;
   }
@@ -290,6 +396,14 @@ uint32_t alloc_zone() {
 } // namespace
 
 void initialize() {
+#ifdef TRACY_ENABLE
+  constexpr bool tracy = true;
+#else
+  constexpr bool tracy = false;
+#endif
+  if (!tracy && timing_interval() == 0) {
+    return;
+  }
   g_enabled = g_device.HasFeature(wgpu::FeatureName::TimestampQuery);
   if (!g_enabled) {
     Log.info("Timestamp queries unsupported; GPU profiling disabled");
@@ -458,17 +572,3 @@ Zone::~Zone() {
 
 } // namespace aurora::webgpu::gpu_prof
 
-#else
-
-namespace aurora::webgpu::gpu_prof {
-void initialize() {}
-void shutdown() {}
-void frame_begin(const wgpu::CommandEncoder&) {}
-void frame_end(const wgpu::CommandEncoder&) {}
-void after_submit() {}
-const wgpu::PassTimestampWrites* pass_writes(std::string_view) { return nullptr; }
-Zone::Zone(const wgpu::CommandEncoder&, std::string_view) {}
-Zone::~Zone() = default;
-} // namespace aurora::webgpu::gpu_prof
-
-#endif

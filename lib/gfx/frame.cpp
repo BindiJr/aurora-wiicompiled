@@ -495,6 +495,7 @@ std::optional<RegisteredEncoderTaskType> find_runtime_encoder_task_type(EncoderT
       .callback = slot->callback,
       .userdata = slot->userdata,
       .afterSubmit = slot->afterSubmit,
+      .label = slot->label,
   };
 }
 

@@ -19,6 +19,9 @@ bool encode_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& d
 	wgpu::Extent3D sourceSize, Vec2<uint32_t> logicalSize, AuroraViewportPolicy policy,
 	uint32_t msaaSamples, const wgpu::Buffer& destination, uint64_t offset);
 void after_submit() noexcept;
+// Whether encode_frame_snapshot would take a snapshot now (requested and the 30 Hz interval passed),
+// without taking it: callers skip preparing the depth (an MSAA resolve) when it would not.
+bool snapshot_due() noexcept;
 
 namespace testing {
 void reset() noexcept;

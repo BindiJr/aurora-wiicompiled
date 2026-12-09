@@ -94,7 +94,10 @@ void execute_encoder_task(wgpu::CommandEncoder& cmd, FramePacket& frame, const E
       .uniformBuffer = res.uniformBuffer,
       .storageBuffer = res.storageBuffer,
   };
-  taskType->callback(context, cmd, task.payload.data(), task.payloadSize, taskType->userdata);
+  {
+    const webgpu::gpu_prof::Zone zone{cmd, taskType->label}; // e.g. the bloom redraws (AURORA_GPU_TIMING)
+    taskType->callback(context, cmd, task.payload.data(), task.payloadSize, taskType->userdata);
+  }
   if (taskType->afterSubmit != nullptr) {
     const auto payload = task.payload;
     const auto payloadSize = task.payloadSize;
@@ -269,17 +272,23 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
   // With MSAA, depth reads (peeks and depth copies) use a single-sampled resolve of the depth.
   wgpu::TextureView depthView = passInfo.copySourceDepthView;
   uint32_t depthSamples = passInfo.msaaSamples;
-  const auto single_sampled_depth = [&] {
-    if (depthSamples > 1) {
+  // `region`: only that part is needed (a depth copy). A whole-frame resolve after a partial one redoes it.
+  bool depthResolvedWhole = false;
+  const auto single_sampled_depth = [&](const ClipRect* region) {
+    if (passInfo.msaaSamples > 1 && !depthResolvedWhole) {
       if (auto resolved = tex_copy_conv::resolve_depth(cmd, passInfo.copySourceDepthView,
-                                                       passInfo.colorAttachments[SceneColorAttachmentIndex].size)) {
+                                                       passInfo.colorAttachments[SceneColorAttachmentIndex].size,
+                                                       region)) {
         depthView = std::move(resolved);
         depthSamples = 1;
+        depthResolvedWhole = region == nullptr;
       }
     }
   };
-  if (passInfo.captureDepthSnapshot) {
-    single_sampled_depth();
+  // Doc 55 (G2): the snapshot is taken at most 30 times a second, so resolve the MSAA depth only when it
+  // will be (encode_frame_snapshot returns at once otherwise).
+  if (passInfo.captureDepthSnapshot && (passInfo.msaaSamples <= 1 || depth_peek::snapshot_due())) {
+    single_sampled_depth(nullptr);
     depth_peek::encode_frame_snapshot(cmd, depthView, passInfo.colorAttachments[SceneColorAttachmentIndex].size,
                                       depthSamples);
   }
@@ -291,7 +300,7 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
                               dstSize.height != static_cast<uint32_t>(passInfo.resolveRect.height);
     const bool isDepth = gx::is_depth_format(passInfo.resolveFormat);
     if (isDepth) {
-      single_sampled_depth();
+      single_sampled_depth(&passInfo.resolveRect);
       if (depthSamples > 1) {
         Log.fatal("Depth tex copies from multisampled EFB targets are not supported");
       }

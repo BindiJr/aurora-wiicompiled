@@ -4,6 +4,7 @@
 #include "frame_packet.hpp"
 
 #include <optional>
+#include <string>
 
 namespace aurora::gfx::detail {
 
@@ -44,6 +45,7 @@ struct RegisteredEncoderTaskType {
   EncoderTaskCallback callback = nullptr;
   void* userdata = nullptr;
   EncoderTaskCompletionCallback afterSubmit = nullptr;
+  std::string label; // for GPU timing zones
 };
 
 std::optional<RegisteredDrawType> find_runtime_draw_type(DrawTypeId id);
