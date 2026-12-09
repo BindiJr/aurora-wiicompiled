@@ -22,6 +22,7 @@
 #endif
 #include "../window.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <new>
@@ -604,6 +605,44 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   push_command(CommandType::SetScissor, Command::Data{.setScissor = g_recorder.cachedScissor});
 }
 
+// Uniform bytes the last frame's own draws used (everything but interpolation's copies).
+static size_t g_lastOwnUniformBytes = 0;
+
+// The most each per-frame staging range held in one frame this run, logged whenever one grows by 1 MiB
+// (so the true peak is at most 1 MiB above the last line): the headroom check for more screens or interpolated slots (B15, doc 59).
+static void log_staging_peaks(const FramePacket& frame) {
+  static std::array<size_t, 5> s_peak{};
+  static std::array<size_t, 5> s_logged{};
+  static size_t s_peakOwnUniforms = 0;
+  static size_t s_peakCopies = 0;
+  s_peakOwnUniforms = std::max(s_peakOwnUniforms, frame.uniforms.size() - frame.interpolationUniformBytes);
+  s_peakCopies = std::max(s_peakCopies, frame.interpolationUniformBytes);
+  const std::array<const ByteBuffer*, 5> buffers{&frame.uniforms, &frame.verts, &frame.indices, &frame.storage,
+                                                 &frame.textureUpload};
+  bool grew = false;
+  for (size_t i = 0; i < buffers.size(); ++i) {
+    const size_t used = buffers[i]->size();
+    if (used <= s_peak[i]) {
+      continue;
+    }
+    s_peak[i] = used;
+    constexpr size_t step = 1u << 20;
+    if (used >= s_logged[i] + step) {
+      s_logged[i] = used;
+      grew = true;
+    }
+  }
+  if (!grew) {
+    return;
+  }
+  constexpr auto mib = [](size_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); };
+  Log.info("staging peak (MiB used of capacity): uniforms {:.2f}/{:.0f} (own draws {:.2f}, interpolation copies {:.2f}), verts {:.2f}/{:.0f}, indices {:.2f}/{:.0f}, "
+           "storage {:.2f}/{:.0f}, texture upload {:.2f}/{:.0f}",
+           mib(s_peak[0]), mib(frame.uniforms.capacity()), mib(s_peakOwnUniforms), mib(s_peakCopies), mib(s_peak[1]), mib(frame.verts.capacity()), mib(s_peak[2]),
+           mib(frame.indices.capacity()), mib(s_peak[3]), mib(frame.storage.capacity()), mib(s_peak[4]),
+           mib(frame.textureUpload.capacity()));
+}
+
 RecordedFrame end_recording() {
   CHECK(g_recorder.active(), "No active recording session");
   AURORA_ASSERT(!g_recorder.inOffscreen, "end_frame called while offscreen rendering is active");
@@ -617,6 +656,13 @@ RecordedFrame end_recording() {
   frame.stats.lastIndexSize = frame.indices.size();
   frame.stats.lastStorageSize = frame.storage.size();
   frame.stats.lastTextureUploadSize = frame.textureUpload.size();
+  g_lastOwnUniformBytes = frame.uniforms.size() - frame.interpolationUniformBytes;
+  log_staging_peaks(frame);
+  // Grow the uniform range (from the next frame) when copies were dropped or a frame used over 3/4 of it (B15).
+  if (!frame.uniforms.owned() &&
+      (frame.interpolationUniformsDropped || frame.uniforms.size() > frame.uniforms.capacity() / 4 * 3)) {
+    request_uniform_growth(frame.uniforms.size() / 3 * 4);
+  }
 
   for (auto& array : gx::g_gxState.arrays) {
     array.cachedRange = {};
@@ -1311,17 +1357,37 @@ std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
   return {std::span{uniforms.data() + range.offset, range.size}, range};
 }
 
+std::pair<std::span<uint8_t>, Range> map_interpolation_uniform(size_t length) {
+  if (!check_recording("map_interpolation_uniform")) {
+    return {};
+  }
+  auto& frame = current_frame_packet();
+  const size_t before = frame.uniforms.size();
+  auto mapped = map_uniform(length);
+  frame.interpolationUniformBytes += frame.uniforms.size() - before;
+  return mapped;
+}
+
 bool uniform_space_available(size_t length, size_t count, size_t reserve) noexcept {
   if (!g_recorder.active()) {
     return false;
   }
-  const auto& uniforms = current_frame_packet().uniforms;
+  auto& frame = current_frame_packet();
+  const auto& uniforms = frame.uniforms;
   if (uniforms.owned()) {
     return true;
   }
+  // Copies may only fill what the frame's own later draws will not need. With the fixed reserve alone, copies
+  // early in an 8-screen frame at 240 left the last draws too little room and the mapped range overflowed (B15).
+  const size_t ownSoFar = uniforms.size() - frame.interpolationUniformBytes;
+  const size_t ownStillExpected = g_lastOwnUniformBytes > ownSoFar ? g_lastOwnUniformBytes - ownSoFar : 0;
   const size_t alignment = resources().limits.minUniformBufferOffsetAlignment;
-  const size_t needed = count * AURORA_ALIGN(length, alignment) + alignment + reserve;
-  return uniforms.size() + needed <= uniforms.capacity();
+  const size_t needed = count * AURORA_ALIGN(length, alignment) + alignment + reserve + ownStillExpected;
+  if (uniforms.size() + needed <= uniforms.capacity()) {
+    return true;
+  }
+  frame.interpolationUniformsDropped = true;
+  return false;
 }
 
 Range push_storage(const uint8_t* data, size_t length) {

@@ -13,8 +13,16 @@ namespace aurora::gfx::detail {
 // gave with 2 slots (newer upstream has 3 + 3 = 6). 5 against 6 at 8 screens is not measured yet (audit C4).
 inline constexpr size_t FrameSlotCount = 3;
 inline constexpr size_t StagingBufferCount = 5;
-inline constexpr uint64_t StagingBufferSize = UniformBufferSize + VertexBufferSize + IndexBufferSize +
-                                              StorageBufferSize + (UseTextureBuffer ? TextureUploadSize : 0);
+// Each staging buffer: verts, indices, storage, texture upload, then uniforms last, so only the uniform range's
+// size changes when it grows (B15).
+inline constexpr uint64_t UniformStagingOffset =
+    VertexBufferSize + IndexBufferSize + StorageBufferSize + (UseTextureBuffer ? TextureUploadSize : 0);
+static_assert(UniformStagingOffset + MaxUniformBufferSize <= 268435456, "staging buffer over WebGPU's default limit");
+
+// The uniform range's current size; it only changes between frames, with the render worker idle.
+uint64_t uniform_buffer_size() noexcept;
+// Asks for a uniform range of at least `bytes` from the next frame on (one step more, up to the cap).
+void request_uniform_growth(uint64_t bytes) noexcept;
 
 const wgpu::Buffer& staging_buffer(size_t slot);
 

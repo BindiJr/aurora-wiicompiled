@@ -1726,10 +1726,22 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
   // Interpolated copies multiply uniform usage; past the staging budget the draw just presents uninterpolated.
   constexpr size_t UniformReserve = 2u << 20;
   const uint32_t sampleCount = s_activeInterpolationSamples.load(std::memory_order_acquire);
-  if (frame_interpolation_replay_safe() && stageInterpolation &&
-      gfx::uniform_space_available(uniformLayout.uniformSize, sampleCount, UniformReserve)) {
+  const bool wantCopies = frame_interpolation_replay_safe() && stageInterpolation;
+  const bool copiesFit =
+      wantCopies && gfx::uniform_space_available(uniformLayout.uniformSize, sampleCount, UniformReserve);
+  if (wantCopies && !copiesFit) {
+    // Draws past this point present uninterpolated, and they are the frame's last screens; the uniform range
+    // grows before the next frame (gfx grow_uniform_buffers). Logged the first time only.
+    static bool s_warnedFull = false;
+    if (!s_warnedFull) {
+      s_warnedFull = true;
+      Log.warn("interpolation: uniform staging full at {} slots; the rest of this frame draws uninterpolated",
+               sampleCount);
+    }
+  }
+  if (copiesFit) {
     for (uint32_t sample = 0; sample < sampleCount; ++sample) {
-      auto [interpolatedBuffer, interpolatedRange] = gfx::map_uniform(uniformLayout.uniformSize);
+      auto [interpolatedBuffer, interpolatedRange] = gfx::map_interpolation_uniform(uniformLayout.uniformSize);
       // Seeded now, from memory that is cheap to read; the seal only rewrites the transforms.
       std::memcpy(interpolatedBuffer.data(), uniformLayout.sourceUniformData, uniformLayout.uniformSize);
       s_pendingUniformInterpolations.push_back({

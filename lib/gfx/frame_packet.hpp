@@ -241,6 +241,10 @@ struct FramePacket {
   uint32_t frameIndex = 0;
   size_t stagingBuffer = 0;
   StagingHighWater copied;
+  // Uniform bytes (alignment included) taken by frame interpolation's per-slot copies this frame.
+  size_t interpolationUniformBytes = 0;
+  // A draw's interpolation copies did not fit this frame (they present uninterpolated); the range grows next frame.
+  bool interpolationUniformsDropped = false;
   AuroraStats stats{};
 };
 
