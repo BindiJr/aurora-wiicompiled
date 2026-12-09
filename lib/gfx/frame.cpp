@@ -89,6 +89,7 @@ uint32_t g_frameWatchMaxFrame = 0;
 uint32_t g_frameWatchOver20 = 0;
 uint32_t g_frameWatchResizes = 0;
 std::string g_frameWatchList;
+std::vector<float> g_frameWatchMs;
 std::chrono::steady_clock::time_point g_lastBeginFrame{};
 
 uint64_t staging_buffer_size() noexcept {
@@ -465,6 +466,7 @@ void note_frame_interpolated() noexcept {
     g_frameWatchOver20 = 0;
     g_frameWatchResizes = 0;
     g_frameWatchList.clear();
+    g_frameWatchMs.clear();
   }
 }
 
@@ -891,15 +893,24 @@ bool begin_frame() {
       }
       if (intervalMs > 20.0) {
         ++g_frameWatchOver20;
-        if (g_frameWatchOver20 <= 8) {
-          g_frameWatchList += fmt::format(" {}:{:.1f}", g_frameIndex, intervalMs);
-        }
       }
+      g_frameWatchMs.push_back(static_cast<float>(intervalMs));
       if (++g_frameWatchFrames >= 600) {
-        Log.info("race frame times, 600 frames from frame {}: longest {:.1f} ms (frame {}), {} over 20 ms{}{}; "
-                 "uniform resizes in the window: {}",
-                 g_frameWatchStartFrame, g_frameWatchMaxMs, g_frameWatchMaxFrame, g_frameWatchOver20,
-                 g_frameWatchOver20 != 0 ? ", first:" : "", g_frameWatchList, g_frameWatchResizes);
+        // A stall is a frame 20 ms longer than the usual one: a slow machine (or 8 screens rendered
+        // headless) can sit above 20 ms on every frame without any hitch.
+        std::vector<float> sorted = g_frameWatchMs;
+        std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
+        const double median = sorted[sorted.size() / 2];
+        uint32_t stalls = 0;
+        for (size_t i = 0; i < g_frameWatchMs.size(); ++i) {
+          if (g_frameWatchMs[i] > median + 20.0 && ++stalls <= 8) {
+            g_frameWatchList += fmt::format(" {}:{:.1f}", g_frameWatchStartFrame + 1 + i, g_frameWatchMs[i]);
+          }
+        }
+        Log.info("race frame times, 600 frames from frame {}: median {:.1f} ms, longest {:.1f} ms (frame {}), "
+                 "{} over 20 ms, {} stalls (20 ms over the median){}{}; uniform resizes in the window: {}",
+                 g_frameWatchStartFrame, median, g_frameWatchMaxMs, g_frameWatchMaxFrame, g_frameWatchOver20, stalls,
+                 stalls != 0 ? ":" : "", g_frameWatchList, g_frameWatchResizes);
         g_frameWatchFrames = -1;
       }
     }
