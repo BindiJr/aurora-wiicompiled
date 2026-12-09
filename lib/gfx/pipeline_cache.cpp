@@ -24,6 +24,7 @@
 #include <optional>
 #include <ranges>
 #include <variant>
+#include <cstdlib>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -1008,15 +1009,20 @@ static void pipeline_cache_writer() {
   }
 }
 
-static void pipeline_worker() {
+// warmupOnly: one of the extra start-up threads (initialize_pipeline_cache), which helps build the warm-up
+// queue and exits once both queues are empty, so they never compete with the game for long.
+static void pipeline_worker(bool warmupOnly) {
 #ifdef TRACY_ENABLE
-  tracy::SetThreadName("Pipeline compilation thread");
+  tracy::SetThreadName(warmupOnly ? "Pipeline warm-up thread" : "Pipeline compilation thread");
 #endif
 
   while (g_hasPipelineThread || g_pipelinesPerFrame < BuildPipelinesPerFrame) {
     PendingPipeline pending;
     {
       std::unique_lock lock{g_pipelineMutex};
+      if (warmupOnly && (g_pipelineThreadEnd || (g_pipelineQueue.empty() && g_backgroundPipelineQueue.empty()))) {
+        break;
+      }
       if (g_hasPipelineThread) {
         // Another worker may have consumed the remaining jobs since our last iteration.
         g_pipelineQueueCv.wait(lock, [] {
@@ -1221,12 +1227,37 @@ void initialize_pipeline_cache() {
     const auto workerCount = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
 
     for (unsigned int i = 0; i < workerCount; ++i) {
-      g_pipelineThreads.emplace_back(pipeline_worker);
+      g_pipelineThreads.emplace_back(pipeline_worker, false);
     }
   }
 
   const size_t loadedCount = load_pipeline_cache();
   rebuild_pipeline_cache();
+  // The start-up warm-up can be thousands of pipelines after a change that invalidates them (MSAA,
+  // per-pixel lighting, a driver update), and the game waits for it behind a "Preparing shaders" screen
+  // (doc 55). Extra threads, all but two hardware threads, help build it and exit once it is done.
+  // AURORA_WARMUP_THREADS=<n> sets their number (0 = none).
+  if (g_hasPipelineThread) {
+    const unsigned hw = std::max(std::thread::hardware_concurrency(), 1u);
+    unsigned extra = hw > 2 + static_cast<unsigned>(g_pipelineThreads.size())
+                         ? hw - 2 - static_cast<unsigned>(g_pipelineThreads.size())
+                         : 0u;
+    if (const char* v = std::getenv("AURORA_WARMUP_THREADS"); v != nullptr) {
+      extra = static_cast<unsigned>(std::strtoul(v, nullptr, 10));
+    }
+    size_t queued = 0;
+    {
+      std::lock_guard lock{g_pipelineMutex};
+      queued = g_backgroundPipelineQueue.size();
+    }
+    extra = std::min<unsigned>(extra, static_cast<unsigned>(queued / 32));
+    for (unsigned i = 0; i < extra; ++i) {
+      g_pipelineThreads.emplace_back(pipeline_worker, true);
+    }
+    if (queued != 0) {
+      Log.info("Pipeline warm-up: {} pipelines queued, {} extra start-up threads", queued, extra);
+    }
+  }
   if (!g_pipelineCacheBroken && loadedCount > 0) {
     g_gpuCachePrunePending = true;
   }
@@ -1283,7 +1314,7 @@ void begin_pipeline_frame() {
 
 void end_pipeline_frame() {
   if (!g_hasPipelineThread) {
-    pipeline_worker();
+    pipeline_worker(false);
   }
 }
 
