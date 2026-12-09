@@ -608,8 +608,8 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
 // Uniform bytes the last frame's own draws used (everything but interpolation's copies).
 static size_t g_lastOwnUniformBytes = 0;
 
-// The most each per-frame staging range held in one frame this run, logged whenever one grows by a
-// sixteenth of its capacity: the headroom check for more screens or interpolated slots (B15, doc 59).
+// The most each per-frame staging range held in one frame this run, logged whenever one grows by 1 MiB
+// (so the true peak is at most 1 MiB above the last line): the headroom check for more screens or interpolated slots (B15, doc 59).
 static void log_staging_peaks(const FramePacket& frame) {
   static std::array<size_t, 5> s_peak{};
   static std::array<size_t, 5> s_logged{};
@@ -626,7 +626,7 @@ static void log_staging_peaks(const FramePacket& frame) {
       continue;
     }
     s_peak[i] = used;
-    const size_t step = std::max<size_t>(buffers[i]->capacity() / 16, 1);
+    constexpr size_t step = 1u << 20;
     if (used >= s_logged[i] + step) {
       s_logged[i] = used;
       grew = true;
