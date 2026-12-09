@@ -4,6 +4,7 @@
 #include "aurora/aurora.h"
 #include "aurora/gfx.h"
 #include "../gfx/recording.hpp"
+#include "../window.hpp"
 
 // Guest matrices really do carry NaN/Inf, and the isfinite guards here keep them
 // out of the MatchEdge sort. Needs -fno-finite-math-only (see runtime/CMakeLists.txt).
@@ -991,6 +992,14 @@ void begin_frame_interpolation() noexcept {
   // frames skip matching and staging altogether.
   const bool recording = targetFps != 0 && aurora_display_shows_interpolation();
   detail::g_frameInterpolationRecording.store(recording, std::memory_order_release);
+  // Whether interpolation records at all depends on the display's refresh rate: worth one line each time it
+  // switches, so a log tells "interpolation on but not recording" apart from "no copies needed" (B15).
+  static int s_loggedRecording = -1;
+  if (targetFps != 0 && static_cast<int>(recording) != s_loggedRecording) {
+    s_loggedRecording = static_cast<int>(recording);
+    Log.info("interpolation at {} fps is {}recording (display refresh period {} us)", targetFps,
+             recording ? "" : "not ", window::refresh_period_nanos() / 1000);
+  }
   // Latch the slot count for the frame starting here; see s_activeInterpolationSamples
   // for why it cannot move again until the seal.
   s_activeInterpolationSamples.store(
