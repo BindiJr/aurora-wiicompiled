@@ -216,10 +216,13 @@ SDL_Window* aurora_get_window();
 AuroraWindowSize aurora_get_window_size();
 
 // Render size a resolution multiplier would give in the current window and display policy
-// (0 = Auto), after the GPU size limit, and the size in window pixels the picture is shown at.
+// (0 = Auto), after the GPU size limit; the part of it that is the picture (the game's display
+// copy); and the size in window pixels that picture is shown at.
 typedef struct {
   uint32_t width;
   uint32_t height;
+  uint32_t picture_width;
+  uint32_t picture_height;
   uint32_t shown_width;
   uint32_t shown_height;
 } AuroraRenderSize;

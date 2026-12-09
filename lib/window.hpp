@@ -77,5 +77,7 @@ void lock_present_aspect_ratio(int width, int height);
 void unlock_present_aspect_ratio();
 bool get_present_aspect_ratio(float& aspect) noexcept;
 AuroraRenderSize render_size_for_scale(float scale) noexcept;
+// Logical (640x528-space) size of the area the game's display copy takes; Auto resolution uses it.
+void set_display_copy_source(uint32_t width, uint32_t height) noexcept;
 void set_background_input(bool value);
 }; // namespace aurora::window

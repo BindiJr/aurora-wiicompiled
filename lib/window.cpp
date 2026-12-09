@@ -69,6 +69,8 @@ std::atomic_bool g_forceAspect169{false};
 std::atomic_bool g_presentSurfaceFill = false;
 std::atomic_int g_presentAspectWidth{0};
 std::atomic_int g_presentAspectHeight{0};
+// Display copy source size in logical pixels, packed width << 32 | height (0 until the first copy).
+std::atomic_uint64_t g_displayCopySource{0};
 AuroraWindowSize g_windowSize;
 std::vector<AuroraEvent> g_events;
 std::deque<std::string> g_eventStrings;
@@ -257,6 +259,11 @@ Vec2<int> scale_frame_buffer_to_aspect(int w, int h, float scale, float aspect) 
   return {static_cast<int>(size.width), static_cast<int>(size.height)};
 }
 
+Vec2<uint32_t> display_copy_source() noexcept {
+  const uint64_t packed = g_displayCopySource.load(std::memory_order_acquire);
+  return {static_cast<uint32_t>(packed >> 32), static_cast<uint32_t>(packed & 0xffffffffull)};
+}
+
 // Shape (width / height) of the area the picture is shown in, from the display policy: 16:9 bars,
 // the whole window (stretch), or a locked aspect such as 4:3. 0 when none of them is set, in which
 // case the picture keeps the frame buffer's own shape.
@@ -279,7 +286,7 @@ float shown_aspect(int nativeW, int nativeH) noexcept {
 }
 
 // Render size for a resolution multiplier (0 = Auto) in a window of nativeW x nativeH pixels.
-// Auto renders one pixel per window pixel of the shown picture, so nothing is stretched or scaled.
+// Auto renders so the picture (the display copy) has one pixel per window pixel where it is shown.
 // A multiplier scales the Wii's 640x528 height and widens it to the shown shape, so its pixels stay
 // square too; only its size differs from the window's (upscaled or downscaled when shown).
 Vec2<int> frame_buffer_size(int nativeW, int nativeH, float scale, Vec2<int>& shown) noexcept {
@@ -301,8 +308,19 @@ Vec2<int> frame_buffer_size(int nativeW, int nativeH, float scale, Vec2<int>& sh
     }
     shown = {w, h};
   }
-  if (scale <= 0.f || baseW == 0 || baseH == 0 || aspect <= 0.f) {
+  if (baseW == 0 || baseH == 0 || aspect <= 0.f) {
     return shown;
+  }
+  if (scale <= 0.f) {
+    // The picture on screen is the game's display copy, which covers only part of the render
+    // (MKW races: 608x456 of 640x528). Render that much larger, so the copy lands on the window one
+    // pixel to one pixel instead of being enlarged unevenly (blurry, shimmering floors).
+    const auto [visW, visH] = display_copy_source();
+    if (visW == 0 || visH == 0 || visW > baseW || visH > baseH) {
+      return shown;
+    }
+    return {static_cast<int>(std::lround(static_cast<double>(shown.x) * baseW / visW)),
+            static_cast<int>(std::lround(static_cast<double>(shown.y) * baseH / visH))};
   }
   return scale_frame_buffer_to_aspect(static_cast<int>(baseW), static_cast<int>(baseH), scale, aspect);
 }
@@ -1232,6 +1250,16 @@ void unlock_present_aspect_ratio() {
   request_frame_buffer_resize();
 }
 
+void set_display_copy_source(uint32_t width, uint32_t height) noexcept {
+  const uint64_t packed = (static_cast<uint64_t>(width) << 32) | height;
+  if (g_displayCopySource.exchange(packed, std::memory_order_acq_rel) == packed) {
+    return;
+  }
+  if (g_frameBufferScale.load(std::memory_order_acquire) <= 0.f) {
+    request_frame_buffer_resize();
+  }
+}
+
 AuroraRenderSize render_size_for_scale(float scale) noexcept {
   AuroraRenderSize result{};
   if (g_window == nullptr) {
@@ -1253,6 +1281,15 @@ AuroraRenderSize render_size_for_scale(float scale) noexcept {
 #endif
   result.shown_width = static_cast<uint32_t>(std::max(shown.x, 0));
   result.shown_height = static_cast<uint32_t>(std::max(shown.y, 0));
+  const auto [baseW, baseH] = vi::configured_fb_size();
+  const auto [visW, visH] = display_copy_source();
+  if (baseW > 0 && baseH > 0 && visW > 0 && visH > 0 && visW <= baseW && visH <= baseH) {
+    result.picture_width = static_cast<uint32_t>(std::lround(static_cast<double>(result.width) * visW / baseW));
+    result.picture_height = static_cast<uint32_t>(std::lround(static_cast<double>(result.height) * visH / baseH));
+  } else {
+    result.picture_width = result.width;
+    result.picture_height = result.height;
+  }
   return result;
 }
 

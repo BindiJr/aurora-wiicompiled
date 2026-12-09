@@ -158,6 +158,8 @@ void copy_disp(GXBool clear, u32 copyControl) noexcept {
                              .clampBottom = (copyControl & GX_CLAMP_BOTTOM) != 0,
                          });
   g_gxState.displayCopyProduced = true;
+  // Auto resolution sizes the render so this copy fills the window one pixel to one pixel.
+  window::set_display_copy_source(static_cast<uint32_t>(src.width), static_cast<uint32_t>(src.height));
 }
 
 void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
