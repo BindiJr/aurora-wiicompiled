@@ -737,9 +737,8 @@ void initialize() {
         create_depth_snapshot_pipeline(DepthSnapshotShader, g_depthSnapshotBindGroupLayout, "Depth Snapshot");
     g_depthSnapshotPipelineMS =
         create_depth_snapshot_pipeline(DepthSnapshotShaderMS, g_depthSnapshotBindGroupLayoutMS, "Depth Snapshot MS");
-    if (webgpu::g_graphicsConfig.msaaSamples > 1) {
-      g_depthResolvePipeline = create_depth_resolve_pipeline(g_depthSnapshotBindGroupLayoutMS);
-    }
+    // Made even without MSAA at start: MSAA can be turned on during play (aurora_set_msaa).
+    g_depthResolvePipeline = create_depth_resolve_pipeline(g_depthSnapshotBindGroupLayoutMS);
   }
 
   static constexpr wgpu::SamplerDescriptor nearestSamplerDescriptor{
