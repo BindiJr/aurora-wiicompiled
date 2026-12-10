@@ -13,6 +13,7 @@ struct SDL_Window;
 
 namespace aurora::webgpu {
 inline constexpr wgpu::TextureFormat NormalBufferFormat = wgpu::TextureFormat::RGB10A2Unorm;
+inline constexpr wgpu::TextureFormat RacerMaskFormat = wgpu::TextureFormat::R8Unorm;
 
 struct GraphicsConfig {
   wgpu::SurfaceConfiguration surfaceConfiguration;
@@ -52,6 +53,16 @@ extern TextureWithSampler g_frameBuffer;
 extern TextureWithSampler g_frameBufferResolved;
 extern TextureWithSampler g_depthBuffer;
 extern TextureWithSampler g_normalBuffer;
+// Racer mask (night readability, doc 57): an extra scene attachment, R8, at the frame buffer's size and sample
+// count, while the option is on (aurora_set_bloom_racer_mask / AURORA_BLOOM_RACER_MASK=1). The bloom reads
+// racer_mask_sample_view() (the resolved mask with MSAA).
+bool racer_mask_enabled() noexcept;
+void set_racer_mask(bool enabled) noexcept;
+// Makes the mask textures match the frame buffer; false while the option is off. Recording thread.
+bool ensure_racer_mask() noexcept;
+const TextureWithSampler& racer_mask() noexcept;
+wgpu::TextureView racer_mask_resolve_view() noexcept; // null without MSAA
+wgpu::TextureView racer_mask_sample_view() noexcept;
 extern wgpu::RenderPipeline g_CopyPipeline;
 extern wgpu::RenderPipeline g_CopyDimmedPipeline;
 extern wgpu::RenderPipeline g_CopyPremultipliedAlphaPipeline;

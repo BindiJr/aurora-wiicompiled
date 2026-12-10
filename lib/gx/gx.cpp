@@ -487,7 +487,9 @@ wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::Ren
   for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
     colorTargets[i] = {
         .format = layout.colorAttachments[i].format,
-        .writeMask = layout.colorAttachments[i].semantic == gfx::ColorAttachmentSemantic::Normal && writesDepth
+        .writeMask = (layout.colorAttachments[i].semantic == gfx::ColorAttachmentSemantic::Normal ||
+                      layout.colorAttachments[i].semantic == gfx::ColorAttachmentSemantic::RacerMask) &&
+                             writesDepth
                          ? wgpu::ColorWriteMask::All
                          : wgpu::ColorWriteMask::None,
     };
@@ -546,13 +548,16 @@ void apply_per_pixel_lighting(ShaderConfig& config) noexcept {
     lit = lit || cc.lightingEnabled;
   }
   config.perPixelLighting = lit && per_pixel_lighting();
+  const bool pixel = pixel_light_maps();
+  const bool mask = webgpu::racer_mask_enabled();
   bool nrm = false;
-  if (pixel_light_maps() && config.lineMode == 0) {
+  if ((pixel || mask) && config.lineMode == 0) {
     for (const auto& tcg : config.tcgs) {
       nrm = nrm || (tcg.src == GX_TG_NRM && tcg.normalize && (tcg.type == GX_TG_MTX3x4 || tcg.type == GX_TG_MTX2x4));
     }
   }
-  config.pixelNrmTexgen = nrm;
+  config.pixelNrmTexgen = nrm && pixel;
+  config.racerMask = nrm && mask;
 }
 
 namespace {

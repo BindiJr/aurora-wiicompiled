@@ -533,6 +533,14 @@ RenderTargetLayout scene_render_target_layout() noexcept {
         .height = webgpu::g_normalBuffer.size.height,
     };
   }
+  if (webgpu::ensure_racer_mask()) {
+    layout.colorAttachments[layout.colorAttachmentCount++] = {
+        .semantic = ColorAttachmentSemantic::RacerMask,
+        .format = webgpu::RacerMaskFormat,
+        .width = webgpu::racer_mask().size.width,
+        .height = webgpu::racer_mask().size.height,
+    };
+  }
   finalize_render_target_layout(layout);
   return layout;
 }

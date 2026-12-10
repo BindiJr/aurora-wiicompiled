@@ -537,7 +537,10 @@ struct ShaderConfig {
   // Normal-based texgens with normalize (EGG light maps, env maps) evaluated per pixel (night readability,
   // aurora_set_lightmap_pixel / AURORA_LIGHTMAP_PIXEL); only set while the option is on.
   u8 pixelNrmTexgen : 1 = false;
-  u8 pad1 : 3 = 0;
+  // Writes 1 to the racer mask (light-mapped racers, i.e. a normalized normal-based texgen) while the
+  // bloom racer mask is on (webgpu::racer_mask_enabled); only set then.
+  u8 racerMask : 1 = false;
+  u8 pad1 : 2 = 0;
   u8 zTextureOp : 2 = GX_ZT_DISABLE;
   u8 zTextureFormat : 2 = 0;
   u8 forceAlphaOne : 1 = false;
@@ -662,7 +665,8 @@ wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::Ren
                                     const PipelineOptions& options, ArrayRef<wgpu::VertexBufferLayout> vtxBuffers,
                                     wgpu::ShaderModule shader, const char* label) noexcept;
 std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlphaMode,
-                                uint32_t normalAttachment = UINT32_MAX) noexcept;
+                                uint32_t normalAttachment = UINT32_MAX,
+                                uint32_t maskAttachment = UINT32_MAX) noexcept;
 wgpu::ShaderModule build_shader(const ShaderConfig& config, const gfx::RenderTargetLayout& layout,
                                 DstAlphaMode dstAlphaMode) noexcept;
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept;

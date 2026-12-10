@@ -1008,7 +1008,7 @@ bool is_new_shader(gfx::ShaderRef hash) {
 } // namespace
 
 std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlphaMode,
-                                uint32_t normalAttachment) noexcept {
+                                uint32_t normalAttachment, uint32_t maskAttachment) noexcept {
   ZoneScoped;
   const auto hash = xxh3_hash(dstAlphaMode, xxh3_hash(normalAttachment, xxh3_hash(config)));
   const auto info = build_shader_info(config);
@@ -1978,15 +1978,24 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
   std::string fragmentOutput;
   std::string_view fragmentOutputType = "@location(0) vec4f"sv;
   std::string fragmentReturn = "\n    return prev;"s;
-  if (normalAttachment != UINT32_MAX) {
-    fragmentOutput = fmt::format(
-        "\nstruct FragmentOutput {{\n"
-        "    @location(0) color: vec4f,\n"
-        "    @location({}) normal: vec4f,\n"
-        "}};\n",
-        normalAttachment);
+  if (normalAttachment != UINT32_MAX || maskAttachment != UINT32_MAX) {
+    std::string members = "    @location(0) color: vec4f,\n";
+    if (normalAttachment != UINT32_MAX) {
+      members += fmt::format("    @location({}) normal: vec4f,\n", normalAttachment);
+    }
+    if (maskAttachment != UINT32_MAX) {
+      members += fmt::format("    @location({}) racer_mask: vec4f,\n", maskAttachment);
+    }
+    fragmentOutput = fmt::format("\nstruct FragmentOutput {{\n{}}};\n", members);
     fragmentOutputType = "FragmentOutput"sv;
     fragmentReturn = "\n    var out: FragmentOutput;\n    out.color = prev;";
+    // Racer mask (night readability, doc 57): 1 for light-mapped racers (ShaderConfig::racerMask), 0 for any
+    // other surface that writes depth, so a racer hidden behind something drops out of the mask.
+    if (maskAttachment != UINT32_MAX) {
+      fragmentReturn += config.racerMask ? "\n    out.racer_mask = vec4f(1.0);" : "\n    out.racer_mask = vec4f(0.0);";
+    }
+  }
+  if (normalAttachment != UINT32_MAX) {
     if (useNormalTarget) {
       fragmentReturn +=
           "\n    let nrm_len_sq = dot(in.mv_nrm, in.mv_nrm);"
@@ -1995,6 +2004,8 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
     } else {
       fragmentReturn += "\n    out.normal = vec4f(0.5, 0.5, 0.5, 0.0);";
     }
+  }
+  if (normalAttachment != UINT32_MAX || maskAttachment != UINT32_MAX) {
     fragmentReturn += "\n    return out;";
   }
 
@@ -2434,17 +2445,23 @@ wgpu::ShaderModule build_shader(const ShaderConfig& config, const gfx::RenderTar
                                 DstAlphaMode dstAlphaMode) noexcept {
   ZoneScoped;
   uint32_t normalAttachment = UINT32_MAX;
+  uint32_t maskAttachment = UINT32_MAX;
   for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
     if (layout.colorAttachments[i].semantic == gfx::ColorAttachmentSemantic::Normal) {
       normalAttachment = i;
+    } else if (layout.colorAttachments[i].semantic == gfx::ColorAttachmentSemantic::RacerMask) {
+      maskAttachment = i;
     }
   }
   // Use the complete configuration as the key, including collision-safe equality.
   std::string key(reinterpret_cast<const char*>(&config), sizeof(config));
   key.append(reinterpret_cast<const char*>(&normalAttachment), sizeof(normalAttachment));
   key.append(reinterpret_cast<const char*>(&dstAlphaMode), sizeof(dstAlphaMode));
+  if (maskAttachment != UINT32_MAX) { // only while the racer mask is on, so keys are unchanged otherwise
+    key.append(reinterpret_cast<const char*>(&maskAttachment), sizeof(maskAttachment));
+  }
   const auto shared = shaderModules.get_or_create(key, [&] {
-    const auto shaderSource = build_shader_source(config, dstAlphaMode, normalAttachment);
+    const auto shaderSource = build_shader_source(config, dstAlphaMode, normalAttachment, maskAttachment);
     const auto hash = xxh3_hash(dstAlphaMode, xxh3_hash(normalAttachment, xxh3_hash(config)));
     wgpu::ShaderSourceWGSL wgslDescriptor{};
     wgslDescriptor.code = shaderSource.c_str();

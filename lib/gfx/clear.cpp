@@ -49,6 +49,9 @@ fn vs_main(@builtin(vertex_index) vtxIdx: u32) -> VertexOutput {
     if (config.clearDepth && layout.colorAttachments[i].semantic == ColorAttachmentSemantic::Normal) {
       outputs += fmt::format("    @location({0}) normal{0}: vec4f,\n", i);
       values += fmt::format("    out.normal{} = vec4f(0.0);\n", i);
+    } else if (config.clearDepth && layout.colorAttachments[i].semantic == ColorAttachmentSemantic::RacerMask) {
+      outputs += fmt::format("    @location({0}) mask{0}: vec4f,\n", i);
+      values += fmt::format("    out.mask{} = vec4f(0.0);\n", i);
     }
   }
   if (!outputs.empty()) {
@@ -106,7 +109,8 @@ wgpu::RenderPipeline create_pipeline(const PipelineConfig& config, const RenderT
   for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
     colorTargets[i] = {
         .format = layout.colorAttachments[i].format,
-        .writeMask = config.clearDepth && layout.colorAttachments[i].semantic == ColorAttachmentSemantic::Normal
+        .writeMask = config.clearDepth && (layout.colorAttachments[i].semantic == ColorAttachmentSemantic::Normal ||
+                                           layout.colorAttachments[i].semantic == ColorAttachmentSemantic::RacerMask)
                          ? wgpu::ColorWriteMask::All
                          : wgpu::ColorWriteMask::None,
     };
