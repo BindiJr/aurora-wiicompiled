@@ -199,8 +199,8 @@ fn fs_lm(in: VertexOutput) -> @location(0) vec4f {
     } else if (mode > 4.5) {
         // soft: the light map's highlights rolled off in linear light (shoulder from knee k to limit L),
         // so the lift that keeps racers readable stays and the hot, saturated top end goes
-        let k = 0.25;
-        let L = 0.5;
+        let k = P.knee.y;
+        let L = max(P.knee.z, k + 0.01);
         let x = to_linear(c);
         let y = select(x, vec3f(k) + (L - k) * (vec3f(1.0) - exp(-(x - vec3f(k)) / (L - k))), x > vec3f(k));
         c = to_gamma(y);
@@ -556,6 +556,8 @@ struct EnvConfig {
   float rimPower = 4.f;
   float rimStrength = 0.2f;
   int trace = 0;
+  float softKnee = 0.2f;
+  float softLimit = 0.4f;
 };
 const EnvConfig& env() {
   static const EnvConfig config = [] {
@@ -571,6 +573,13 @@ const EnvConfig& env() {
       if (std::sscanf(v, "%f,%f", &p, &s) >= 1) {
         c.rimPower = p;
         c.rimStrength = s;
+      }
+    }
+    if (const char* v = std::getenv("AURORA_LIGHTMAP_SOFT")) {
+      float k = c.softKnee, l = c.softLimit;
+      if (std::sscanf(v, "%f,%f", &k, &l) == 2) {
+        c.softKnee = k;
+        c.softLimit = l;
       }
     }
     if (const char* v = std::getenv("AURORA_LIGHTMAP_TRACE")) {
@@ -662,7 +671,9 @@ void after_copy(const gfx::TextureHandle& tex, GXTexFmt format, const void* dest
     }
   }
   const auto& e = env();
-  const bloom::SoftParams params{{static_cast<float>(m), e.gain, e.rimPower, e.rimStrength}};
+  // mode 5 (soft): y = knee, z = limit, in linear light (AURORA_LIGHTMAP_SOFT=knee,limit)
+  const bloom::SoftParams params = m == 5 ? bloom::SoftParams{{5.f, e.softKnee, e.softLimit, 0.f}}
+                                          : bloom::SoftParams{{static_cast<float>(m), e.gain, e.rimPower, e.rimStrength}};
   const Payload payload{tex.get(), gfx::push_uniform(reinterpret_cast<const uint8_t*>(&params), sizeof(params))};
   bloom::keep_alive(tex);
   gfx::push_encoder_task_from_fifo(g_task, &payload, sizeof(payload));
