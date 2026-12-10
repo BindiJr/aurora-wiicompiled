@@ -26,6 +26,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -433,7 +434,13 @@ uint64_t expected_uniform_bytes(uint32_t views, uint32_t interpolationFps) noexc
   const double mib = (4.0 + 0.45 * views + 1.38 * views * slots) * 1.3;
   constexpr uint64_t Granule = 8ull << 20;
   const auto bytes = static_cast<uint64_t>(mib * 1024.0 * 1024.0);
-  const uint64_t rounded = (bytes + Granule - 1) / Granule * Granule;
+  uint64_t rounded = (bytes + Granule - 1) / Granule * Granule;
+  // AURORA_UNIFORM_MIN_MIB=<n> (testing, B34): never size below n MiB, to measure peaks without running short.
+  static const uint64_t sMinBytes = [] {
+    const char* v = std::getenv("AURORA_UNIFORM_MIN_MIB");
+    return v != nullptr ? static_cast<uint64_t>(std::strtoull(v, nullptr, 10)) << 20 : 0ull;
+  }();
+  rounded = std::max(rounded, sMinBytes);
   return std::clamp(rounded, UniformBufferSize, MaxUniformBufferSize);
 }
 
