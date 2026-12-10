@@ -800,6 +800,9 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   if (bloom::tracing()) [[unlikely]] {
     bloom::trace_draw(prim, vtxCount);
   }
+  if (lightmap::gTraceDraws > 0) [[unlikely]] {
+    lightmap::trace_draw(prim, vtxCount);
+  }
 
   DrawImmediateData immediates{.vtxStart = vertRange.offset, .currentPnMtx = state.currentPnMtx};
   for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {

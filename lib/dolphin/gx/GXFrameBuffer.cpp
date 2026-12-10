@@ -201,6 +201,8 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
                          });
   if ((bloom::gPhase & 0xFFu) == 0) [[unlikely]] {
     bloom::after_copy(copy.handle, texCopyFmt);
+  } else if ((bloom::gPhase & 0xFFu) == lightmap::PhaseCopy) [[unlikely]] {
+    lightmap::after_copy(copy.handle, texCopyFmt, dest);
   }
 }
 } // namespace aurora::gx

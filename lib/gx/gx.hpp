@@ -609,6 +609,15 @@ void after_copy(const gfx::TextureHandle& tex, GXTexFmt format) noexcept;
 inline bool tracing() noexcept { return (gPhase & PhaseTraceBit) != 0; }
 } // namespace bloom
 
+// Light maps (bloom.cpp): the runtime marks EGG::LightTexture::CopyFromEFB with bloom phase PhaseCopy; each
+// light-map copy can be redrawn (night readability options) and traced.
+namespace lightmap {
+constexpr u32 PhaseCopy = 0x10u;
+inline int gTraceDraws = 0; // testing only (AURORA_LIGHTMAP_TRACE): draws sampling a light map still to log
+void after_copy(const gfx::TextureHandle& tex, GXTexFmt format, const void* dest) noexcept;
+void trace_draw(u32 prim, u32 vtxCount) noexcept;
+} // namespace lightmap
+
 void set_per_pixel_lighting(bool enabled) noexcept;
 
 struct GXBindGroups {
