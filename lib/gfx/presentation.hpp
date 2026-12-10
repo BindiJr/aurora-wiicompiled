@@ -4,15 +4,18 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace aurora::gfx::presentation {
 // Records a successful surface present. `duplicated` marks a present that repeated the previous
 // image instead of showing new motion, `interpolated` one that showed an interpolated slot rather
 // than the native frame, and `waitNanos` how long acquiring and presenting the surface blocked.
 void record_present(bool duplicated, bool interpolated = false, uint64_t waitNanos = 0, uint64_t deadlineNanos = 0,
-                    uint64_t readyNanos = 0, uint64_t wakeNanos = 0, uint64_t presentCallNanos = 0) noexcept;
+                    uint64_t readyNanos = 0, uint64_t wakeNanos = 0, uint64_t presentCallNanos = 0,
+                    uint64_t acquireNanos = 0, uint64_t acquireStartNanos = 0, uint64_t contentNanos = 0) noexcept;
 // Counts an interpolated slot that was dropped instead of presented.
-void record_skipped_slot() noexcept;
+// admitRefused: dropped as surplus to the display rate; otherwise it was already too late to show.
+void record_skipped_slot(bool admitRefused) noexcept;
 uint32_t copy_present_history(AuroraPresentSample* samples, uint32_t capacity) noexcept;
 AuroraPresentTiming snapshot_timing() noexcept;
 
@@ -37,6 +40,16 @@ bool producer_paced() noexcept;
 bool admit_display_present(uint64_t atNanos) noexcept;
 // Reports how long acquiring and presenting the surface blocked.
 void report_display_present_wait(uint64_t waitNanos) noexcept;
+// The display's vblank grid: the last vblank and the refresh period, on the now_nanos() clock.
+struct VBlankGrid {
+  uint64_t vblankNanos = 0;
+  uint64_t periodNanos = 0;
+  // The first vblank strictly after `atNanos`.
+  uint64_t first_after(uint64_t atNanos) const noexcept;
+};
+// The vblank grid of the display the window is on, where the platform reports one (Windows: DWM
+// composition timing, trusted only when its period matches the window's display refresh).
+std::optional<VBlankGrid> display_vblank_grid() noexcept;
 // Whether the display refreshes fast enough to show frames between native frames `intervalNanos` apart.
 bool display_shows_interpolation(uint64_t intervalNanos) noexcept;
 

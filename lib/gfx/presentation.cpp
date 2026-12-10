@@ -22,6 +22,7 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <dwmapi.h>
 #endif
 
 namespace aurora::gfx::presentation {
@@ -37,6 +38,10 @@ struct PresentTimingSample {
   int64_t wakeLateNanos = 0;
   bool duplicated = false;
   bool interpolated = false;
+  uint64_t acquireNanos = 0;
+  uint64_t presentCallNanos = 0;
+  uint64_t acquireStartNanos = 0;
+  uint64_t contentNanos = 0;
 };
 
 std::mutex g_timingMutex;
@@ -46,6 +51,7 @@ size_t g_timingSampleCount = 0;
 std::optional<PresentClock::time_point> g_lastPresent;
 uint64_t g_totalPresentCount = 0;
 std::atomic_uint64_t g_skippedSlotCount = 0;
+std::atomic_uint64_t g_skippedAdmitCount = 0;
 
 std::atomic_uint64_t g_scheduleBaseNanos = 0;
 std::atomic_uint64_t g_scheduleIntervalNanos = 0;
@@ -74,7 +80,8 @@ std::atomic<AuroraGuestWriteNotifyCallback> g_guestWriteNotify = nullptr;
 } // namespace
 
 void record_present(bool duplicated, bool interpolated, uint64_t waitNanos, uint64_t deadlineNanos,
-                    uint64_t readyNanos, uint64_t wakeNanos, uint64_t presentCallNanos) noexcept {
+                    uint64_t readyNanos, uint64_t wakeNanos, uint64_t presentCallNanos,
+                    uint64_t acquireNanos, uint64_t acquireStartNanos, uint64_t contentNanos) noexcept {
   const auto now = PresentClock::now();
   // Lateness is measured at the Present call: in FIFO modes Present itself blocks for vblank, and
   // counting that would flag nearly every present as late.
@@ -98,13 +105,22 @@ void record_present(bool duplicated, bool interpolated, uint64_t waitNanos, uint
       .wakeLateNanos = deadlineNanos != 0 && wakeNanos != 0 ? static_cast<int64_t>(wakeNanos) - static_cast<int64_t>(deadlineNanos) : 0,
       .duplicated = duplicated,
       .interpolated = interpolated,
+      .acquireNanos = acquireNanos,
+      .presentCallNanos = presentCallNanos,
+      .acquireStartNanos = acquireStartNanos,
+      .contentNanos = contentNanos,
   };
   g_timingWriteIndex = (g_timingWriteIndex + 1) % g_timingSamples.size();
   g_timingSampleCount = std::min(g_timingSampleCount + 1, g_timingSamples.size());
   ++g_totalPresentCount;
 }
 
-void record_skipped_slot() noexcept { g_skippedSlotCount.fetch_add(1, std::memory_order_relaxed); }
+void record_skipped_slot(bool admitRefused) noexcept {
+  g_skippedSlotCount.fetch_add(1, std::memory_order_relaxed);
+  if (admitRefused) {
+    g_skippedAdmitCount.fetch_add(1, std::memory_order_relaxed);
+  }
+}
 
 uint32_t copy_present_history(AuroraPresentSample* samples, uint32_t capacity) noexcept {
   if (samples == nullptr || capacity == 0) {
@@ -127,6 +143,10 @@ uint32_t copy_present_history(AuroraPresentSample* samples, uint32_t capacity) n
         .wakeLateMs = static_cast<float>(sample.wakeLateNanos) / 1e6f,
         .interpolated = static_cast<uint8_t>(sample.interpolated ? 1 : 0),
         .duplicated = static_cast<uint8_t>(sample.duplicated ? 1 : 0),
+        .acquireMs = static_cast<float>(sample.acquireNanos) / 1e6f,
+        .presentCallNanos = sample.presentCallNanos,
+        .acquireStartNanos = sample.acquireStartNanos,
+        .contentNanos = sample.contentNanos,
     };
   }
   return static_cast<uint32_t>(count);
@@ -264,6 +284,55 @@ bool display_shows_interpolation(uint64_t intervalNanos) noexcept {
   return period == 0 || intervalNanos == 0 || period * 20 < intervalNanos * 19;
 }
 
+uint64_t VBlankGrid::first_after(uint64_t atNanos) const noexcept {
+  if (periodNanos == 0) {
+    return atNanos;
+  }
+  if (atNanos >= vblankNanos) {
+    return vblankNanos + ((atNanos - vblankNanos) / periodNanos + 1) * periodNanos;
+  }
+  return vblankNanos - (vblankNanos - atNanos - 1) / periodNanos * periodNanos;
+}
+
+std::optional<VBlankGrid> display_vblank_grid() noexcept {
+#if defined(_WIN32)
+  const uint64_t windowPeriod = window::refresh_period_nanos();
+  if (windowPeriod == 0) {
+    return std::nullopt;
+  }
+  using QueryFn = HRESULT(WINAPI*)(HWND, DWM_TIMING_INFO*);
+  static const QueryFn query = [] {
+    const HMODULE dwm = ::LoadLibraryW(L"dwmapi.dll");
+    return dwm != nullptr ? reinterpret_cast<QueryFn>(::GetProcAddress(dwm, "DwmGetCompositionTimingInfo")) : nullptr;
+  }();
+  static const int64_t frequency = [] {
+    LARGE_INTEGER value{};
+    ::QueryPerformanceFrequency(&value);
+    return static_cast<int64_t>(value.QuadPart);
+  }();
+  DWM_TIMING_INFO info{};
+  info.cbSize = sizeof(info);
+  if (query == nullptr || frequency <= 0 || FAILED(query(nullptr, &info)) || info.qpcVBlank == 0) {
+    return std::nullopt;
+  }
+  // The same conversion as steady_clock on Windows (QueryPerformanceCounter based).
+  const auto toNanos = [](uint64_t qpc) {
+    const auto f = static_cast<uint64_t>(frequency);
+    return qpc / f * 1'000'000'000ull + qpc % f * 1'000'000'000ull / f;
+  };
+  const uint64_t period = toNanos(info.qpcRefreshPeriod);
+  // DWM reports the composition timing of the primary display; on another display with a different
+  // refresh rate it says nothing about this window's vblanks.
+  const uint64_t difference = period > windowPeriod ? period - windowPeriod : windowPeriod - period;
+  if (period == 0 || difference * 100 > windowPeriod) {
+    return std::nullopt;
+  }
+  return VBlankGrid{.vblankNanos = toNanos(info.qpcVBlank), .periodNanos = period};
+#else
+  return std::nullopt;
+#endif
+}
+
 bool producer_paced() noexcept { return g_producerPaced.load(std::memory_order_acquire); }
 
 uint64_t now_nanos() noexcept {
@@ -376,6 +445,20 @@ uint32_t aurora_get_present_history(AuroraPresentSample* samples, uint32_t capac
 
 uint64_t aurora_get_skipped_interpolation_slots() {
   return aurora::gfx::presentation::g_skippedSlotCount.load(std::memory_order_relaxed);
+}
+
+uint64_t aurora_get_admit_refused_interpolation_slots() {
+  return aurora::gfx::presentation::g_skippedAdmitCount.load(std::memory_order_relaxed);
+}
+
+bool aurora_get_display_vblank(uint64_t* vblankNanos, uint64_t* periodNanos) {
+  const auto grid = aurora::gfx::presentation::display_vblank_grid();
+  if (!grid || vblankNanos == nullptr || periodNanos == nullptr) {
+    return false;
+  }
+  *vblankNanos = grid->vblankNanos;
+  *periodNanos = grid->periodNanos;
+  return true;
 }
 
 void aurora_set_skip_unready_pipelines(bool enabled) {

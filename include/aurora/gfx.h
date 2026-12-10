@@ -60,6 +60,14 @@ typedef struct {
   // Showed an interpolated slot rather than the native frame.
   uint8_t interpolated;
   uint8_t duplicated;
+  // Of waitMs, how long acquiring the surface texture blocked.
+  float acquireMs;
+  // When the Present call was made (steady clock, 0 if unknown).
+  uint64_t presentCallNanos;
+  // When acquiring the surface texture started (steady clock, 0 if unknown).
+  uint64_t acquireStartNanos;
+  // The time the shown image depicts: its slot's deadline on the retrace grid (0 if unpaced).
+  uint64_t contentNanos;
 } AuroraPresentSample;
 
 const AuroraStats* aurora_get_stats();
@@ -69,6 +77,12 @@ void aurora_get_present_timing(AuroraPresentTiming* timing);
 uint32_t aurora_get_present_history(AuroraPresentSample* samples, uint32_t capacity);
 // Interpolated slots dropped (late or refused by the display pacer) since startup.
 uint64_t aurora_get_skipped_interpolation_slots();
+// Of those, the slots dropped as surplus to the display rate (the rest were already too late).
+uint64_t aurora_get_admit_refused_interpolation_slots();
+// A vblank time (it may lie ahead) and the refresh period of the window's display, steady clock
+// nanoseconds, as the platform reports them right now; single reports can be off by part of a period.
+// Returns false and leaves both untouched where there is no report.
+bool aurora_get_display_vblank(uint64_t* vblankNanos, uint64_t* periodNanos);
 
 // Interpolation health: the per-frame fields describe the last frame, the counters accumulate
 // since it was configured.

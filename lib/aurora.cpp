@@ -541,7 +541,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
     // that work's variable cost cannot push the present late. Holding the acquired texture across the
     // wait is safe: every surface reconfiguration path synchronizes with this worker first.
     const auto present = [&](wgpu::CommandEncoder& encoder, bool finalPresent, bool show, uint64_t presentAt,
-                             bool reportNativeReady) {
+                             bool reportNativeReady, uint64_t contentNanos) {
       if (show && blockingPresent) {
         const wgpu::CommandBufferDescriptor sceneDescriptor{.label = "Scene command buffer"};
         const auto sceneCommands = encoder.Finish(&sceneDescriptor);
@@ -555,6 +555,8 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       wgpu::TextureView currentView;
       auto surfaceStatus = wgpu::SurfaceGetCurrentTextureStatus::Error;
       uint64_t surfaceWaitNanos = 0;
+      uint64_t acquireNanos = 0;
+      uint64_t acquireStartNanos = 0;
       if (show) {
         window::SurfaceLock surfaceLock;
 
@@ -564,6 +566,8 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           const uint64_t acquireStart = gfx::presentation::now_nanos();
           g_surface.GetCurrentTexture(&surfaceTexture);
           surfaceWaitNanos = gfx::presentation::now_nanos() - acquireStart;
+          acquireNanos = surfaceWaitNanos;
+          acquireStartNanos = acquireStart;
           surfaceStatus = surfaceTexture.status;
 
           if (surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal) {
@@ -700,7 +704,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         if (status) {
           gfx::after_present();
           gfx::presentation::record_present(false, !finalPresent, surfaceWaitNanos, presentAt, readyNanos, wakeNanos,
-                                            presentCallNanos);
+                                            presentCallNanos, acquireNanos, acquireStartNanos, contentNanos);
         } else {
           Log.warn("Surface present failed");
           webgpu::release_surface();
@@ -753,24 +757,24 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
     for (uint32_t slot = 0; slot < slots; ++slot) {
       // A slot that would only show after the next one is due adds latency without motion.
       if (const uint64_t next = deadline(slot + 1); next != 0 && gfx::presentation::now_nanos() >= next) {
-        gfx::presentation::record_skipped_slot();
+        gfx::presentation::record_skipped_slot(false);
         continue;
       }
       if (!admit(deadline(slot))) {
-        gfx::presentation::record_skipped_slot();
+        gfx::presentation::record_skipped_slot(true);
         continue;
       }
       const wgpu::CommandEncoderDescriptor slotDescriptor{.label = "Interpolated frame encoder"};
       auto slotEncoder = g_device.CreateCommandEncoder(&slotDescriptor);
       replay.encode(slotEncoder, slot);
-      present(slotEncoder, false, true, deadline(slot), false);
+      present(slotEncoder, false, true, deadline(slot), false, deadline(slot));
     }
     // Without interpolation the native frame holds a steady phase on the retrace grid. A frame that
     // lost its slots while interpolation is on keeps presenting as soon as it is ready.
     const bool steadyNative = slots == 0 && gx::frame_interpolation_fps() == 0 && schedule.intervalNanos != 0;
     const uint64_t nativeDeadline =
         slots != 0 ? deadline(slots) : (steadyNative ? gfx::presentation::native_present_deadline(schedule) : 0);
-    present(encoder, true, admit(nativeDeadline), nativeDeadline, steadyNative);
+    present(encoder, true, admit(nativeDeadline), nativeDeadline, steadyNative, nativeDeadline);
 
     for (auto& callback : afterSubmitCallbacks) {
       if (callback) {
