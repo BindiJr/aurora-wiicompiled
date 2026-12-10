@@ -114,6 +114,7 @@ struct RuntimeEncoderTaskType {
   EncoderTaskCallback callback = nullptr;
   void* userdata = nullptr;
   EncoderTaskCompletionCallback afterSubmit = nullptr;
+  bool replayInInterpolatedFrames = false;
   uint32_t generation = 1;
 };
 
@@ -496,6 +497,7 @@ std::optional<RegisteredEncoderTaskType> find_runtime_encoder_task_type(EncoderT
       .userdata = slot->userdata,
       .afterSubmit = slot->afterSubmit,
       .label = slot->label,
+      .replayInInterpolatedFrames = slot->replayInInterpolatedFrames,
   };
 }
 
@@ -599,6 +601,7 @@ EncoderTaskId register_encoder_task_type(const EncoderTaskDescriptor& desc) {
   slot.callback = desc.callback;
   slot.userdata = desc.userdata;
   slot.afterSubmit = desc.afterSubmit;
+  slot.replayInInterpolatedFrames = desc.replayInInterpolatedFrames;
   return make_draw_type_id(idx, slot.generation);
 }
 

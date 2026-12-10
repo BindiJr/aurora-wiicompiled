@@ -46,6 +46,7 @@ struct RegisteredEncoderTaskType {
   void* userdata = nullptr;
   EncoderTaskCompletionCallback afterSubmit = nullptr;
   std::string label; // for GPU timing zones
+  bool replayInInterpolatedFrames = false;
 };
 
 std::optional<RegisteredDrawType> find_runtime_draw_type(DrawTypeId id);
