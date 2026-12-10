@@ -430,6 +430,59 @@ static TextureWithSampler create_normal_texture(uint32_t width, uint32_t height)
   return {.texture = std::move(texture), .view = std::move(view), .size = size, .format = NormalBufferFormat};
 }
 
+namespace {
+std::atomic_bool sRacerMaskOn = false;
+TextureWithSampler sRacerMask;
+TextureWithSampler sRacerMaskResolved;
+uint32_t sRacerMaskSamples = 0;
+
+TextureWithSampler create_racer_mask_texture(uint32_t width, uint32_t height, uint32_t samples) {
+  const wgpu::Extent3D size{width, height, 1};
+  const wgpu::TextureDescriptor desc{
+      .label = samples > 1 ? "Racer mask (MSAA)" : "Racer mask",
+      .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding,
+      .size = size,
+      .format = RacerMaskFormat,
+      .sampleCount = samples,
+  };
+  auto texture = g_device.CreateTexture(&desc);
+  auto view = texture.CreateView();
+  return {.texture = std::move(texture), .view = std::move(view), .size = size, .format = RacerMaskFormat};
+}
+} // namespace
+
+bool racer_mask_enabled() noexcept {
+  static const bool sEnv = [] {
+    const char* v = std::getenv("AURORA_BLOOM_RACER_MASK");
+    return v != nullptr && v[0] == '1';
+  }();
+  return sEnv || sRacerMaskOn.load(std::memory_order_relaxed);
+}
+
+void set_racer_mask(bool enabled) noexcept { sRacerMaskOn.store(enabled, std::memory_order_relaxed); }
+
+bool ensure_racer_mask() noexcept {
+  if (!racer_mask_enabled() || !g_device || g_frameBuffer.size.width == 0 || g_frameBuffer.size.height == 0) {
+    return false;
+  }
+  const uint32_t samples = g_graphicsConfig.msaaSamples;
+  if (sRacerMask.texture && sRacerMask.size.width == g_frameBuffer.size.width &&
+      sRacerMask.size.height == g_frameBuffer.size.height && sRacerMaskSamples == samples) {
+    return true;
+  }
+  sRacerMask = create_racer_mask_texture(g_frameBuffer.size.width, g_frameBuffer.size.height, samples);
+  sRacerMaskResolved = samples > 1 ? create_racer_mask_texture(g_frameBuffer.size.width, g_frameBuffer.size.height, 1)
+                                   : TextureWithSampler{};
+  sRacerMaskSamples = samples;
+  return true;
+}
+
+const TextureWithSampler& racer_mask() noexcept { return sRacerMask; }
+wgpu::TextureView racer_mask_resolve_view() noexcept { return sRacerMaskSamples > 1 ? sRacerMaskResolved.view : nullptr; }
+wgpu::TextureView racer_mask_sample_view() noexcept {
+  return sRacerMaskSamples > 1 ? sRacerMaskResolved.view : sRacerMask.view;
+}
+
 bool enable_normal_buffer() {
   if (g_graphicsConfig.normalBuffer) {
     return true;
@@ -1267,6 +1320,9 @@ void shutdown() {
   g_depthBuffer = {};
   g_normalBuffer = {};
   g_graphicsConfig.normalBuffer = false;
+  sRacerMask = {};
+  sRacerMaskResolved = {};
+  sRacerMaskSamples = 0;
   g_queue = {};
   g_surface = {};
   g_device = {};

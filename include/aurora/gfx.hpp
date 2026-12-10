@@ -16,6 +16,8 @@ enum class ColorAttachmentSemantic : uint8_t {
   SceneColor,
   Normal,
   Auxiliary,
+  // R8: 1 where a light-mapped racer was drawn last (night readability: bloom leaves racers out, doc 57)
+  RacerMask,
 };
 
 struct ColorAttachmentLayout {

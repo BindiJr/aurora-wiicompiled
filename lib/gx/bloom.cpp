@@ -20,6 +20,7 @@
 
 #include "../gfx/recording.hpp"
 #include "../gfx/texture.hpp"
+#include "../webgpu/gpu.hpp"
 
 #include <aurora/gfx.hpp>
 
@@ -79,12 +80,41 @@ gfx::EncoderTaskId g_blurTask = gfx::InvalidEncoderTask;
 
 struct SoftParams {
   float knee[4]; // threshold (linear luminance), knee half-width, gain, 0
+  // Racer mask (night readability): the screen copy's rectangle in the mask, normalized (x, y, w, h);
+  // w <= 0 = no mask.
+  float maskRect[4] = {0.f, 0.f, 0.f, 0.f};
 };
 struct SoftPayload {
   gfx::TextureRef* src;
   gfx::TextureRef* dst;
   gfx::Range params;
+  WGPUTextureView mask; // kept alive by g_maskViews; null = none
 };
+// Masked threshold without the soft threshold: the game's threshold texture times (1 - racer mask).
+struct MaskPayload {
+  gfx::TextureRef* threshold;
+  gfx::Range params;
+  WGPUTextureView mask;
+};
+// FIFO thread: the racer mask's sampled view at the last pass-0 screen copy, and its rectangle there.
+std::deque<wgpu::TextureView> g_maskViews;
+std::array<float, 4> g_captureMaskRect{};
+WGPUTextureView current_mask_view() {
+  if (!webgpu::racer_mask_enabled()) {
+    return nullptr;
+  }
+  auto view = webgpu::racer_mask_sample_view();
+  if (!view) {
+    return nullptr;
+  }
+  if (g_maskViews.empty() || g_maskViews.back().Get() != view.Get()) {
+    g_maskViews.push_back(view);
+    while (g_maskViews.size() > 8) {
+      g_maskViews.pop_front();
+    }
+  }
+  return view.Get();
+}
 struct BlurPayload {
   gfx::TextureRef* src; // threshold texture (gamma)
   gfx::TextureRef* dst; // glow texture (gamma)
@@ -108,15 +138,34 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VertexOutput {
 
 struct SoftParams {
     knee: vec4f,
+    mask_rect: vec4f,
 };
 
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var<uniform> P: SoftParams;
+@group(0) @binding(3) var mask: texture_2d<f32>;
 
 fn to_linear(c: vec3f) -> vec3f { return pow(max(c, vec3f(0.0)), vec3f(2.2)); }
 fn to_gamma(c: vec3f) -> vec3f { return pow(max(c, vec3f(0.0)), vec3f(1.0 / 2.2)); }
 fn tap(uv: vec2f) -> vec3f { return textureSample(src, samp, uv).rgb; }
+
+// Racer mask over this output texel's footprint (the centre and four taps half a texel out): 1 where a
+// light-mapped racer is the visible surface, so the bloom leaves racers out of its source.
+fn racer_mask(uv: vec2f) -> f32 {
+    if (P.mask_rect.z <= 0.0) {
+        return 0.0;
+    }
+    let h = 0.5 / vec2f(textureDimensions(src));
+    let m = P.mask_rect.xy + uv * P.mask_rect.zw;
+    let o = h * P.mask_rect.zw;
+    var r = textureSampleLevel(mask, samp, m, 0.0).r;
+    r = max(r, textureSampleLevel(mask, samp, m + vec2f(-o.x, -o.y), 0.0).r);
+    r = max(r, textureSampleLevel(mask, samp, m + vec2f(o.x, -o.y), 0.0).r);
+    r = max(r, textureSampleLevel(mask, samp, m + vec2f(-o.x, o.y), 0.0).r);
+    r = max(r, textureSampleLevel(mask, samp, m + vec2f(o.x, o.y), 0.0).r);
+    return clamp(r, 0.0, 1.0);
+}
 
 // Soft-knee threshold on luminance, in linear light (Karis / Unity style), keeps hue.
 @fragment
@@ -127,7 +176,15 @@ fn fs_soft(in: VertexOutput) -> @location(0) vec4f {
     let k = P.knee.y;
     let soft = clamp(l - t + k, 0.0, 2.0 * k);
     let w = max(soft * soft / (4.0 * k + 1e-5), l - t) / max(l, 1e-5);
-    return vec4f(to_gamma(min(c * w * P.knee.z, vec3f(1.0))), 1.0);
+    let keep = 1.0 - racer_mask(in.uv);
+    return vec4f(to_gamma(min(c * w * P.knee.z * keep, vec3f(1.0))), 1.0);
+}
+
+// The game's own threshold result with racers left out (racer mask without the soft threshold).
+@fragment
+fn fs_mask(in: VertexOutput) -> @location(0) vec4f {
+    let s = textureSample(src, samp, in.uv);
+    return vec4f(s.rgb * (1.0 - racer_mask(in.uv)), s.a);
 }
 
 // Dual-filter downsample: the centre and four diagonal bilinear taps (one source texel out).
@@ -215,7 +272,7 @@ fn fs_lm(in: VertexOutput) -> @location(0) vec4f {
 )";
 
 // Render worker only.
-enum class Kind : u8 { Soft, DownFirst, Down, Up, Final, LmCopy, Lm };
+enum class Kind : u8 { Soft, DownFirst, Down, Up, Final, LmCopy, Lm, Mask };
 struct PipelineEntry {
   Kind kind;
   wgpu::TextureFormat format;
@@ -227,6 +284,7 @@ wgpu::BindGroupLayout g_layout;
 wgpu::PipelineLayout g_pipelineLayout;
 wgpu::Sampler g_sampler;
 wgpu::Buffer g_dummyUniform;
+wgpu::TextureView g_dummyMask; // 1x1 black, for passes without the racer mask
 struct LevelSet {
   uint32_t width;
   uint32_t height;
@@ -243,7 +301,7 @@ void init_shared(const wgpu::Device& device) {
   source.code = kShader;
   const wgpu::ShaderModuleDescriptor moduleDesc{.nextInChain = &source, .label = "Bloom"};
   g_module = device.CreateShaderModule(&moduleDesc);
-  const std::array<wgpu::BindGroupLayoutEntry, 3> entries{{
+  const std::array<wgpu::BindGroupLayoutEntry, 4> entries{{
       {.binding = 0,
        .visibility = wgpu::ShaderStage::Fragment,
        .texture = {.sampleType = wgpu::TextureSampleType::Float, .viewDimension = wgpu::TextureViewDimension::e2D}},
@@ -251,6 +309,9 @@ void init_shared(const wgpu::Device& device) {
       {.binding = 2,
        .visibility = wgpu::ShaderStage::Fragment,
        .buffer = {.type = wgpu::BufferBindingType::Uniform, .minBindingSize = sizeof(SoftParams)}},
+      {.binding = 3,
+       .visibility = wgpu::ShaderStage::Fragment,
+       .texture = {.sampleType = wgpu::TextureSampleType::Float, .viewDimension = wgpu::TextureViewDimension::e2D}},
   }};
   const wgpu::BindGroupLayoutDescriptor layoutDesc{.label = "Bloom", .entryCount = entries.size(), .entries = entries.data()};
   g_layout = device.CreateBindGroupLayout(&layoutDesc);
@@ -268,6 +329,13 @@ void init_shared(const wgpu::Device& device) {
                                        .usage = wgpu::BufferUsage::Uniform,
                                        .size = 256};
   g_dummyUniform = device.CreateBuffer(&bufDesc);
+  const wgpu::TextureDescriptor maskDesc{
+      .label = "Bloom no racer mask",
+      .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::RenderAttachment,
+      .size = {1, 1, 1},
+      .format = wgpu::TextureFormat::R8Unorm,
+  };
+  g_dummyMask = device.CreateTexture(&maskDesc).CreateView();
 }
 
 wgpu::RenderPipeline pipeline_for(const wgpu::Device& device, Kind kind, wgpu::TextureFormat format) {
@@ -285,6 +353,7 @@ wgpu::RenderPipeline pipeline_for(const wgpu::Device& device, Kind kind, wgpu::T
   case Kind::Final: entry = "fs_final"; break;
   case Kind::LmCopy: entry = "fs_lm_copy"; break;
   case Kind::Lm: entry = "fs_lm"; break;
+  case Kind::Mask: entry = "fs_mask"; break;
   }
   // The up steps add onto the level below (which holds that level's downsample).
   const wgpu::BlendState add{
@@ -307,11 +376,12 @@ wgpu::RenderPipeline pipeline_for(const wgpu::Device& device, Kind kind, wgpu::T
 
 void run_pass(const wgpu::Device& device, const wgpu::CommandEncoder& cmd, Kind kind, const wgpu::TextureView& src,
               const wgpu::TextureView& dst, wgpu::TextureFormat dstFormat, bool load, const wgpu::Buffer& uniform,
-              gfx::Range params) {
-  const std::array<wgpu::BindGroupEntry, 3> entries{{
+              gfx::Range params, WGPUTextureView mask = nullptr) {
+  const std::array<wgpu::BindGroupEntry, 4> entries{{
       {.binding = 0, .textureView = src},
       {.binding = 1, .sampler = g_sampler},
       {.binding = 2, .buffer = uniform, .offset = params.offset, .size = sizeof(SoftParams)},
+      {.binding = 3, .textureView = mask != nullptr ? wgpu::TextureView{mask} : g_dummyMask},
   }};
   const wgpu::BindGroupDescriptor bgDesc{.label = "Bloom", .layout = g_layout, .entryCount = entries.size(), .entries = entries.data()};
   const auto bindGroup = device.CreateBindGroup(&bgDesc);
@@ -337,8 +407,51 @@ void encode_soft(const gfx::EncoderTaskContext& ctx, const wgpu::CommandEncoder&
   }
   init_shared(ctx.device);
   run_pass(ctx.device, cmd, Kind::Soft, p.src->sampleTextureView, p.dst->attachmentTextureView, p.dst->format, false,
-           ctx.uniformBuffer, p.params);
+           ctx.uniformBuffer, p.params, p.mask);
 }
+
+// Render worker only: scratch copies of threshold textures for the masked threshold.
+struct MaskScratch {
+  uint32_t width;
+  uint32_t height;
+  wgpu::TextureView view;
+};
+std::vector<MaskScratch> g_maskScratch;
+
+void encode_mask(const gfx::EncoderTaskContext& ctx, const wgpu::CommandEncoder& cmd, const void* payload, size_t,
+                 void*) {
+  const auto& p = *static_cast<const MaskPayload*>(payload);
+  if (p.threshold == nullptr || p.mask == nullptr) {
+    return;
+  }
+  init_shared(ctx.device);
+  const uint32_t w = p.threshold->size.width;
+  const uint32_t h = p.threshold->size.height;
+  wgpu::TextureView scratch;
+  for (const auto& s : g_maskScratch) {
+    if (s.width == w && s.height == h) {
+      scratch = s.view;
+    }
+  }
+  if (!scratch) {
+    const wgpu::TextureDescriptor desc{
+        .label = "Bloom mask scratch",
+        .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::RenderAttachment,
+        .size = {w, h, 1},
+        .format = wgpu::TextureFormat::RGBA16Float,
+    };
+    scratch = ctx.device.CreateTexture(&desc).CreateView();
+    if (g_maskScratch.size() >= 16) {
+      g_maskScratch.erase(g_maskScratch.begin());
+    }
+    g_maskScratch.push_back({w, h, scratch});
+  }
+  run_pass(ctx.device, cmd, Kind::LmCopy, p.threshold->sampleTextureView, scratch, wgpu::TextureFormat::RGBA16Float,
+           false, g_dummyUniform, gfx::Range{});
+  run_pass(ctx.device, cmd, Kind::Mask, scratch, p.threshold->attachmentTextureView, p.threshold->format, false,
+           ctx.uniformBuffer, p.params, p.mask);
+}
+gfx::EncoderTaskId g_maskTask = gfx::InvalidEncoderTask;
 
 LevelSet& levels_for(const wgpu::Device& device, uint32_t width, uint32_t height) {
   for (auto& set : g_levels) {
@@ -403,7 +516,25 @@ bool usable(const gfx::TextureHandle& tex) {
 }
 
 void on_threshold_copy() {
-  if (!soft_threshold() || !usable(g_pass.capture) || !usable(g_pass.threshold) || gfx::is_offscreen()) {
+  const bool soft = soft_threshold();
+  const WGPUTextureView mask = current_mask_view();
+  if ((!soft && mask == nullptr) || !usable(g_pass.capture) || !usable(g_pass.threshold) || gfx::is_offscreen()) {
+    return;
+  }
+  if (!soft) {
+    // Racer mask alone: the game's threshold result times (1 - mask), through a scratch copy.
+    if (g_maskTask == gfx::InvalidEncoderTask) {
+      g_maskTask = gfx::register_encoder_task_type({.label = "Bloom racer mask", .callback = &encode_mask});
+      if (g_maskTask == gfx::InvalidEncoderTask) {
+        return;
+      }
+    }
+    SoftParams params{};
+    std::copy(g_captureMaskRect.begin(), g_captureMaskRect.end(), params.maskRect);
+    const MaskPayload payload{g_pass.threshold.get(),
+                              gfx::push_uniform(reinterpret_cast<const uint8_t*>(&params), sizeof(params)), mask};
+    keep_alive(g_pass.threshold);
+    gfx::push_encoder_task_from_fifo(g_maskTask, &payload, sizeof(payload));
     return;
   }
   if (g_softTask == gfx::InvalidEncoderTask) {
@@ -417,9 +548,12 @@ void on_threshold_copy() {
   const float slope = tev_scale(g_gxState.tevStages[0].colorOp.scale);
   const float half = std::min(t + 0.5f / slope, 0.95f); // where the game's glow is half on
   const float tLin = std::pow(half, 2.2f);
-  const SoftParams params{{tLin, 0.5f * tLin, 1.f / std::max(1.f - tLin, 0.05f), 0.f}};
+  SoftParams params{{tLin, 0.5f * tLin, 1.f / std::max(1.f - tLin, 0.05f), 0.f}};
+  if (mask != nullptr) {
+    std::copy(g_captureMaskRect.begin(), g_captureMaskRect.end(), params.maskRect);
+  }
   const SoftPayload payload{g_pass.capture.get(), g_pass.threshold.get(),
-                            gfx::push_uniform(reinterpret_cast<const uint8_t*>(&params), sizeof(params))};
+                            gfx::push_uniform(reinterpret_cast<const uint8_t*>(&params), sizeof(params)), mask};
   keep_alive(g_pass.capture);
   keep_alive(g_pass.threshold);
   gfx::push_encoder_task_from_fifo(g_softTask, &payload, sizeof(payload));
@@ -470,6 +604,13 @@ void after_copy(const gfx::TextureHandle& tex, GXTexFmt format) noexcept {
   }
   if (!g_pass.capture) {
     g_pass.capture = tex;
+    // Where this screen copy sits in the racer mask (same size as the frame buffer).
+    const auto rect = map_logical_scissor(g_gxState.texCopySrc);
+    const auto& fb = webgpu::g_frameBuffer.size;
+    if (fb.width > 0 && fb.height > 0) {
+      g_captureMaskRect = {static_cast<float>(rect.x) / fb.width, static_cast<float>(rect.y) / fb.height,
+                           static_cast<float>(rect.width) / fb.width, static_cast<float>(rect.height) / fb.height};
+    }
   } else if (g_pass.luminanceSeen && !g_pass.threshold) {
     g_pass.threshold = tex;
     on_threshold_copy();
@@ -714,6 +855,8 @@ void aurora_set_lightmap_mode(int mode) {
   aurora::gx::lightmap::sMode.store(mode, std::memory_order_relaxed);
 }
 void aurora_set_lightmap_pixel(bool enabled) { aurora::gx::set_pixel_light_maps(enabled); }
+// Bloom leaves light-mapped racers out of its source (racer mask attachment); takes effect from the next frame.
+void aurora_set_bloom_racer_mask(bool enabled) { aurora::webgpu::set_racer_mask(enabled); }
 void aurora_set_bloom_soft_threshold(bool enabled) {
   aurora::gx::bloom::sSoftThreshold.store(enabled, std::memory_order_relaxed);
 }

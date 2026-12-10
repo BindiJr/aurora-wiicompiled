@@ -127,6 +127,10 @@ void set_efb_targets(RenderPass& pass) {
     if (color.semantic == ColorAttachmentSemantic::Normal) {
       color.size = webgpu::g_normalBuffer.size;
       color.view = webgpu::g_normalBuffer.view;
+    } else if (color.semantic == ColorAttachmentSemantic::RacerMask) {
+      color.size = webgpu::racer_mask().size;
+      color.view = webgpu::racer_mask().view;
+      color.resolveView = webgpu::racer_mask_resolve_view();
     } else {
       AURORA_ASSERT(false, "Scene render-target attachment {} has no backing texture", i);
     }
@@ -1006,7 +1010,8 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
   for (uint32_t i = 0; i < newPass.colorAttachmentCount; ++i) {
     auto& color = newPass.colorAttachments[i];
     color.loadOp = wgpu::LoadOp::Undefined;
-    if (color.semantic == ColorAttachmentSemantic::Normal && clearDepth && fullTarget) {
+    if ((color.semantic == ColorAttachmentSemantic::Normal || color.semantic == ColorAttachmentSemantic::RacerMask) &&
+        clearDepth && fullTarget) {
       color.clear = true;
     } else {
       color.clear = false;
