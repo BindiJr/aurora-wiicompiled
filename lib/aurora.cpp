@@ -654,7 +654,8 @@ void write(Readback& item) {
 // the GPU is done (a frame or two later, no waiting); every 8th pixel of them gives the value stored in the
 // present's sample (AuroraPresentSample.brightness). The rows avoid the split-screen dividers (halves,
 // thirds, quarters). AURORA_BRIGHTNESS_PROBE=0 turns it off.
-// AURORA_TEST_BLACK_PRESENT=<n> (testing): present number n shows a black image (its source is cleared).
+// AURORA_TEST_BLACK_PRESENT=<ms> (testing): the first present that many ms after the first one shows a black
+// image (its source is cleared before it is drawn to the surface).
 namespace brightness_probe {
 constexpr uint32_t Rows = 8;
 constexpr std::array<float, Rows> RowAt{0.11f, 0.21f, 0.30f, 0.42f, 0.57f, 0.70f, 0.81f, 0.91f};
@@ -682,13 +683,16 @@ bool enabled() {
 
 // Testing: clears the present source for one present, before it is drawn to the surface.
 void test_black(const wgpu::CommandEncoder& encoder, const webgpu::TextureWithSampler& source) {
-  static const uint64_t sAt = [] {
+  static const uint64_t sAfterMs = [] {
     const char* v = std::getenv("AURORA_TEST_BLACK_PRESENT");
     return v != nullptr ? std::strtoull(v, nullptr, 10) : 0ull;
   }();
-  if (sAt == 0 || !source.view || gfx::presentation::next_present_number() != sAt) {
+  static const uint64_t sStart = gfx::presentation::now_nanos();
+  static bool sDone = false;
+  if (sAfterMs == 0 || sDone || !source.view || gfx::presentation::now_nanos() - sStart < sAfterMs * 1'000'000ull) {
     return;
   }
+  sDone = true;
   const std::array attachments{
       wgpu::RenderPassColorAttachment{
           .view = source.view,
@@ -703,7 +707,7 @@ void test_black(const wgpu::CommandEncoder& encoder, const webgpu::TextureWithSa
       .colorAttachments = attachments.data(),
   };
   encoder.BeginRenderPass(&descriptor).End();
-  Log.info("AURORA_TEST_BLACK_PRESENT: present {} shows a black image", sAt);
+  Log.info("AURORA_TEST_BLACK_PRESENT: present {} shows a black image", gfx::presentation::next_present_number());
 }
 
 // Records the row copies; nullptr when the image can't be sampled or every buffer is still in flight.
