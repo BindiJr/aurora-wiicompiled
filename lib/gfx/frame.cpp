@@ -1023,6 +1023,7 @@ void end_frame(EndFrameCallback callback) {
     if (callback) {
       callback(encoder, std::move(afterSubmitCallbacks), replay);
     }
+    recycle_command_lists(packet.renderPasses); // their capacity is reused by the next frames' passes
     packet = {};
 
     g_frameSlots.release(frameSlot);

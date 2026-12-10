@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <ranges>
@@ -74,6 +75,32 @@ struct FrameRecorder {
 };
 
 FrameRecorder g_recorder;
+
+// Command lists of finished frames, kept with their capacity for the next frame's passes. Each EFB pass
+// reserves 2048 commands (about 300 KB) and a race records 70+ passes a frame: allocated and freed every
+// frame, those were ~20 MB of large heap blocks a frame. In a process that compiled its shaders on this run
+// (an empty Dawn cache: the first start after an install or a new build) the process heap makes such
+// blocks slow, and freeing one frame's lists alone took 10-11 ms of the render worker (9 and 12-screen races
+// at 30 fps instead of 60, w/msaa-3x3, Dec 9, 2026). Recording takes its lists here; the render worker
+// gives them back when it resets the frame's packet (recycle_command_lists).
+constexpr size_t MaxPooledCommandLists = 128; // a 12-screen race frame has ~75 passes
+std::mutex g_commandListPoolMutex;
+std::vector<CommandList> g_commandListPool;
+
+CommandList take_command_list(size_t reserve) {
+  CommandList list;
+  {
+    std::lock_guard lock{g_commandListPoolMutex};
+    if (!g_commandListPool.empty()) {
+      list = std::move(g_commandListPool.back());
+      g_commandListPool.pop_back();
+    }
+  }
+  if (list.capacity() < reserve) {
+    list.reserve(reserve);
+  }
+  return list;
+}
 
 std::string pass_label(std::string_view kind) {
 #ifdef AURORA_GFX_DEBUG_GROUPS
@@ -457,7 +484,7 @@ void resume_efb_pass_loading(const RenderPass& prevPass) {
     newPass.colorAttachments[i].loadOp = wgpu::LoadOp::Undefined;
     newPass.colorAttachments[i].clear = false;
   }
-  newPass.commands.reserve(2048);
+  newPass.commands = take_command_list(2048);
   current_render_passes().emplace_back(std::move(newPass));
   ++g_recorder.currentRenderPass;
   push_command(CommandType::SetViewport, Command::Data{.setViewport = g_recorder.cachedViewport});
@@ -517,6 +544,7 @@ void start_offscreen(uint32_t width, uint32_t height) {
       .requireReadyPipelines = true,
   };
   set_single_color_target(newPass, g_recorder.offscreenColor.format, {width, height}, g_recorder.offscreenColor.view);
+  newPass.commands = take_command_list(0);
   current_render_passes().emplace_back(std::move(newPass));
   ++g_recorder.currentRenderPass;
   g_recorder.inOffscreen = true;
@@ -538,6 +566,7 @@ void restore_efb() {
   } else {
     auto& pass = current_render_passes().emplace_back();
     pass.label = pass_label("EFB");
+    pass.commands = take_command_list(0);
     set_efb_targets(pass);
     for (uint32_t i = 0; i < pass.colorAttachmentCount; ++i) {
       pass.colorAttachments[i].clear = false;
@@ -580,6 +609,19 @@ void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
 
 namespace detail {
 
+void recycle_command_lists(RenderPassList& passes) {
+  std::lock_guard lock{g_commandListPoolMutex};
+  for (auto& pass : passes) {
+    if (g_commandListPool.size() >= MaxPooledCommandLists) {
+      break;
+    }
+    if (pass.commands.capacity() != 0) {
+      pass.commands.clear();
+      g_commandListPool.push_back(std::move(pass.commands));
+    }
+  }
+}
+
 void begin_recording(FramePacket& packet, size_t frameSlot) {
   CHECK(!g_recorder.active(), "A recording session is already active");
   if (g_recorder.normalRequested && webgpu::enable_normal_buffer()) {
@@ -595,6 +637,7 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   current_render_passes().emplace_back();
   auto& pass = current_render_passes()[0];
   pass.label = pass_label("EFB");
+  pass.commands = take_command_list(0);
   set_efb_targets(pass);
   pass.colorAttachments[SceneColorAttachmentIndex].clearValue = gx::g_gxState.clearColor;
   pass.clearDepthValue = gx::clear_depth_value();
@@ -836,7 +879,7 @@ void begin_color_pass(const ColorPassDescriptor& desc) {
   color.loadOp = desc.colorLoadOp;
   color.storeOp = desc.colorStoreOp;
   color.clear = desc.colorLoadOp == wgpu::LoadOp::Clear;
-  pass.commands.reserve(128);
+  pass.commands = take_command_list(128);
   frame.renderPasses.emplace_back(std::move(pass));
   g_recorder.currentRenderPass = static_cast<uint32_t>(frame.renderPasses.size() - 1);
 
@@ -974,7 +1017,7 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
     sceneColor.clear = true;
     sceneColor.clearValue = clearColorValue;
   }
-  newPass.commands.reserve(2048);
+  newPass.commands = take_command_list(2048);
   current_render_passes().emplace_back(std::move(newPass));
   ++g_recorder.currentRenderPass;
 
