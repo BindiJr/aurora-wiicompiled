@@ -52,6 +52,8 @@ void note_gfx_event(const std::string& text) noexcept;
 // at the presents of the last second (they were never filled; the F10 overlay counted on its own).
 void note_present_for_stats(bool interpolated) noexcept;
 uint32_t copy_gfx_events(AuroraGfxEvent* events, uint32_t capacity) noexcept;
+// Reads the GPU's memory budget and use into AuroraStats (Windows: DXGI); logs crossing 90% of a budget.
+void poll_video_memory() noexcept;
 // Blocks until `deadlineNanos` with sub-millisecond precision; 0 returns immediately.
 void wait_until(uint64_t deadlineNanos) noexcept;
 
