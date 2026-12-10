@@ -498,6 +498,8 @@ void aurora_set_frame_interpolation_fps(uint32_t targetFps) {
 
 void aurora_set_view_count(uint32_t views) { aurora::gfx::detail::set_expected_views(views); }
 
+void aurora_set_interpolation_size_hint(uint32_t fps) { aurora::gfx::detail::set_interpolation_size_hint(fps); }
+
 uint32_t aurora_get_frame_interpolation_fps() { return aurora::gx::configured_frame_interpolation_fps(); }
 
 void aurora_set_frame_interpolation_source_fps(uint32_t sourceFps) {

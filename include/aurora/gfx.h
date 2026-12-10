@@ -132,6 +132,10 @@ uint32_t aurora_get_frame_interpolation_fps();
 // per-frame uniform staging is sized for it and the interpolation rate before the next frame begins, so the
 // race itself never stalls to grow it. 1 screen, or no interpolation, keeps the 24 MiB start.
 void aurora_set_view_count(uint32_t views);
+// The highest interpolation target the coming race may reach (e.g. 60 when its frame rate is Auto, which can
+// drop to 30 interpolated to 60), set while it loads: the uniform staging is sized for it then, not at the
+// first switch mid-race. 0 = only the target configured now.
+void aurora_set_interpolation_size_hint(uint32_t fps);
 // The guest's frame rate: 60 (default) or 30. At 30, a target of 60 inserts one frame between
 // consecutive guest frames, 120 three. A target of 60 does nothing while the source is 60.
 void aurora_set_frame_interpolation_source_fps(uint32_t sourceFps);

@@ -80,6 +80,8 @@ std::atomic<uint64_t> g_uniformGrowTarget{0};
 // frame that ran short (the safety net); only for the log line.
 std::atomic<bool> g_uniformResizeIsPresize{false};
 std::atomic<uint32_t> g_expectedViews{1};
+// The highest interpolation target the current race may reach (aurora_set_interpolation_size_hint), 0 = none.
+std::atomic<uint32_t> g_interpolationSizeHint{0};
 
 // Race frame-time watch (B15 check): armed when a race's screen count arrives, started by the first frame that
 // stages interpolation copies, it logs the game-thread frame intervals of the next 600 frames (10 s at 60).
@@ -468,7 +470,11 @@ uint64_t expected_uniform_bytes(uint32_t views, uint32_t interpolationFps) noexc
 
 void presize_uniform_range(bool allowShrink) noexcept {
   const uint32_t views = g_expectedViews.load(std::memory_order_acquire);
-  const uint32_t fps = gx::configured_frame_interpolation_fps();
+  // The race may reach a higher rate than it starts at (Auto starts native 60 and can drop to 30 interpolated
+  // to 60): size for that at race load, so the first switch doesn't resize mid-race (564 ms at 8 screens, B34
+  // follow-up). Set by the runtime with aurora_set_interpolation_size_hint.
+  const uint32_t fps =
+      std::max(gx::configured_frame_interpolation_fps(), g_interpolationSizeHint.load(std::memory_order_acquire));
   uint64_t target = expected_uniform_bytes(views, fps);
   // Down only when a race loads (set_expected_views): a race with fewer screens, or interpolation turned down,
   // gives the memory back inside the loading. A rate change during a race (Auto switching between 60 and
@@ -490,6 +496,12 @@ void presize_uniform_range(bool allowShrink) noexcept {
 void set_expected_views(uint32_t views) noexcept {
   g_expectedViews.store(std::max<uint32_t>(views, 1), std::memory_order_release);
   presize_uniform_range(true);
+}
+
+void set_interpolation_size_hint(uint32_t fps) noexcept {
+  if (g_interpolationSizeHint.exchange(fps, std::memory_order_acq_rel) != fps && fps != 0) {
+    presize_uniform_range(false);
+  }
 }
 
 void note_frame_interpolated() noexcept {
