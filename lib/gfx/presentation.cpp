@@ -49,6 +49,7 @@ struct PresentTimingSample {
   bool efbFallback = false;
   float brightness = -1.f;
   uint64_t number = 0;
+  std::array<uint8_t, 96> cells{};
 };
 
 std::mutex g_timingMutex;
@@ -126,7 +127,7 @@ uint64_t next_present_number() noexcept {
   return g_totalPresentCount;
 }
 
-void set_present_brightness(uint64_t presentNumber, float brightness) noexcept {
+void set_present_brightness(uint64_t presentNumber, float brightness, const uint8_t* cells96) noexcept {
   std::lock_guard lock(g_timingMutex);
   // The newest samples: a read-back arrives a frame or two after its present.
   const size_t size = g_timingSamples.size();
@@ -135,6 +136,9 @@ void set_present_brightness(uint64_t presentNumber, float brightness) noexcept {
     auto& sample = g_timingSamples[(g_timingWriteIndex + size - i) % size];
     if (sample.number == presentNumber) {
       sample.brightness = brightness;
+      if (cells96 != nullptr) {
+        std::memcpy(sample.cells.data(), cells96, sample.cells.size());
+      }
       return;
     }
   }
@@ -167,6 +171,7 @@ uint32_t copy_present_history(AuroraPresentSample* samples, uint32_t capacity) n
         .efbFallback = static_cast<uint8_t>(sample.efbFallback ? 1 : 0),
         .brightness = sample.brightness,
     };
+    std::memcpy(samples[i].cells, sample.cells.data(), sizeof(samples[i].cells));
   }
   return static_cast<uint32_t>(count);
 }

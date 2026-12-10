@@ -78,6 +78,9 @@ typedef struct {
   // Mean brightness of the presented image, 0-255, from 8 pixel rows of it read back a frame or two later;
   // -1 while not known yet or when the image could not be sampled (black-frame detection, B36).
   float brightness;
+  // The same per patch of the image: 8 rows (at 11, 21, 30, 42, 57, 70, 81 and 91% of the height) by 12
+  // columns, row by row from the top left, so one screen of a split-screen race can be told from the others.
+  uint8_t cells[96];
 } AuroraPresentSample;
 
 const AuroraStats* aurora_get_stats();

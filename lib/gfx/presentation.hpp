@@ -16,7 +16,7 @@ void record_present(bool duplicated, bool interpolated = false, uint64_t waitNan
 // Black-frame detection (B36): the number the next record_present gives its sample, and the brightness
 // (0-255) of that sample's image once its read-back arrives (any thread; ignored if the sample is gone).
 uint64_t next_present_number() noexcept;
-void set_present_brightness(uint64_t presentNumber, float brightness) noexcept;
+void set_present_brightness(uint64_t presentNumber, float brightness, const uint8_t* cells96) noexcept;
 // Counts an interpolated slot that was dropped instead of presented.
 void record_skipped_slot() noexcept;
 uint32_t copy_present_history(AuroraPresentSample* samples, uint32_t capacity) noexcept;

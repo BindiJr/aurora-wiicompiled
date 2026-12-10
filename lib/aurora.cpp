@@ -774,21 +774,33 @@ void after_submit(Slot* slot) {
                           if (status == wgpu::MapAsyncStatus::Success) {
                             const uint64_t readStart = gfx::presentation::now_nanos();
                             const auto* data = static_cast<const uint8_t*>(slot->buffer.GetConstMappedRange(0, size));
+                            constexpr uint32_t Columns = 12;
                             uint64_t sum = 0;
                             uint32_t count = 0;
+                            std::array<uint8_t, Rows * Columns> cells{};
                             for (uint32_t row = 0; data != nullptr && row < Rows; ++row) {
                               const uint8_t* in = data + static_cast<size_t>(slot->rowBytes) * row;
+                              std::array<uint32_t, Columns> cellSum{};
+                              std::array<uint32_t, Columns> cellCount{};
                               for (uint32_t x = 0; x < slot->width; x += 8, ++count) {
                                 const uint8_t* px = in + static_cast<size_t>(x) * 4;
                                 const uint32_t r = slot->bgra ? px[2] : px[0];
                                 const uint32_t b = slot->bgra ? px[0] : px[2];
-                                sum += (r * 54u + px[1] * 183u + b * 19u) >> 8;
+                                const uint32_t luma = (r * 54u + px[1] * 183u + b * 19u) >> 8;
+                                sum += luma;
+                                const uint32_t column = std::min(Columns - 1u, x * Columns / slot->width);
+                                cellSum[column] += luma;
+                                ++cellCount[column];
+                              }
+                              for (uint32_t column = 0; column < Columns; ++column) {
+                                cells[row * Columns + column] =
+                                    static_cast<uint8_t>(cellCount[column] != 0 ? cellSum[column] / cellCount[column] : 0);
                               }
                             }
                             slot->buffer.Unmap();
                             if (count != 0) {
                               gfx::presentation::set_present_brightness(
-                                  slot->number, static_cast<float>(sum) / static_cast<float>(count));
+                                  slot->number, static_cast<float>(sum) / static_cast<float>(count), cells.data());
                             }
                             g_readNanos.fetch_add(gfx::presentation::now_nanos() - readStart, std::memory_order_relaxed);
                           }
