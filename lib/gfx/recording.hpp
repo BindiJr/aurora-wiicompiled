@@ -3,6 +3,7 @@
 #include "types.hpp"
 
 #include <cstddef>
+#include <deque>
 #include <span>
 #include <utility>
 #include <memory>
@@ -11,6 +12,7 @@
 namespace aurora::gfx::detail {
 
 struct FramePacket;
+struct RenderPass;
 
 struct RecordedFrame {
   FramePacket* packet;
@@ -18,6 +20,8 @@ struct RecordedFrame {
 };
 
 void begin_recording(FramePacket& packet, size_t frameSlot);
+// Gives a finished frame's command lists back to recording, which reuses them with their capacity.
+void recycle_command_lists(std::deque<RenderPass>& passes);
 RecordedFrame end_recording();
 void shutdown_recording();
 void increment_merged_draw_count() noexcept;
