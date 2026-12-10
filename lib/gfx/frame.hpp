@@ -28,6 +28,9 @@ void request_uniform_growth(uint64_t bytes) noexcept;
 // The number of screens the next frames draw (a race's split screen, set while it loads); the uniform range is
 // sized for it and the interpolation rate before the next frame begins.
 void set_expected_views(uint32_t views) noexcept;
+// The highest interpolation target the coming race may reach (its frame-rate setting), so the uniform range is
+// sized for it while the race loads instead of at the first switch; 0 = only what is configured now.
+void set_interpolation_size_hint(uint32_t fps) noexcept;
 // Sizes the uniform range for the expected screens and the configured interpolation rate (also called when
 // that rate changes).
 void presize_uniform_range(bool allowShrink = false) noexcept;
