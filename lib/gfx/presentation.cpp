@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -52,6 +53,11 @@ std::optional<PresentClock::time_point> g_lastPresent;
 uint64_t g_totalPresentCount = 0;
 std::atomic_uint64_t g_skippedSlotCount = 0;
 std::atomic_uint64_t g_skippedAdmitCount = 0;
+std::atomic_bool g_vblankPacedPresents = false;
+// Render worker only.
+uint64_t g_lastShownVblank = 0;
+VBlankGrid g_trackedGrid{};
+uint32_t g_trackedGridOutliers = 0;
 
 std::atomic_uint64_t g_scheduleBaseNanos = 0;
 std::atomic_uint64_t g_scheduleIntervalNanos = 0;
@@ -333,6 +339,64 @@ std::optional<VBlankGrid> display_vblank_grid() noexcept {
 #endif
 }
 
+std::optional<VBlankGrid> tracked_vblank_grid() noexcept {
+  const auto report = display_vblank_grid();
+  if (!report) {
+    return std::nullopt;
+  }
+  const auto period = static_cast<int64_t>(report->periodNanos);
+  const auto tracked = static_cast<int64_t>(g_trackedGrid.periodNanos);
+  if (tracked == 0 || std::abs(period - tracked) * 100 > tracked) {
+    g_trackedGrid = *report;
+    g_trackedGridOutliers = 0;
+    return g_trackedGrid;
+  }
+  // Phase error of the report against the tracked grid, in (-period/2, period/2].
+  int64_t error = (static_cast<int64_t>(report->vblankNanos) - static_cast<int64_t>(g_trackedGrid.vblankNanos)) % period;
+  if (error > period / 2) {
+    error -= period;
+  } else if (error <= -period / 2) {
+    error += period;
+  }
+  if (std::abs(error) <= period / 16) {
+    // Agrees: re-anchor on the report's vblank, keeping 7/8 of the tracked phase.
+    g_trackedGrid = {.vblankNanos = static_cast<uint64_t>(static_cast<int64_t>(report->vblankNanos) - error + error / 8),
+                     .periodNanos = report->periodNanos};
+    g_trackedGridOutliers = 0;
+  } else if (++g_trackedGridOutliers >= 60) {
+    // A second of disagreement: the phase really moved (or the first report was the odd one).
+    g_trackedGrid = *report;
+    g_trackedGridOutliers = 0;
+  }
+  return g_trackedGrid;
+}
+
+bool vblank_paced_presents() noexcept { return g_vblankPacedPresents.load(std::memory_order_relaxed); }
+
+uint64_t vblank_latch_lead(uint64_t periodNanos) noexcept {
+  // DWM releases the previous buffer, i.e. takes the next image, about 0.15 of a period before the
+  // vblank it reports (measured on Windows 11 at 180 Hz). Presents go out most of a period earlier,
+  // so this only decides the late cutoff and which slot a vblank gets.
+  return periodNanos * 3 / 20;
+}
+
+uint64_t last_shown_vblank() noexcept { return g_lastShownVblank; }
+
+void note_vblank_present(const VBlankGrid& grid, uint64_t presentCallNanos) noexcept {
+  const uint64_t period = grid.periodNanos;
+  if (period == 0 || presentCallNanos == 0) {
+    return;
+  }
+  // Only the call time is used: a blocked acquire would hint at a deeper queue, but a system stall
+  // inside acquire looks the same and would drop a slot that is on time.
+  // This image shows at the first vblank whose latch follows the call, and never with the previous one.
+  uint64_t shown = grid.first_after(presentCallNanos + vblank_latch_lead(period));
+  if (g_lastShownVblank != 0 && shown < g_lastShownVblank + period / 2) {
+    shown = g_lastShownVblank + period;
+  }
+  g_lastShownVblank = shown;
+}
+
 bool producer_paced() noexcept { return g_producerPaced.load(std::memory_order_acquire); }
 
 uint64_t now_nanos() noexcept {
@@ -449,6 +513,10 @@ uint64_t aurora_get_skipped_interpolation_slots() {
 
 uint64_t aurora_get_admit_refused_interpolation_slots() {
   return aurora::gfx::presentation::g_skippedAdmitCount.load(std::memory_order_relaxed);
+}
+
+void aurora_set_vblank_paced_presents(bool enabled) {
+  aurora::gfx::presentation::g_vblankPacedPresents.store(enabled, std::memory_order_relaxed);
 }
 
 bool aurora_get_display_vblank(uint64_t* vblankNanos, uint64_t* periodNanos) {

@@ -536,12 +536,15 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
                      const gfx::InterpolationReplay& replay) {
     const auto presentMode = webgpu::g_graphicsConfig.surfaceConfiguration.presentMode;
     const bool blockingPresent = presentMode == wgpu::PresentMode::Fifo || presentMode == wgpu::PresentMode::FifoRelaxed;
+    // The last present's Present call time, for the vblank pacer.
+    uint64_t lastPresentCallNanos = 0;
     // `presentAt` is when the image should reach the surface (0: immediately). All GPU work,
     // including the surface acquire and blit, is submitted first and only the Present call waits, so
     // that work's variable cost cannot push the present late. Holding the acquired texture across the
     // wait is safe: every surface reconfiguration path synchronizes with this worker first.
     const auto present = [&](wgpu::CommandEncoder& encoder, bool finalPresent, bool show, uint64_t presentAt,
                              bool reportNativeReady, uint64_t contentNanos) {
+      lastPresentCallNanos = 0;
       if (show && blockingPresent) {
         const wgpu::CommandBufferDescriptor sceneDescriptor{.label = "Scene command buffer"};
         const auto sceneCommands = encoder.Finish(&sceneDescriptor);
@@ -705,6 +708,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           gfx::after_present();
           gfx::presentation::record_present(false, !finalPresent, surfaceWaitNanos, presentAt, readyNanos, wakeNanos,
                                             presentCallNanos, acquireNanos, acquireStartNanos, contentNanos);
+          lastPresentCallNanos = presentCallNanos;
         } else {
           Log.warn("Surface present failed");
           webgpu::release_surface();
@@ -754,27 +758,81 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       return !blockingPresent ||
              gfx::presentation::admit_display_present(std::max(presentAt, gfx::presentation::now_nanos()));
     };
-    for (uint32_t slot = 0; slot < slots; ++slot) {
-      // A slot that would only show after the next one is due adds latency without motion.
-      if (const uint64_t next = deadline(slot + 1); next != 0 && gfx::presentation::now_nanos() >= next) {
-        gfx::presentation::record_skipped_slot(false);
-        continue;
+    // Vblank pacing (opt-in, FIFO with interpolation): a FIFO display takes one image per vblank, latched
+    // shortly before it. Each vblank gets the last slot due before its latch, which is the newest slot the
+    // retrace-grid pacing below could show there, so no image shows later; it is presented just after the
+    // previous latch rather than at its own deadline: a stall of up to most of a period (a blocked
+    // acquire, a system freeze) then still makes the latch. An image that misses its latch anyway takes
+    // the next vblank, and the slot meant for that one is dropped so the queue does not stay one deep.
+    const auto grid = gfx::presentation::vblank_paced_presents() && blockingPresent && slots != 0 &&
+                              schedule.baseNanos != 0 && schedule.intervalNanos != 0
+                          ? gfx::presentation::tracked_vblank_grid()
+                          : std::nullopt;
+    // When to present `slot` (the native frame is slot `slots`), 0 for at once; or why it is dropped.
+    enum class VBlankDrop { None, Surplus, Late };
+    const auto vblank_present = [&](uint32_t slot, uint64_t& at) -> VBlankDrop {
+      const uint64_t period = grid->periodNanos;
+      const uint64_t lead = gfx::presentation::vblank_latch_lead(period);
+      const uint64_t vblank = grid->first_after(deadline(slot) + lead);
+      // The next slot (after the native frame: the next frame's first slot) is due by the same latch,
+      // or a late image already holds this vblank.
+      const uint64_t shown = gfx::presentation::last_shown_vblank();
+      if (grid->first_after(deadline(slot + 1) + lead) == vblank || (shown != 0 && vblank < shown + period / 2)) {
+        return VBlankDrop::Surplus;
       }
-      if (!admit(deadline(slot))) {
-        gfx::presentation::record_skipped_slot(true);
-        continue;
+      const uint64_t latch = vblank - lead;
+      const uint64_t now = gfx::presentation::now_nanos();
+      if (now + period / 8 > latch) {
+        return VBlankDrop::Late;
+      }
+      at = latch - period + period / 10;
+      at = at > now ? at : 0;
+      return VBlankDrop::None;
+    };
+    const auto note_present = [&] {
+      gfx::presentation::note_vblank_present(*grid, lastPresentCallNanos);
+    };
+    for (uint32_t slot = 0; slot < slots; ++slot) {
+      uint64_t presentAt = deadline(slot);
+      if (grid) {
+        if (const auto drop = vblank_present(slot, presentAt); drop != VBlankDrop::None) {
+          gfx::presentation::record_skipped_slot(drop == VBlankDrop::Surplus);
+          continue;
+        }
+      } else {
+        // A slot that would only show after the next one is due adds latency without motion.
+        if (const uint64_t next = deadline(slot + 1); next != 0 && gfx::presentation::now_nanos() >= next) {
+          gfx::presentation::record_skipped_slot(false);
+          continue;
+        }
+        if (!admit(deadline(slot))) {
+          gfx::presentation::record_skipped_slot(true);
+          continue;
+        }
       }
       const wgpu::CommandEncoderDescriptor slotDescriptor{.label = "Interpolated frame encoder"};
       auto slotEncoder = g_device.CreateCommandEncoder(&slotDescriptor);
       replay.encode(slotEncoder, slot);
-      present(slotEncoder, false, true, deadline(slot), false, deadline(slot));
+      present(slotEncoder, false, true, presentAt, false, deadline(slot));
+      if (grid) {
+        note_present();
+      }
     }
     // Without interpolation the native frame holds a steady phase on the retrace grid. A frame that
     // lost its slots while interpolation is on keeps presenting as soon as it is ready.
     const bool steadyNative = slots == 0 && gx::frame_interpolation_fps() == 0 && schedule.intervalNanos != 0;
-    const uint64_t nativeDeadline =
-        slots != 0 ? deadline(slots) : (steadyNative ? gfx::presentation::native_present_deadline(schedule) : 0);
-    present(encoder, true, admit(nativeDeadline), nativeDeadline, steadyNative, nativeDeadline);
+    if (grid) {
+      uint64_t presentAt = 0;
+      const bool show = vblank_present(slots, presentAt) == VBlankDrop::None;
+      present(encoder, true, show, presentAt, false, deadline(slots));
+      if (show) {
+        note_present();
+      }
+    } else {
+      const uint64_t nativeDeadline =
+          slots != 0 ? deadline(slots) : (steadyNative ? gfx::presentation::native_present_deadline(schedule) : 0);
+      present(encoder, true, admit(nativeDeadline), nativeDeadline, steadyNative, nativeDeadline);
+    }
 
     for (auto& callback : afterSubmitCallbacks) {
       if (callback) {

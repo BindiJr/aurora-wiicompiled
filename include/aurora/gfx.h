@@ -83,6 +83,9 @@ uint64_t aurora_get_admit_refused_interpolation_slots();
 // nanoseconds, as the platform reports them right now; single reports can be off by part of a period.
 // Returns false and leaves both untouched where there is no report.
 bool aurora_get_display_vblank(uint64_t* vblankNanos, uint64_t* periodNanos);
+// With vsync and frame interpolation, time each present against the display's vblanks instead of
+// the retrace grid (Windows only; elsewhere this has no effect). Off by default.
+void aurora_set_vblank_paced_presents(bool enabled);
 
 // Interpolation health: the per-frame fields describe the last frame, the counters accumulate
 // since it was configured.

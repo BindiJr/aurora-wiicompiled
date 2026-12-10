@@ -50,6 +50,17 @@ struct VBlankGrid {
 // The vblank grid of the display the window is on, where the platform reports one (Windows: DWM
 // composition timing, trusted only when its period matches the window's display refresh).
 std::optional<VBlankGrid> display_vblank_grid() noexcept;
+// display_vblank_grid() filtered for pacing (render worker only): single reports can be off by part of
+// a period, so this follows the phase most reports agree on and only moves to a new one that persists.
+std::optional<VBlankGrid> tracked_vblank_grid() noexcept;
+// Whether presents are paced against the display's vblanks (aurora_set_vblank_paced_presents).
+bool vblank_paced_presents() noexcept;
+// How long before a vblank the compositor takes the image it shows at that vblank.
+uint64_t vblank_latch_lead(uint64_t periodNanos) noexcept;
+// The vblank the last presented image is shown at (0 before the first vblank-paced present).
+uint64_t last_shown_vblank() noexcept;
+// Records a vblank-paced present by when Present was called, which decides the vblank it shows at.
+void note_vblank_present(const VBlankGrid& grid, uint64_t presentCallNanos) noexcept;
 // Whether the display refreshes fast enough to show frames between native frames `intervalNanos` apart.
 bool display_shows_interpolation(uint64_t intervalNanos) noexcept;
 
