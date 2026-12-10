@@ -30,6 +30,17 @@ typedef struct {
   uint32_t lastTextureUploadSize;
   uint32_t presentedFrameCount;
   uint32_t interpolatedFrameCount;
+  // Glitch recorder (B36 freeze), for the frame that just began: the longest staging buffer map (request to
+  // callback) and the longest wait of the frame-producing thread for a frame slot or a mapped staging buffer
+  // since the previous frame began, in microseconds.
+  uint32_t longestMapUs;
+  uint32_t longestProducerWaitUs;
+  // The GPU's local (video) memory budget and this process's use of it (DXGI QueryVideoMemoryInfo, read once a
+  // second; 0 when unknown), and the same for non-local (system) memory the GPU uses, e.g. staging buffers.
+  uint32_t videoMemoryBudgetMiB;
+  uint32_t videoMemoryUsageMiB;
+  uint32_t systemMemoryBudgetMiB;
+  uint32_t systemMemoryUsageMiB;
 } AuroraStats;
 
 typedef struct {

@@ -293,6 +293,29 @@ void pace_frame_start() {
   }
 }
 
+// Glitch recorder (B36 freeze): when each staging buffer's map was asked for, and the longest map (request to
+// callback) and the longest wait of the frame-producing thread for a frame slot / mapped staging buffer since the
+// last frame began. A wait over WaitEventMs is also a graphics event.
+std::array<std::atomic<uint64_t>, StagingBufferCount> g_mapRequestNs{};
+std::atomic<uint32_t> g_longestMapUs{0};
+std::atomic<uint32_t> g_longestProducerWaitUs{0};
+constexpr double WaitEventMs = 50.0;
+
+void note_max(std::atomic<uint32_t>& target, uint32_t value) {
+  uint32_t current = target.load(std::memory_order_relaxed);
+  while (current < value && !target.compare_exchange_weak(current, value, std::memory_order_relaxed)) {
+  }
+}
+
+void note_producer_wait(const char* what, size_t slot, PresentClock::time_point start) {
+  const double ms = std::chrono::duration<double, std::milli>{PresentClock::now() - start}.count();
+  note_max(g_longestProducerWaitUs, static_cast<uint32_t>(ms * 1000.0));
+  if (ms >= WaitEventMs) {
+    presentation::note_gfx_event(fmt::format("frame producer waited {:.1f} ms for {} (staging slot {}, frame {})", ms,
+                                             what, slot, g_frameIndex));
+  }
+}
+
 void map_staging_buffer(size_t slot, bool releaseSlotOnCompletion = false) {
   auto expected = BufferMapState::Unmapped;
 
@@ -301,9 +324,21 @@ void map_staging_buffer(size_t slot, bool releaseSlotOnCompletion = false) {
     return;
   }
 
+  g_mapRequestNs[slot].store(presentation::now_nanos(), std::memory_order_relaxed);
   g_stagingBuffers[slot].MapAsync(
       wgpu::MapMode::Write, 0, staging_buffer_size(), wgpu::CallbackMode::AllowSpontaneous,
       [slot, releaseSlotOnCompletion](wgpu::MapAsyncStatus status, wgpu::StringView message) {
+        {
+          const uint64_t asked = g_mapRequestNs[slot].load(std::memory_order_relaxed);
+          const double ms = asked != 0 ? static_cast<double>(presentation::now_nanos() - asked) / 1e6 : 0.0;
+          note_max(g_longestMapUs, static_cast<uint32_t>(ms * 1000.0));
+          if (ms >= WaitEventMs) {
+            presentation::note_gfx_event(fmt::format("staging buffer {} ({} MiB) mapped {:.1f} ms after it was asked "
+                                                     "for ({})",
+                                                     slot, staging_buffer_size() >> 20, ms,
+                                                     magic_enum::enum_name(status)));
+          }
+        }
         if (status == wgpu::MapAsyncStatus::CallbackCancelled || status == wgpu::MapAsyncStatus::Aborted) {
           Log.warn("Buffer mapping {}: {}", magic_enum::enum_name(status), message);
           g_mappingStates[slot].store(BufferMapState::Unmapped, std::memory_order_release);
@@ -480,7 +515,21 @@ void presize_uniform_range(bool allowShrink) noexcept {
   // gives the memory back inside the loading. A rate change during a race (Auto switching between 60 and
   // 30 interpolated, or the F10 setting) only ever grows the range: each resize drains the GPU and remakes
   // the buffers, a 60-390 ms stall, and Auto switched back and forth (B34 / B36).
-  if (!allowShrink) {
+  //
+  // Shrinking at race load is also held back now (B36 freeze): every race had re-made the staging buffers up to
+  // three times (back down in the menus, up for the screens, up again for the 30i copies), seven re-makes by
+  // race 3 of the user's 12-screen session, and an 11 s freeze followed one of them. So the range keeps the
+  // session's largest size and only gives memory back when the GPU's memory runs short (over 90% of the video
+  // or GPU-visible system budget, AuroraStats from DXGI) or AURORA_UNIFORM_SHRINK=1 (testing, the old rule).
+  static const bool sShrinkAlways = [] {
+    const char* v = std::getenv("AURORA_UNIFORM_SHRINK");
+    return v != nullptr && v[0] == '1';
+  }();
+  const auto& stats = g_resources.stats;
+  const auto overNinety = [](uint32_t used, uint32_t budget) { return budget != 0 && used * 10ull >= budget * 9ull; };
+  const bool memoryShort = overNinety(stats.videoMemoryUsageMiB, stats.videoMemoryBudgetMiB) ||
+                           overNinety(stats.systemMemoryUsageMiB, stats.systemMemoryBudgetMiB);
+  if (!allowShrink || !(sShrinkAlways || memoryShort)) {
     target = std::max(target, g_uniformBufferSize.load(std::memory_order_acquire));
   }
   g_uniformResizeIsPresize.store(target != g_uniformBufferSize.load(std::memory_order_acquire),
@@ -914,6 +963,7 @@ size_t acquire_frame_slot() {
       const auto waitDuration = PresentClock::now() - waitStart;
       const double waitMs = std::chrono::duration<double, std::milli>{waitDuration}.count();
       TracyPlot("aurora: frameSlotWaitMs", waitMs);
+      note_producer_wait("a free frame slot (the render worker still had 3 frames)", *slot, waitStart);
       return *slot;
     }
 
@@ -923,10 +973,14 @@ size_t acquire_frame_slot() {
 
 std::optional<size_t> acquire_mapped_staging_buffer() {
   ZoneScopedN("Acquire mapped staging buffer");
+  const auto waitStart = PresentClock::now();
 
   while (true) {
     if (auto slot = g_stagingSlots.try_acquire()) {
+      const auto mapStart = PresentClock::now();
       if (wait_for_staging_buffer(*slot)) {
+        note_producer_wait("a free staging slot", *slot, waitStart);
+        note_producer_wait("that staging buffer to map", *slot, mapStart);
         return *slot;
       }
 
@@ -941,6 +995,8 @@ std::optional<size_t> acquire_mapped_staging_buffer() {
 bool begin_frame() {
   ZoneScoped;
   // pace_frame_start();
+  g_resources.stats.longestMapUs = g_longestMapUs.exchange(0, std::memory_order_relaxed);
+  g_resources.stats.longestProducerWaitUs = g_longestProducerWaitUs.exchange(0, std::memory_order_relaxed);
   {
     const auto now = PresentClock::now();
     if (g_frameWatchFrames >= 0 && g_lastBeginFrame.time_since_epoch().count() != 0) {

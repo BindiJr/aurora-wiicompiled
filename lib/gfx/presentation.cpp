@@ -28,10 +28,12 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <dwmapi.h>
+#include <dxgi1_4.h>
 #endif
 
 namespace aurora::gfx::presentation {
 namespace {
+constexpr Module Log{"aurora::gfx::presentation"};
 using PresentClock = std::chrono::steady_clock;
 
 struct PresentTimingSample {
@@ -339,7 +341,77 @@ void note_present_for_stats(bool interpolated) noexcept {
     s_presented = 0;
     s_interpolated = 0;
     s_windowStart = now;
+    poll_video_memory();
   }
+}
+
+#if defined(_WIN32)
+namespace {
+// The DXGI adapter aurora's WebGPU adapter runs on (matched by vendor and device id), for its memory budget.
+// dxgi.dll is loaded at run time, so nothing new is linked; on any failure the readings stay 0.
+IDXGIAdapter3* video_memory_adapter() {
+  static IDXGIAdapter3* s_adapter = [] () -> IDXGIAdapter3* {
+    HMODULE dxgi = ::LoadLibraryW(L"dxgi.dll");
+    if (dxgi == nullptr) {
+      return nullptr;
+    }
+    using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
+    const auto create = reinterpret_cast<CreateFactory>(::GetProcAddress(dxgi, "CreateDXGIFactory1"));
+    IDXGIFactory1* factory = nullptr;
+    if (create == nullptr || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) {
+      return nullptr;
+    }
+    IDXGIAdapter3* found = nullptr;
+    IDXGIAdapter1* adapter = nullptr;
+    for (UINT i = 0; found == nullptr && factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+      DXGI_ADAPTER_DESC1 desc{};
+      if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == webgpu::g_adapterInfo.vendorID &&
+          desc.DeviceId == webgpu::g_adapterInfo.deviceID) {
+        adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&found));
+      }
+      adapter->Release();
+    }
+    factory->Release();
+    return found;
+  }();
+  return s_adapter;
+}
+} // namespace
+#endif
+
+void poll_video_memory() noexcept {
+#if defined(_WIN32)
+  IDXGIAdapter3* adapter = video_memory_adapter();
+  if (adapter == nullptr) {
+    return;
+  }
+  DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+  DXGI_QUERY_VIDEO_MEMORY_INFO system{};
+  if (FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) ||
+      FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &system))) {
+    return;
+  }
+  auto& stats = detail::resources().stats;
+  stats.videoMemoryBudgetMiB = static_cast<uint32_t>(local.Budget >> 20);
+  stats.videoMemoryUsageMiB = static_cast<uint32_t>(local.CurrentUsage >> 20);
+  stats.systemMemoryBudgetMiB = static_cast<uint32_t>(system.Budget >> 20);
+  stats.systemMemoryUsageMiB = static_cast<uint32_t>(system.CurrentUsage >> 20);
+  // Over ~90% of a budget the OS starts moving allocations out (video) or refusing them: a hitch or worse.
+  static bool s_overLocal = false;
+  static bool s_overSystem = false;
+  const auto check = [](const char* what, const DXGI_QUERY_VIDEO_MEMORY_INFO& info, bool& over) {
+    const bool now = info.Budget != 0 && info.CurrentUsage * 10 >= info.Budget * 9;
+    if (now != over) {
+      over = now;
+      const auto text = fmt::format("{} memory {} 90% of budget: {} of {} MiB", what, now ? "over" : "back under",
+                                    info.CurrentUsage >> 20, info.Budget >> 20);
+      Log.warn("{}", text);
+      note_gfx_event(text);
+    }
+  };
+  check("video", local, s_overLocal);
+  check("system (GPU-visible)", system, s_overSystem);
+#endif
 }
 
 uint32_t copy_gfx_events(AuroraGfxEvent* events, uint32_t capacity) noexcept {
