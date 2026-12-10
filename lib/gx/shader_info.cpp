@@ -460,6 +460,10 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
         auto reg = g_gxState.colorRegs[i];
         reg[3] *= shadow_fade::gStrength;
         buf.append(reg);
+      } else if (lightmap::key_light_active()) {
+        // Racer key light (G7): while EGG draws a light map, each TEV colour register holds one light of the
+        // course's light set; the strong one (Moonview's warm 1.0/1.0/0.59 key light) is scaled and desaturated.
+        buf.append(lightmap::adjust_key_light(g_gxState.colorRegs[i]));
       } else {
         buf.append(g_gxState.colorRegs[i]);
       }
