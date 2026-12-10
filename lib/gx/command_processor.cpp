@@ -838,6 +838,52 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
         return;
       }
     }
+    // AURORA_SKIP_BLEND=<src>:<dst>[+<src>:<dst>...] drops blended draws with those GX blend factors (e.g. 6:7 for
+    // DSTALPHA / INVDSTALPHA); AURORA_TRACE_DSTALPHA=[<first frame>:]<count> logs blended draws that read the
+    // EFB alpha (a factor of DSTALPHA or INVDSTALPHA), outside the bloom passes.
+    static const std::vector<std::pair<int, int>> sSkipPairs = [] {
+      std::vector<std::pair<int, int>> pairs;
+      if (const char* v = std::getenv("AURORA_SKIP_BLEND")) {
+        int s = 0, d = 0, n = 0;
+        while (std::sscanf(v, "%d:%d%n", &s, &d, &n) == 2) {
+          pairs.emplace_back(s, d);
+          v += n;
+          if (*v != '+') {
+            break;
+          }
+          ++v;
+        }
+      }
+      return pairs;
+    }();
+    static uint32_t sDstTraceFrom = 0;
+    static int sDstTraceLeft = [] {
+      const char* v = std::getenv("AURORA_TRACE_DSTALPHA");
+      unsigned from = 0, count = 0;
+      const int n = v != nullptr ? std::sscanf(v, "%u:%u", &from, &count) : 0;
+      if (n == 2) {
+        sDstTraceFrom = from;
+        return static_cast<int>(count);
+      }
+      return n == 1 ? static_cast<int>(from) : 0;
+    }();
+    if ((!sSkipPairs.empty() || sDstTraceLeft > 0) && (bloom::gPhase & 0xFFu) == bloom::PhaseNone &&
+        state.blendMode == GX_BM_BLEND) [[unlikely]] {
+      const int s = static_cast<int>(state.blendFacSrc);
+      const int d = static_cast<int>(state.blendFacDst);
+      const bool readsDstAlpha = s == GX_BL_DSTALPHA || s == GX_BL_INVDSTALPHA || d == GX_BL_DSTALPHA ||
+                                 d == GX_BL_INVDSTALPHA;
+      if (readsDstAlpha && sDstTraceLeft > 0 && gfx::current_frame() >= sDstTraceFrom) {
+        --sDstTraceLeft;
+        Log.info("dst-alpha draw in frame {}:", gfx::current_frame());
+        bloom::trace_draw(prim, vtxCount);
+      }
+      for (const auto& [ps, pd] : sSkipPairs) {
+        if (ps == s && pd == d) {
+          return;
+        }
+      }
+    }
   }
 
   DrawImmediateData immediates{.vtxStart = vertRange.offset, .currentPnMtx = state.currentPnMtx};
