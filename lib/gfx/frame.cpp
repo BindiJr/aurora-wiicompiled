@@ -1025,6 +1025,13 @@ bool begin_frame() {
                  "{} over 20 ms, {} stalls (20 ms over the median){}{}; uniform resizes in the window: {}",
                  g_frameWatchStartFrame, median, g_frameWatchMaxMs, g_frameWatchMaxFrame, g_frameWatchOver20, stalls,
                  stalls != 0 ? ":" : "", g_frameWatchList, g_frameWatchResizes);
+        // GPU memory at that point (B36 freeze): staging buffers live in GPU-visible system memory.
+        const auto& st = g_resources.stats;
+        Log.info("race memory: video {} of {} MiB, GPU-visible system {} of {} MiB; staging {} MiB x {} = {} MiB, "
+                 "GPU uniform buffer {} MiB",
+                 st.videoMemoryUsageMiB, st.videoMemoryBudgetMiB, st.systemMemoryUsageMiB, st.systemMemoryBudgetMiB,
+                 staging_buffer_size() >> 20, g_stagingBuffers.size(),
+                 (staging_buffer_size() * g_stagingBuffers.size()) >> 20, g_uniformBufferSize.load() >> 20);
         g_frameWatchFrames = -1;
       }
     }
