@@ -534,7 +534,10 @@ struct ShaderConfig {
   // Lighting evaluated per pixel instead of per vertex (AURORA_PER_PIXEL_LIGHTING); only set on configs
   // with a lit colour channel, so configs and pipeline keys are unchanged while it is off.
   u8 perPixelLighting : 1 = false;
-  u8 pad1 : 4 = 0;
+  // Normal-based texgens with normalize (EGG light maps, env maps) evaluated per pixel (night readability,
+  // aurora_set_lightmap_pixel / AURORA_LIGHTMAP_PIXEL); only set while the option is on.
+  u8 pixelNrmTexgen : 1 = false;
+  u8 pad1 : 3 = 0;
   u8 zTextureOp : 2 = GX_ZT_DISABLE;
   u8 zTextureFormat : 2 = 0;
   u8 forceAlphaOne : 1 = false;
@@ -568,6 +571,8 @@ struct PipelineConfig;
 struct PipelineOptions;
 
 bool per_pixel_lighting() noexcept;
+bool pixel_light_maps() noexcept;
+void set_pixel_light_maps(bool enabled) noexcept;
 // Sets ShaderConfig::perPixelLighting from the current setting: on for a config that lights something.
 // Used for every config the game builds and for the saved configs the pipeline cache warms up at start
 // (saved with the setting of the run that first used them), so the warm-up compiles what draws will ask for.
@@ -608,6 +613,15 @@ void trace_copy(const void* dest, bool clear) noexcept;
 void after_copy(const gfx::TextureHandle& tex, GXTexFmt format) noexcept;
 inline bool tracing() noexcept { return (gPhase & PhaseTraceBit) != 0; }
 } // namespace bloom
+
+// Light maps (bloom.cpp): the runtime marks EGG::LightTexture::CopyFromEFB with bloom phase PhaseCopy; each
+// light-map copy can be redrawn (night readability options) and traced.
+namespace lightmap {
+constexpr u32 PhaseCopy = 0x10u;
+inline int gTraceDraws = 0; // testing only (AURORA_LIGHTMAP_TRACE): draws sampling a light map still to log
+void after_copy(const gfx::TextureHandle& tex, GXTexFmt format, const void* dest) noexcept;
+void trace_draw(u32 prim, u32 vtxCount) noexcept;
+} // namespace lightmap
 
 void set_per_pixel_lighting(bool enabled) noexcept;
 

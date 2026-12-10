@@ -30,7 +30,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <deque>
+#include <string>
 #include <vector>
 
 namespace aurora::gx::bloom {
@@ -171,10 +173,49 @@ fn fs_final(in: VertexOutput) -> @location(0) vec4f {
     let c = up(in.uv) / 4.0 * GAIN;
     return vec4f(to_gamma(min(c, vec3f(1.0))), 1.0);
 }
+
+// Light maps (lightmap section below): a plain copy into scratch, then the light map redrawn from it.
+@fragment
+fn fs_lm_copy(in: VertexOutput) -> @location(0) vec4f {
+    return textureSample(src, samp, in.uv);
+}
+
+// P.knee: x = mode, y = gain, z = rim width (power), w = rim strength. The light map is indexed by the
+// view-space normal (u, v) = n.xy * 0.5 + 0.5, so the facing term n.z is a function of the radius.
+@fragment
+fn fs_lm(in: VertexOutput) -> @location(0) vec4f {
+    let s = textureSample(src, samp, in.uv);
+    let mode = P.knee.x;
+    var c = s.rgb;
+    let p = in.uv * 2.0 - vec2f(1.0);
+    let nz = sqrt(max(1.0 - dot(p, p), 0.0));
+    if (mode < 1.5) {
+        c = vec3f(0.5);
+    } else if (mode < 2.5) {
+        c = c * P.knee.y;
+    } else if (mode < 3.5) {
+        // the facing value (centre of the map) everywhere: no rim at all
+        c = textureSample(src, samp, vec2f(0.5)).rgb;
+    } else if (mode > 4.5) {
+        // soft: the light map's highlights rolled off in linear light (shoulder from knee k to limit L),
+        // so the lift that keeps racers readable stays and the hot, saturated top end goes
+        let k = P.knee.y;
+        let L = max(P.knee.z, k + 0.01);
+        let x = to_linear(c);
+        let y = select(x, vec3f(k) + (L - k) * (vec3f(1.0) - exp(-(x - vec3f(k)) / (L - k))), x > vec3f(k));
+        c = to_gamma(y);
+    } else {
+        // the facing value, scaled, plus a narrow fresnel rim in the map's own edge colour
+        let centre = to_linear(textureSample(src, samp, vec2f(0.5)).rgb);
+        let rim = pow(1.0 - nz, P.knee.z) * P.knee.w;
+        c = to_gamma(centre * P.knee.y + vec3f(rim));
+    }
+    return vec4f(min(c, vec3f(1.0)), s.a);
+}
 )";
 
 // Render worker only.
-enum class Kind : u8 { Soft, DownFirst, Down, Up, Final };
+enum class Kind : u8 { Soft, DownFirst, Down, Up, Final, LmCopy, Lm };
 struct PipelineEntry {
   Kind kind;
   wgpu::TextureFormat format;
@@ -242,6 +283,8 @@ wgpu::RenderPipeline pipeline_for(const wgpu::Device& device, Kind kind, wgpu::T
   case Kind::Down: entry = "fs_down"; break;
   case Kind::Up: entry = "fs_up"; break;
   case Kind::Final: entry = "fs_final"; break;
+  case Kind::LmCopy: entry = "fs_lm_copy"; break;
+  case Kind::Lm: entry = "fs_lm"; break;
   }
   // The up steps add onto the level below (which holds that level's downsample).
   const wgpu::BlendState add{
@@ -491,7 +534,186 @@ void trace_copy(const void* dest, bool clear) noexcept {
 }
 } // namespace aurora::gx::bloom
 
+// Light maps (doc 57, night readability). Karts and drivers are lit through EGG's light textures: per screen,
+// EGG::LightTexture::Draw renders the course's light set onto a disc of normals and CopyFromEFB copies it;
+// materials then sample it with a normal-based texgen. The runtime marks those copies (bloom phase
+// lightmap::PhaseCopy) and, when a mode is on, the copy is redrawn right after it is made:
+//   1 flat grey (diagnostic), 2 scaled by gain (diagnostic), 3 the facing value everywhere (no rim),
+//   4 the facing value x gain plus a narrow fresnel rim, 5 soft (highlights rolled off in linear light).
+// Moonview (Dec 10, 2026): two 32x32 RGBA8 light maps per screen; drivers sample them with a normalized
+// GX_TG_NRM texgen (texmtx 30/33/36, post 64/67/70), on top of a lit channel with a warm ambient.
+// The per-pixel lookup of those texgens is ShaderConfig::pixelNrmTexgen (shader.cpp).
+// AURORA_LIGHTMAP_TRACE=N logs the first N light-map copies and the first N draws that sample one.
+namespace aurora::gx::lightmap {
+namespace {
+constexpr Module Log{"aurora::gx::lightmap"};
+
+std::atomic<int> sMode = 0;
+
+struct EnvConfig {
+  int mode = -1; // -1: the setting
+  float gain = 1.f;
+  float rimPower = 4.f;
+  float rimStrength = 0.2f;
+  int trace = 0;
+  float softKnee = 0.2f;
+  float softLimit = 0.4f;
+};
+const EnvConfig& env() {
+  static const EnvConfig config = [] {
+    EnvConfig c;
+    if (const char* v = std::getenv("AURORA_LIGHTMAP_MODE")) {
+      c.mode = std::atoi(v);
+    }
+    if (const char* v = std::getenv("AURORA_LIGHTMAP_GAIN")) {
+      c.gain = std::strtof(v, nullptr);
+    }
+    if (const char* v = std::getenv("AURORA_LIGHTMAP_RIM")) {
+      float p = c.rimPower, s = c.rimStrength;
+      if (std::sscanf(v, "%f,%f", &p, &s) >= 1) {
+        c.rimPower = p;
+        c.rimStrength = s;
+      }
+    }
+    if (const char* v = std::getenv("AURORA_LIGHTMAP_SOFT")) {
+      float k = c.softKnee, l = c.softLimit;
+      if (std::sscanf(v, "%f,%f", &k, &l) == 2) {
+        c.softKnee = k;
+        c.softLimit = l;
+      }
+    }
+    if (const char* v = std::getenv("AURORA_LIGHTMAP_TRACE")) {
+      c.trace = std::atoi(v);
+    }
+    return c;
+  }();
+  return config;
+}
+int mode() noexcept {
+  const int e = env().mode;
+  return e >= 0 ? e : sMode.load(std::memory_order_relaxed);
+}
+
+std::vector<const void*> g_dests; // FIFO thread: destinations of light-map copies seen so far
+int g_traceCopies = -1;           // -1: not read from env yet
+
+gfx::EncoderTaskId g_task = gfx::InvalidEncoderTask;
+struct Payload {
+  gfx::TextureRef* tex;
+  gfx::Range params;
+};
+struct Scratch {
+  uint32_t width;
+  uint32_t height;
+  wgpu::Texture texture;
+  wgpu::TextureView view;
+};
+std::vector<Scratch> g_scratch; // render worker only
+
+const wgpu::TextureView& scratch_for(const wgpu::Device& device, uint32_t width, uint32_t height) {
+  for (const auto& s : g_scratch) {
+    if (s.width == width && s.height == height) {
+      return s.view;
+    }
+  }
+  const wgpu::TextureDescriptor desc{
+      .label = "Light map scratch",
+      .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::RenderAttachment,
+      .size = {width, height, 1},
+      .format = wgpu::TextureFormat::RGBA16Float,
+  };
+  Scratch s{.width = width, .height = height, .texture = device.CreateTexture(&desc)};
+  s.view = s.texture.CreateView();
+  if (g_scratch.size() >= 8) {
+    g_scratch.erase(g_scratch.begin());
+  }
+  g_scratch.push_back(std::move(s));
+  return g_scratch.back().view;
+}
+
+void encode(const gfx::EncoderTaskContext& ctx, const wgpu::CommandEncoder& cmd, const void* payload, size_t, void*) {
+  const auto& p = *static_cast<const Payload*>(payload);
+  if (p.tex == nullptr) {
+    return;
+  }
+  bloom::init_shared(ctx.device);
+  const auto& scratch = scratch_for(ctx.device, p.tex->size.width, p.tex->size.height);
+  bloom::run_pass(ctx.device, cmd, bloom::Kind::LmCopy, p.tex->sampleTextureView, scratch,
+                  wgpu::TextureFormat::RGBA16Float, false, bloom::g_dummyUniform, gfx::Range{});
+  bloom::run_pass(ctx.device, cmd, bloom::Kind::Lm, scratch, p.tex->attachmentTextureView, p.tex->format, false,
+                  ctx.uniformBuffer, p.params);
+}
+} // namespace
+
+void after_copy(const gfx::TextureHandle& tex, GXTexFmt format, const void* dest) noexcept {
+  if (g_traceCopies < 0) {
+    g_traceCopies = env().trace;
+    gTraceDraws = env().trace;
+  }
+  if (std::find(g_dests.begin(), g_dests.end(), dest) == g_dests.end() && g_dests.size() < 64) {
+    g_dests.push_back(dest);
+  }
+  if (g_traceCopies > 0) {
+    --g_traceCopies;
+    const auto& s = g_gxState;
+    Log.info("light-map copy src {},{} {}x{} dst {}x{} fmt {} @{} tex {}x{}", s.texCopySrc.x, s.texCopySrc.y,
+             s.texCopySrc.width, s.texCopySrc.height, s.texCopyDstWidth, s.texCopyDstHeight,
+             static_cast<int>(format), dest, tex ? tex->size.width : 0u, tex ? tex->size.height : 0u);
+  }
+  const int m = mode();
+  if (m <= 0 || !bloom::usable(tex) || gfx::is_offscreen()) {
+    return;
+  }
+  if (g_task == gfx::InvalidEncoderTask) {
+    g_task = gfx::register_encoder_task_type({.label = "Light map", .callback = &encode});
+    if (g_task == gfx::InvalidEncoderTask) {
+      return;
+    }
+  }
+  const auto& e = env();
+  // mode 5 (soft): y = knee, z = limit, in linear light (AURORA_LIGHTMAP_SOFT=knee,limit)
+  const bloom::SoftParams params = m == 5 ? bloom::SoftParams{{5.f, e.softKnee, e.softLimit, 0.f}}
+                                          : bloom::SoftParams{{static_cast<float>(m), e.gain, e.rimPower, e.rimStrength}};
+  const Payload payload{tex.get(), gfx::push_uniform(reinterpret_cast<const uint8_t*>(&params), sizeof(params))};
+  bloom::keep_alive(tex);
+  gfx::push_encoder_task_from_fifo(g_task, &payload, sizeof(payload));
+}
+
+void trace_draw(u32 prim, u32 vtxCount) noexcept {
+  const auto& s = g_gxState;
+  bool lit = false;
+  for (u32 i = 0; i < 8 && !lit; ++i) {
+    const void* data = s.loadedTextures[i].data;
+    lit = data != nullptr && std::find(g_dests.begin(), g_dests.end(), data) != g_dests.end();
+  }
+  if (!lit) {
+    return;
+  }
+  --gTraceDraws;
+  std::string line = fmt::format("light-map draw tcgs {}", s.numTexGens);
+  for (u32 i = 0; i < s.numTexGens; ++i) {
+    const auto& t = s.tcgs[i];
+    line += fmt::format(" | g{} type {} src {} mtx {} post {} norm {}", i, static_cast<int>(t.type),
+                        static_cast<int>(t.src), static_cast<int>(t.mtx), static_cast<int>(t.postMtx), t.normalize);
+  }
+  for (u32 i = 0; i < 2; ++i) {
+    const auto& c = s.colorChannelConfig[i];
+    const auto& st = s.colorChannelState[i];
+    line += fmt::format(" | ch{} lit {} mat {} amb {} diff {} attn {} matc {:.3f},{:.3f},{:.3f} ambc {:.3f},{:.3f},{:.3f}", i,
+                        c.lightingEnabled, static_cast<int>(c.matSrc), static_cast<int>(c.ambSrc),
+                        static_cast<int>(c.diffFn), static_cast<int>(c.attnFn), st.matColor.x(), st.matColor.y(),
+                        st.matColor.z(), st.ambColor.x(), st.ambColor.y(), st.ambColor.z());
+  }
+  Log.info("{}", line);
+  bloom::trace_draw(prim, vtxCount);
+}
+} // namespace aurora::gx::lightmap
+
 extern "C" {
+void aurora_set_lightmap_mode(int mode) {
+  aurora::gx::lightmap::sMode.store(mode, std::memory_order_relaxed);
+}
+void aurora_set_lightmap_pixel(bool enabled) { aurora::gx::set_pixel_light_maps(enabled); }
 void aurora_set_bloom_soft_threshold(bool enabled) {
   aurora::gx::bloom::sSoftThreshold.store(enabled, std::memory_order_relaxed);
 }

@@ -800,6 +800,9 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   if (bloom::tracing()) [[unlikely]] {
     bloom::trace_draw(prim, vtxCount);
   }
+  if (lightmap::gTraceDraws > 0) [[unlikely]] {
+    lightmap::trace_draw(prim, vtxCount);
+  }
 
   DrawImmediateData immediates{.vtxStart = vertRange.offset, .currentPnMtx = state.currentPnMtx};
   for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
@@ -839,6 +842,9 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     // lighting switch must reach them too, so the setting is part of the key they compare.
     if (per_pixel_lighting()) {
       targetLayoutKey ^= 0x9e3779b97f4a7c15ull;
+    }
+    if (pixel_light_maps()) {
+      targetLayoutKey ^= 0x6a09e667f3bcc909ull;
     }
   }
   rprof::Scope profilePipeline{rprof::Pipeline};

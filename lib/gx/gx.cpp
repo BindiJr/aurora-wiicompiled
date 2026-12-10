@@ -546,6 +546,33 @@ void apply_per_pixel_lighting(ShaderConfig& config) noexcept {
     lit = lit || cc.lightingEnabled;
   }
   config.perPixelLighting = lit && per_pixel_lighting();
+  bool nrm = false;
+  if (pixel_light_maps() && config.lineMode == 0) {
+    for (const auto& tcg : config.tcgs) {
+      nrm = nrm || (tcg.src == GX_TG_NRM && tcg.normalize && (tcg.type == GX_TG_MTX3x4 || tcg.type == GX_TG_MTX2x4));
+    }
+  }
+  config.pixelNrmTexgen = nrm;
+}
+
+namespace {
+std::atomic_bool sPixelLightMaps = false;
+} // namespace
+
+// Night readability (doc 57): normal-based light-map / env-map lookups per pixel. aurora_set_lightmap_pixel,
+// or AURORA_LIGHTMAP_PIXEL=1 (testing).
+bool pixel_light_maps() noexcept {
+  static const bool sEnv = [] {
+    const char* v = std::getenv("AURORA_LIGHTMAP_PIXEL");
+    return v != nullptr && v[0] == '1';
+  }();
+  return sEnv || sPixelLightMaps.load(std::memory_order_relaxed);
+}
+
+void set_pixel_light_maps(bool enabled) noexcept {
+  if (sPixelLightMaps.exchange(enabled, std::memory_order_relaxed) != enabled) {
+    gfx::request_pipeline_rewarm();
+  }
 }
 
 namespace shadow_soft {
