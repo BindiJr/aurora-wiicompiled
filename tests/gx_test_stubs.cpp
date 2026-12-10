@@ -162,6 +162,14 @@ void trace_draw(u32, u32) noexcept {}
 void trace_copy(const void*, bool) noexcept {}
 void after_copy(const gfx::TextureHandle&, GXTexFmt) noexcept {}
 } // namespace bloom
+// Light maps (bloom.cpp) and the per-pixel lighting switches (gx.cpp) are renderer-side too; the encoders this
+// target compiles (GXFrameBuffer.cpp, command_processor.cpp) call them.
+namespace lightmap {
+void after_copy(const gfx::TextureHandle&, GXTexFmt, const void*) noexcept {}
+void trace_draw(u32, u32) noexcept {}
+} // namespace lightmap
+bool per_pixel_lighting() noexcept { return false; }
+bool pixel_light_maps() noexcept { return false; }
 } // namespace aurora::gx
 
 // --- Shader/pipeline stubs ---
