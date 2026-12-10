@@ -290,6 +290,18 @@ void resize_swapchain() noexcept {
 
 } // namespace
 
+bool on_primary_display() noexcept {
+#if defined(_WIN32)
+  if (g_nativeWindowHandle == nullptr) {
+    return false;
+  }
+  const HMONITOR monitor = MonitorFromWindow(g_nativeWindowHandle, MONITOR_DEFAULTTONULL);
+  return monitor != nullptr && monitor == MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+#else
+  return false;
+#endif
+}
+
 void apply_pending_surface_changes() noexcept {
 #ifdef AURORA_ENABLE_GX
   std::optional<AuroraWindowSize> size;

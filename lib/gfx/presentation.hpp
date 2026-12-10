@@ -53,6 +53,8 @@ std::optional<VBlankGrid> display_vblank_grid() noexcept;
 // display_vblank_grid() filtered for pacing (render worker only): single reports can be off by part of
 // a period, so this follows the phase most reports agree on and only moves to a new one that persists.
 std::optional<VBlankGrid> tracked_vblank_grid() noexcept;
+// Makes the vblank pacer start over (pacing switched, surface configured or released).
+void reset_vblank_pacing() noexcept;
 // Whether presents are paced against the display's vblanks (aurora_set_vblank_paced_presents).
 bool vblank_paced_presents() noexcept;
 // How long before a vblank the compositor takes the image it shows at that vblank.

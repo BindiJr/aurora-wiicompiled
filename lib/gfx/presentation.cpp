@@ -59,6 +59,9 @@ std::atomic_bool g_vblankPacedPresents = false;
 uint64_t g_lastShownVblank = 0;
 VBlankGrid g_trackedGrid{};
 uint32_t g_trackedGridOutliers = 0;
+uint32_t g_trackedEpoch = 0;
+// Bumped when pacing is switched and when the surface is (re)configured or released.
+std::atomic_uint32_t g_vblankPacingEpoch = 0;
 
 std::atomic_uint64_t g_scheduleBaseNanos = 0;
 std::atomic_uint64_t g_scheduleIntervalNanos = 0;
@@ -301,8 +304,10 @@ uint64_t VBlankGrid::first_after(uint64_t atNanos) const noexcept {
 
 std::optional<VBlankGrid> display_vblank_grid() noexcept {
 #if defined(_WIN32)
+  // DWM reports the primary display's composition timing; a window elsewhere can run at the same
+  // rate with any phase.
   const uint64_t windowPeriod = window::refresh_period_nanos();
-  if (windowPeriod == 0) {
+  if (windowPeriod == 0 || !window::on_primary_display()) {
     return std::nullopt;
   }
   using QueryFn = HRESULT(WINAPI*)(HWND, DWM_TIMING_INFO*);
@@ -338,9 +343,22 @@ std::optional<VBlankGrid> display_vblank_grid() noexcept {
 #endif
 }
 
+void reset_vblank_tracking() noexcept {
+  g_trackedGrid = {};
+  g_trackedGridOutliers = 0;
+  g_lastShownVblank = 0;
+}
+
 std::optional<VBlankGrid> tracked_vblank_grid() noexcept {
+  // Start over after a mode switch or a swapchain change, and whenever there is no report: the next
+  // grid may have another phase and the old occupancy belongs to a retired queue.
+  if (const uint32_t epoch = g_vblankPacingEpoch.load(std::memory_order_acquire); epoch != g_trackedEpoch) {
+    g_trackedEpoch = epoch;
+    reset_vblank_tracking();
+  }
   const auto report = display_vblank_grid();
   if (!report) {
+    reset_vblank_tracking();
     return std::nullopt;
   }
   const auto period = static_cast<int64_t>(report->periodNanos);
@@ -370,6 +388,8 @@ std::optional<VBlankGrid> tracked_vblank_grid() noexcept {
   return g_trackedGrid;
 }
 
+void reset_vblank_pacing() noexcept { g_vblankPacingEpoch.fetch_add(1, std::memory_order_acq_rel); }
+
 bool vblank_paced_presents() noexcept { return g_vblankPacedPresents.load(std::memory_order_relaxed); }
 
 uint64_t vblank_latch_lead(uint64_t periodNanos) noexcept {
@@ -387,7 +407,8 @@ void note_vblank_present(const VBlankGrid& grid, uint64_t presentCallNanos) noex
     return;
   }
   // Only the call time is used: a blocked acquire would hint at a deeper queue, but a system stall
-  // inside acquire looks the same and would drop a slot that is on time.
+  // inside acquire looks the same and would drop a slot that is on time. Limitation: the call is a CPU
+  // time, so a GPU blit that finishes after the latch is not seen here.
   // This image shows at the first vblank whose latch follows the call, and never with the previous one.
   uint64_t shown = grid.first_after(presentCallNanos + vblank_latch_lead(period));
   if (g_lastShownVblank != 0 && shown < g_lastShownVblank + period / 2) {
@@ -520,6 +541,7 @@ uint64_t aurora_get_late_interpolation_slots() {
 
 void aurora_set_vblank_paced_presents(bool enabled) {
   aurora::gfx::presentation::g_vblankPacedPresents.store(enabled, std::memory_order_relaxed);
+  aurora::gfx::presentation::reset_vblank_pacing();
 }
 
 bool aurora_get_display_vblank(uint64_t* vblankNanos, uint64_t* periodNanos) {

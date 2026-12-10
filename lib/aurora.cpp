@@ -774,10 +774,12 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       const uint64_t period = grid->periodNanos;
       const uint64_t lead = gfx::presentation::vblank_latch_lead(period);
       const uint64_t vblank = grid->first_after(deadline(slot) + lead);
-      // The next slot (after the native frame: the next frame's first slot) is due by the same latch,
-      // or a late image already holds this vblank.
+      // A late image already holds this vblank, or the next slot is due by the same latch. The native
+      // frame never yields to the next frame's first slot, which may not arrive in time (or at all);
+      // that slot is dropped instead once the native frame holds the vblank.
       const uint64_t shown = gfx::presentation::last_shown_vblank();
-      if (grid->first_after(deadline(slot + 1) + lead) == vblank || (shown != 0 && vblank < shown + period / 2)) {
+      if ((shown != 0 && vblank < shown + period / 2) ||
+          (slot != slots && grid->first_after(deadline(slot + 1) + lead) == vblank)) {
         return VBlankDrop::Surplus;
       }
       const uint64_t latch = vblank - lead;
@@ -789,8 +791,10 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       at = at > now ? at : 0;
       return VBlankDrop::None;
     };
+    bool groupPresented = false;
     const auto note_present = [&] {
       gfx::presentation::note_vblank_present(*grid, lastPresentCallNanos);
+      groupPresented = groupPresented || lastPresentCallNanos != 0;
     };
     for (uint32_t slot = 0; slot < slots; ++slot) {
       uint64_t presentAt = deadline(slot);
@@ -823,7 +827,13 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
     const bool steadyNative = slots == 0 && gx::frame_interpolation_fps() == 0 && schedule.intervalNanos != 0;
     if (grid) {
       uint64_t presentAt = 0;
-      const bool show = vblank_present(slots, presentAt) == VBlankDrop::None;
+      // A frame that got nothing on screen yet presents its native image at once rather than being
+      // dropped, so a render worker that keeps running late can never suppress every present.
+      bool show = vblank_present(slots, presentAt) == VBlankDrop::None;
+      if (!show && !groupPresented) {
+        show = true;
+        presentAt = 0;
+      }
       present(encoder, true, show, presentAt, false, deadline(slots));
       if (show) {
         note_present();
