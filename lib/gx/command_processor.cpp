@@ -21,6 +21,7 @@
 
 #include <bit>
 #include <tracy/Tracy.hpp>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -802,6 +803,36 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   }
   if (lightmap::gTraceDraws > 0) [[unlikely]] {
     lightmap::trace_draw(prim, vtxCount);
+  }
+  // G7 (Moonview glow) diagnostics, testing only: additive draws (blend dst factor ONE) outside the bloom passes.
+  // AURORA_SKIP_ADDITIVE=1 drops them; AURORA_TRACE_ADDITIVE=<first frame>,<count> logs them from that frame on.
+  {
+    static const bool sSkip = [] {
+      const char* v = std::getenv("AURORA_SKIP_ADDITIVE");
+      return v != nullptr && v[0] == '1';
+    }();
+    static uint32_t sTraceFrom = 0;
+    static int sTraceLeft = [] {
+      const char* v = std::getenv("AURORA_TRACE_ADDITIVE");
+      unsigned from = 0, count = 0;
+      if (v != nullptr && std::sscanf(v, "%u,%u", &from, &count) == 2) {
+        sTraceFrom = from;
+        return static_cast<int>(count);
+      }
+      return 0;
+    }();
+    if ((sSkip || sTraceLeft > 0) && (bloom::gPhase & 0xFFu) == bloom::PhaseNone &&
+        state.blendMode == GX_BM_BLEND && state.blendFacDst == GX_BL_ONE) [[unlikely]] {
+      if (sTraceLeft > 0 && gfx::current_frame() >= sTraceFrom) {
+        --sTraceLeft;
+        Log.info("additive draw in frame {} (src factor {}):", gfx::current_frame(),
+                 static_cast<int>(state.blendFacSrc));
+        bloom::trace_draw(prim, vtxCount);
+      }
+      if (sSkip) {
+        return;
+      }
+    }
   }
 
   DrawImmediateData immediates{.vtxStart = vertRange.offset, .currentPnMtx = state.currentPnMtx};
