@@ -450,6 +450,15 @@ uint64_t expected_uniform_bytes(uint32_t views, uint32_t interpolationFps) noexc
     return v != nullptr ? static_cast<uint64_t>(std::strtoull(v, nullptr, 10)) << 20 : 0ull;
   }();
   rounded = std::max(rounded, sMinBytes);
+  // AURORA_UNIFORM_FIXED_MIB=<n> (testing, B34): size the race at exactly n MiB, to exercise the short-frame
+  // guard and the growth after it.
+  static const uint64_t sFixedBytes = [] {
+    const char* v = std::getenv("AURORA_UNIFORM_FIXED_MIB");
+    return v != nullptr ? static_cast<uint64_t>(std::strtoull(v, nullptr, 10)) << 20 : 0ull;
+  }();
+  if (sFixedBytes != 0) {
+    rounded = sFixedBytes;
+  }
   return std::clamp(rounded, UniformBufferSize, MaxUniformBufferSize);
 }
 
