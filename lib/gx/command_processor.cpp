@@ -805,7 +805,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     lightmap::trace_draw(prim, vtxCount);
   }
   // G7 (Moonview glow) diagnostics, testing only: additive draws (blend dst factor ONE) outside the bloom passes.
-  // AURORA_SKIP_ADDITIVE=1 drops them; AURORA_TRACE_ADDITIVE=<first frame>,<count> logs them from that frame on.
+  // AURORA_SKIP_ADDITIVE=1 drops them; AURORA_TRACE_ADDITIVE=[<first frame>:]<count> logs them from that frame on.
   {
     static const bool sSkip = [] {
       const char* v = std::getenv("AURORA_SKIP_ADDITIVE");
@@ -815,9 +815,14 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     static int sTraceLeft = [] {
       const char* v = std::getenv("AURORA_TRACE_ADDITIVE");
       unsigned from = 0, count = 0;
-      if (v != nullptr && std::sscanf(v, "%u,%u", &from, &count) == 2) {
+      // "<count>" or "<first frame>:<count>" (a colon, so it survives comma-separated switch lists)
+      const int n = v != nullptr ? std::sscanf(v, "%u:%u", &from, &count) : 0;
+      if (n == 2) {
         sTraceFrom = from;
         return static_cast<int>(count);
+      }
+      if (n == 1) {
+        return static_cast<int>(from);
       }
       return 0;
     }();
