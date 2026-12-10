@@ -70,6 +70,32 @@ uint32_t aurora_get_present_history(AuroraPresentSample* samples, uint32_t capac
 // Interpolated slots dropped (late or refused by the display pacer) since startup.
 uint64_t aurora_get_skipped_interpolation_slots();
 
+// Glitch recorder (B36): aurora's own record of graphics events that can show as a hitch or a flash (surface
+// reconfigure/lost/present failed, render targets made again, MSAA change, uniform staging resize, a uniform
+// range that ran full), newest last; atNanos is steady_clock like AuroraPresentSample.presentedAtNanos.
+typedef struct {
+  uint64_t atNanos;
+  char text[120];
+} AuroraGfxEvent;
+// Copies up to `capacity` of the most recent events (64 kept), oldest first; returns how many were copied.
+uint32_t aurora_get_gfx_events(AuroraGfxEvent* events, uint32_t capacity);
+
+// The last frame's bloom passes, one per screen (EGG::DrawPathBloom pass 0): the screen copy's rectangle in
+// render-target pixels, the game's threshold (TexThreshold K0, 0-1), and which of aurora's bloom options and
+// racer light parts were on for it.
+typedef struct {
+  int32_t x, y, width, height;
+  float threshold;
+  uint8_t softThreshold;
+  uint8_t modernBlur;
+  uint8_t racerMask;
+  uint8_t lightmapMode; // 0 the game's, 5 soft racer light (1-4 diagnostics)
+  uint8_t crispLightmaps;
+  uint8_t pad[3];
+} AuroraBloomCell;
+// Copies up to `capacity` cells of the last finished frame; returns how many were copied (16 kept).
+uint32_t aurora_get_bloom_cells(AuroraBloomCell* cells, uint32_t capacity);
+
 // Interpolation health: the per-frame fields describe the last frame, the counters accumulate
 // since it was configured.
 typedef struct {

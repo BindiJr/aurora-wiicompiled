@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace aurora::gfx::presentation {
 // Records a successful surface present. `duplicated` marks a present that repeated the previous
@@ -45,6 +46,12 @@ double display_refresh_hz() noexcept;
 
 // steady_clock time in nanoseconds, the clock present schedules are expressed in.
 uint64_t now_nanos() noexcept;
+// Glitch recorder (B36): one line in aurora's graphics event ring (aurora_get_gfx_events). Any thread.
+void note_gfx_event(const std::string& text) noexcept;
+// Render worker, after each successful present: keeps AuroraStats::presentedFrameCount / interpolatedFrameCount
+// at the presents of the last second (they were never filled; the F10 overlay counted on its own).
+void note_present_for_stats(bool interpolated) noexcept;
+uint32_t copy_gfx_events(AuroraGfxEvent* events, uint32_t capacity) noexcept;
 // Blocks until `deadlineNanos` with sub-millisecond precision; 0 returns immediately.
 void wait_until(uint64_t deadlineNanos) noexcept;
 

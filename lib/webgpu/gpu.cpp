@@ -23,6 +23,7 @@
 
 #include "../gx/gx.hpp"
 #include "../gfx/frame.hpp"
+#include "../gfx/presentation.hpp"
 #include "../gfx/recording.hpp"
 #include "../gfx/readback/gpu.hpp"
 #include "../gfx/render_worker.hpp"
@@ -1234,6 +1235,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
     deviceDescriptor.SetDeviceLostCallback(
         wgpu::CallbackMode::AllowSpontaneous,
         [](const wgpu::Device& device, wgpu::DeviceLostReason reason, wgpu::StringView message) {
+          gfx::presentation::note_gfx_event(fmt::format("device lost: {}", std::string_view{message}));
           if (g_initialized) {
             FATAL("Device lost: {}", message);
           } else {
@@ -1388,6 +1390,12 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
     g_normalBuffer = create_normal_texture(width, height);
   }
   g_CopyBindGroup = create_copy_bind_group(present_source());
+  // Glitch recorder (B36): the scene's render targets were made again (their contents start empty).
+  gfx::presentation::note_gfx_event(fmt::format("swapchain configured and render targets made again: render {}x{}, "
+                                                "window {}x{}, {}, MSAA {}x{}",
+                                                width, height, nativeWidth, nativeHeight,
+                                                magic_enum::enum_name(g_graphicsConfig.surfaceConfiguration.presentMode),
+                                                g_graphicsConfig.msaaSamples, sizeChanged ? ", size changed" : ""));
 }
 
 bool refresh_surface(bool recreate) {
@@ -1406,6 +1414,7 @@ bool refresh_surface(bool recreate) {
     }
     return false;
   }
+  gfx::presentation::note_gfx_event(recreate ? "surface refresh (recreate)" : "surface refresh");
   if ((!g_surface || recreate) && !create_surface()) {
     return false;
   }

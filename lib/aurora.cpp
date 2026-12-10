@@ -941,16 +941,22 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         }
 
         if (status) {
+          gfx::presentation::note_present_for_stats(!finalPresent);
           gfx::after_present();
           present_trace::record(!finalPresent, true, static_cast<bool>(displayCopy), black, brightness, surfaceWaitNanos);
           gfx::presentation::record_present(false, !finalPresent, surfaceWaitNanos, presentAt, readyNanos, wakeNanos,
                                             presentCallNanos);
         } else {
           Log.warn("Surface present failed");
+          gfx::presentation::note_gfx_event(fmt::format("surface present failed ({} frame); surface released",
+                                                        finalPresent ? "native" : "generated"));
           webgpu::release_surface();
         }
       } else if (show && g_surface) {
         present_trace::record(!finalPresent, false, static_cast<bool>(displayCopy), black, brightness, surfaceWaitNanos);
+        gfx::presentation::note_gfx_event(fmt::format("surface texture {} ({} frame not shown)",
+                                                      magic_enum::enum_name(surfaceStatus),
+                                                      finalPresent ? "native" : "generated"));
         switch (surfaceStatus) {
         case wgpu::SurfaceGetCurrentTextureStatus::Timeout:
           Log.warn("Surface texture acquisition timed out");
