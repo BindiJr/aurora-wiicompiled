@@ -122,6 +122,10 @@ struct EncoderTaskDescriptor {
   EncoderTaskCallback callback = nullptr;
   void* userdata = nullptr;
   EncoderTaskCompletionCallback afterSubmit = nullptr;
+  /// Run the task again in each interpolated frame's replay of the frame's passes (afterSubmit is not
+  /// repeated). For GPU-only post effects whose inputs the replay redraws (the bloom redraws): skipped,
+  /// the interpolated frames show the effect's raw input instead and the picture strobes (B30).
+  bool replayInInterpolatedFrames = false;
 };
 
 EncoderTaskId register_encoder_task_type(const EncoderTaskDescriptor& desc);

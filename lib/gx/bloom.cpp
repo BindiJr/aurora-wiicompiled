@@ -407,7 +407,7 @@ void on_threshold_copy() {
     return;
   }
   if (g_softTask == gfx::InvalidEncoderTask) {
-    g_softTask = gfx::register_encoder_task_type({.label = "Bloom soft threshold", .callback = &encode_soft});
+    g_softTask = gfx::register_encoder_task_type({.label = "Bloom soft threshold", .callback = &encode_soft, .replayInInterpolatedFrames = true});
     if (g_softTask == gfx::InvalidEncoderTask) {
       return;
     }
@@ -431,7 +431,7 @@ void on_pass_end() {
     return;
   }
   if (g_blurTask == gfx::InvalidEncoderTask) {
-    g_blurTask = gfx::register_encoder_task_type({.label = "Bloom blur", .callback = &encode_blur});
+    g_blurTask = gfx::register_encoder_task_type({.label = "Bloom blur", .callback = &encode_blur, .replayInInterpolatedFrames = true});
     if (g_blurTask == gfx::InvalidEncoderTask) {
       return;
     }
@@ -665,7 +665,7 @@ void after_copy(const gfx::TextureHandle& tex, GXTexFmt format, const void* dest
     return;
   }
   if (g_task == gfx::InvalidEncoderTask) {
-    g_task = gfx::register_encoder_task_type({.label = "Light map", .callback = &encode});
+    g_task = gfx::register_encoder_task_type({.label = "Light map", .callback = &encode, .replayInInterpolatedFrames = true});
     if (g_task == gfx::InvalidEncoderTask) {
       return;
     }

@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -76,6 +77,14 @@ void render_custom_draw(const CustomDrawCommand& draw, const wgpu::RenderPassEnc
 
   const auto context = make_draw_context(passInfo);
   drawType->draw(context, pass, draw.payload.data(), draw.payloadSize, drawType->userdata);
+}
+
+bool replay_encoder_tasks() noexcept {
+  static const bool sOn = [] {
+    const char* v = std::getenv("AURORA_INTERP_REPLAY_TASKS");
+    return v == nullptr || v[0] != '0';
+  }();
+  return sOn;
 }
 
 void execute_encoder_task(wgpu::CommandEncoder& cmd, FramePacket& frame, const EncoderTask& task) {
@@ -484,6 +493,27 @@ void encode_replay_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const Frame
   case FrameOpType::TextureCopy:
     if (op.textureCopy != nullptr) {
       cmd.CopyTextureToTexture(&op.textureCopy->src, &op.textureCopy->dst, &op.textureCopy->size);
+    }
+    break;
+  case FrameOpType::EncoderTask:
+    // B30: post effects that redraw the frame's own copies (bloom soft threshold / modern blur, light
+    // maps) run in the interpolated frames too, or those frames show the raw copies and alternate with
+    // the native frame. AURORA_INTERP_REPLAY_TASKS=0 restores the old behaviour (testing).
+    if (op.encoderTask != nullptr && replay_encoder_tasks()) {
+      const auto taskType = find_runtime_encoder_task_type(op.encoderTask->type);
+      if (taskType && taskType->replayInInterpolatedFrames) {
+        auto& res = resources();
+        const EncoderTaskContext context{
+            .device = g_device,
+            .queue = g_queue,
+            .vertexBuffer = res.vertexBuffer,
+            .indexBuffer = res.indexBuffer,
+            .uniformBuffer = res.uniformBuffer,
+            .storageBuffer = res.storageBuffer,
+        };
+        taskType->callback(context, cmd, op.encoderTask->payload.data(), op.encoderTask->payloadSize,
+                           taskType->userdata);
+      }
     }
     break;
   default:
