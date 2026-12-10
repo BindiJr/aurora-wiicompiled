@@ -36,6 +36,7 @@
 #include <cstdio>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -865,41 +866,50 @@ void trace_draw(u32 prim, u32 vtxCount) noexcept {
 // Racer key light (G7). Moonview's light set lights the drivers' light maps with three lights (TEV registers
 // C0-C2 of each LightTexture::Draw pass): 0.43/0.40/0.49, 1.0/1.0/0.59 (the warm key light behind the orange
 // cap highlight and the glow) and 0.50/0.50/0.25. A register brighter than 0.7 luminance is that key light.
+// Its treatment: saturation (0 = grey), gain, then a cap on its luminance (0 = none; it can't go past what
+// a daylight course's key light gives), then a cool tint (0-1; a moonlit white instead of the warm lamp).
 namespace {
-std::atomic<float> sKeyGain{1.f};
-std::atomic<float> sKeySaturation{1.f};
-struct KeyEnv {
-  bool set = false;
+struct KeyLight {
   float gain = 1.f;
   float saturation = 1.f;
+  float cap = 0.f;
+  float cool = 0.f;
+  bool active() const { return gain < 1.f || saturation < 1.f || cap > 0.f || cool > 0.f; }
 };
-const KeyEnv& key_env() {
-  // AURORA_KEY_LIGHT=<gain>:<saturation> (testing, captures)
-  static const KeyEnv e = [] {
-    KeyEnv k;
-    if (const char* v = std::getenv("AURORA_KEY_LIGHT")) {
-      k.set = std::sscanf(v, "%f:%f", &k.gain, &k.saturation) == 2;
+std::mutex g_keyMutex;
+KeyLight g_key{};
+const KeyLight* key_env() {
+  // AURORA_KEY_LIGHT=<gain>:<saturation>[:<cap>[:<cool>]] (testing, captures)
+  static const std::optional<KeyLight> e = []() -> std::optional<KeyLight> {
+    const char* v = std::getenv("AURORA_KEY_LIGHT");
+    KeyLight k;
+    if (v == nullptr || std::sscanf(v, "%f:%f:%f:%f", &k.gain, &k.saturation, &k.cap, &k.cool) < 2) {
+      return std::nullopt;
     }
     return k;
   }();
-  return e;
+  return e ? &*e : nullptr;
+}
+KeyLight current_key() {
+  if (const KeyLight* e = key_env()) {
+    return *e;
+  }
+  std::lock_guard lock{g_keyMutex};
+  return g_key;
 }
 } // namespace
 
-void set_key_light(float gain, float saturation) noexcept {
-  sKeyGain.store(std::clamp(gain, 0.f, 1.f), std::memory_order_relaxed);
-  sKeySaturation.store(std::clamp(saturation, 0.f, 1.f), std::memory_order_relaxed);
+void set_key_light(float gain, float saturation, float cap, float cool) noexcept {
+  {
+    std::lock_guard lock{g_keyMutex};
+    g_key = {std::clamp(gain, 0.f, 1.f), std::clamp(saturation, 0.f, 1.f), std::clamp(cap, 0.f, 1.f),
+             std::clamp(cool, 0.f, 1.f)};
+  }
   g_gxState.dirty |= DirtyUniform;
 }
 
 bool key_light_active() noexcept {
-  if ((bloom::gPhase & 0xFFu) != PhaseDraw) {
-    return false;
-  }
-  const auto& e = key_env();
-  const float gain = e.set ? e.gain : sKeyGain.load(std::memory_order_relaxed);
-  const float saturation = e.set ? e.saturation : sKeySaturation.load(std::memory_order_relaxed);
-  return gain < 1.f || saturation < 1.f;
+  return (bloom::gPhase & 0xFFu) == PhaseDraw && current_key().active();
 }
 
 Vec4<float> adjust_key_light(const Vec4<float>& color) noexcept {
@@ -907,16 +917,24 @@ Vec4<float> adjust_key_light(const Vec4<float>& color) noexcept {
   if (lum <= 0.7f) {
     return color;
   }
-  const auto& e = key_env();
-  const float gain = e.set ? e.gain : sKeyGain.load(std::memory_order_relaxed);
-  const float saturation = e.set ? e.saturation : sKeySaturation.load(std::memory_order_relaxed);
+  const KeyLight k = current_key();
   Vec4<float> out = color;
   for (int c = 0; c < 3; ++c) {
-    out[c] = (lum + (color[c] - lum) * saturation) * gain;
+    out[c] = (lum + (color[c] - lum) * k.saturation) * k.gain;
+  }
+  const float outLum = lum * k.gain;
+  if (k.cap > 0.f && outLum > k.cap) {
+    const float s = k.cap / outLum;
+    for (int c = 0; c < 3; ++c) {
+      out[c] *= s;
+    }
+  }
+  const float tint[3] = {1.f - 0.08f * k.cool, 1.f - 0.02f * k.cool, 1.f + 0.06f * k.cool};
+  for (int c = 0; c < 3; ++c) {
+    out[c] = std::min(out[c] * tint[c], 1.f);
   }
   return out;
-}
-} // namespace aurora::gx::lightmap
+}} // namespace aurora::gx::lightmap
 
 // Glitch recorder (B36): the bloom passes of the frame being drawn and of the last finished one, one cell a
 // screen. FIFO thread writes, aurora_get_bloom_cells reads from any thread.
@@ -960,7 +978,9 @@ void record_bloom_cell(const gfx::ClipRect& rect, float threshold) noexcept {
 
 extern "C" {
 // Racer key light (G7): gain and saturation of the light set's key light in the drivers' light maps (1, 1 = the game's).
-void aurora_set_racer_key_light(float gain, float saturation) { aurora::gx::lightmap::set_key_light(gain, saturation); }
+void aurora_set_racer_key_light(float gain, float saturation, float cap, float cool) {
+  aurora::gx::lightmap::set_key_light(gain, saturation, cap, cool);
+}
 uint32_t aurora_get_bloom_cells(AuroraBloomCell* cells, uint32_t capacity) {
   using namespace aurora::gx::bloom;
   if (cells == nullptr) {

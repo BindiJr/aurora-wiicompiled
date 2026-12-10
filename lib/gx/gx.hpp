@@ -627,7 +627,7 @@ constexpr u32 PhaseDraw = 0x11u;
 // 0.7 luminance (the light set's key light) are scaled and desaturated before they reach the uniforms.
 bool key_light_active() noexcept;
 Vec4<float> adjust_key_light(const Vec4<float>& color) noexcept;
-void set_key_light(float gain, float saturation) noexcept;
+void set_key_light(float gain, float saturation, float cap, float cool) noexcept;
 inline int gTraceDraws = 0; // testing only (AURORA_LIGHTMAP_TRACE): draws sampling a light map still to log
 void after_copy(const gfx::TextureHandle& tex, GXTexFmt format, const void* dest) noexcept;
 void trace_draw(u32 prim, u32 vtxCount) noexcept;
