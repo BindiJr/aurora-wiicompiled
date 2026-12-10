@@ -47,11 +47,9 @@ struct VBlankGrid {
   // The first vblank strictly after `atNanos`.
   uint64_t first_after(uint64_t atNanos) const noexcept;
 };
-// The vblank grid of the display the window is on, where the platform reports one (Windows: DWM
-// composition timing, trusted only when its period matches the window's display refresh).
+// The window's display vblank grid where the platform reports one (Windows: DWM, primary display).
 std::optional<VBlankGrid> display_vblank_grid() noexcept;
-// display_vblank_grid() filtered for pacing (render worker only): single reports can be off by part of
-// a period, so this follows the phase most reports agree on and only moves to a new one that persists.
+// display_vblank_grid() filtered against single off-phase reports (render worker only).
 std::optional<VBlankGrid> tracked_vblank_grid() noexcept;
 // Makes the vblank pacer start over (pacing switched, surface configured or released).
 void reset_vblank_pacing() noexcept;

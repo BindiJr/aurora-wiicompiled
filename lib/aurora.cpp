@@ -758,12 +758,9 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       return !blockingPresent ||
              gfx::presentation::admit_display_present(std::max(presentAt, gfx::presentation::now_nanos()));
     };
-    // Vblank pacing (opt-in, FIFO with interpolation): a FIFO display takes one image per vblank, latched
-    // shortly before it. Each vblank gets the last slot due before its latch, which is the newest slot the
-    // retrace-grid pacing below could show there, so no image shows later; it is presented just after the
-    // previous latch rather than at its own deadline: a stall of up to most of a period (a blocked
-    // acquire, a system freeze) then still makes the latch. An image that misses its latch anyway takes
-    // the next vblank, and the slot meant for that one is dropped so the queue does not stay one deep.
+    // Vblank pacing (opt-in, FIFO with interpolation): each vblank gets the last slot due before its latch,
+    // presented just after the previous latch so a stall of most of a period still makes it. An image that
+    // misses its latch takes the next vblank, and that vblank's own slot is dropped.
     const auto grid = gfx::presentation::vblank_paced_presents() && blockingPresent && slots != 0 &&
                               schedule.baseNanos != 0 && schedule.intervalNanos != 0
                           ? gfx::presentation::tracked_vblank_grid()
@@ -775,8 +772,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       const uint64_t lead = gfx::presentation::vblank_latch_lead(period);
       const uint64_t vblank = grid->first_after(deadline(slot) + lead);
       // A late image already holds this vblank, or the next slot is due by the same latch. The native
-      // frame never yields to the next frame's first slot, which may not arrive in time (or at all);
-      // that slot is dropped instead once the native frame holds the vblank.
+      // frame never yields to the next frame's first slot, which may not arrive in time.
       const uint64_t shown = gfx::presentation::last_shown_vblank();
       if ((shown != 0 && vblank < shown + period / 2) ||
           (slot != slots && grid->first_after(deadline(slot + 1) + lead) == vblank)) {
@@ -827,8 +823,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
     const bool steadyNative = slots == 0 && gx::frame_interpolation_fps() == 0 && schedule.intervalNanos != 0;
     if (grid) {
       uint64_t presentAt = 0;
-      // A frame that got nothing on screen yet presents its native image at once rather than being
-      // dropped, so a render worker that keeps running late can never suppress every present.
+      // A frame with nothing on screen yet shows its native image at once, so lateness never blanks it.
       bool show = vblank_present(slots, presentAt) == VBlankDrop::None;
       if (!show && !groupPresented) {
         show = true;

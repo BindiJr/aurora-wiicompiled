@@ -304,8 +304,7 @@ uint64_t VBlankGrid::first_after(uint64_t atNanos) const noexcept {
 
 std::optional<VBlankGrid> display_vblank_grid() noexcept {
 #if defined(_WIN32)
-  // DWM reports the primary display's composition timing; a window elsewhere can run at the same
-  // rate with any phase.
+  // DWM reports the primary display's timing; elsewhere the phase is unknown even at the same rate.
   const uint64_t windowPeriod = window::refresh_period_nanos();
   if (windowPeriod == 0 || !window::on_primary_display()) {
     return std::nullopt;
@@ -331,8 +330,6 @@ std::optional<VBlankGrid> display_vblank_grid() noexcept {
     return qpc / f * 1'000'000'000ull + qpc % f * 1'000'000'000ull / f;
   };
   const uint64_t period = toNanos(info.qpcRefreshPeriod);
-  // DWM reports the composition timing of the primary display; on another display with a different
-  // refresh rate it says nothing about this window's vblanks.
   const uint64_t difference = period > windowPeriod ? period - windowPeriod : windowPeriod - period;
   if (period == 0 || difference * 100 > windowPeriod) {
     return std::nullopt;
@@ -350,8 +347,7 @@ void reset_vblank_tracking() noexcept {
 }
 
 std::optional<VBlankGrid> tracked_vblank_grid() noexcept {
-  // Start over after a mode switch or a swapchain change, and whenever there is no report: the next
-  // grid may have another phase and the old occupancy belongs to a retired queue.
+  // Start over after a mode switch, a swapchain change or a missing report.
   if (const uint32_t epoch = g_vblankPacingEpoch.load(std::memory_order_acquire); epoch != g_trackedEpoch) {
     g_trackedEpoch = epoch;
     reset_vblank_tracking();
@@ -393,9 +389,7 @@ void reset_vblank_pacing() noexcept { g_vblankPacingEpoch.fetch_add(1, std::memo
 bool vblank_paced_presents() noexcept { return g_vblankPacedPresents.load(std::memory_order_relaxed); }
 
 uint64_t vblank_latch_lead(uint64_t periodNanos) noexcept {
-  // DWM releases the previous buffer, i.e. takes the next image, about 0.15 of a period before the
-  // vblank it reports (measured on Windows 11 at 180 Hz). Presents go out most of a period earlier,
-  // so this only decides the late cutoff and which slot a vblank gets.
+  // DWM takes the next image about 0.15 of a period before the vblank it reports (Windows 11, 180 Hz).
   return periodNanos * 3 / 20;
 }
 
@@ -406,10 +400,8 @@ void note_vblank_present(const VBlankGrid& grid, uint64_t presentCallNanos) noex
   if (period == 0 || presentCallNanos == 0) {
     return;
   }
-  // Only the call time is used: a blocked acquire would hint at a deeper queue, but a system stall
-  // inside acquire looks the same and would drop a slot that is on time. Limitation: the call is a CPU
-  // time, so a GPU blit that finishes after the latch is not seen here.
-  // This image shows at the first vblank whose latch follows the call, and never with the previous one.
+  // Shown at the first vblank whose latch follows the call, never with the previous image.
+  // Limitation: the call is a CPU time, so a GPU blit that finishes after the latch is not seen here.
   uint64_t shown = grid.first_after(presentCallNanos + vblank_latch_lead(period));
   if (g_lastShownVblank != 0 && shown < g_lastShownVblank + period / 2) {
     shown = g_lastShownVblank + period;
