@@ -749,6 +749,13 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
     // including the surface acquire and blit, is submitted first and only the Present call waits, so
     // that work's variable cost cannot push the present late. Holding the acquired texture across the
     // wait is safe: every surface reconfiguration path synchronizes with this worker first.
+    // AURORA_CAPTURE_SLOTS=1 (testing, B30): a captured frame also saves the interpolated frames shown just
+    // before it, as <name>-s<slot>.bmp, so consecutive output frames can be compared.
+    static const bool sCaptureSlots = [] {
+      const char* v = std::getenv("AURORA_CAPTURE_SLOTS");
+      return v != nullptr && v[0] == '1';
+    }();
+    std::string slotCapturePath;
     const auto present = [&](wgpu::CommandEncoder& encoder, bool finalPresent, bool show, uint64_t presentAt,
                              bool reportNativeReady) {
       if (show && blockingPresent) {
@@ -880,12 +887,13 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         const char* v = std::getenv("AURORA_CAPTURE_PRESENTED");
         return v != nullptr && std::strcmp(v, "1") == 0;
       }();
+      const std::string& thisCapturePath = finalPresent ? capturePath : slotCapturePath;
       const bool capturing =
-          finalPresent && !capturePath.empty() && presentSource.texture &&
+          !thisCapturePath.empty() && presentSource.texture &&
           frame_capture::record(encoder,
                                 sCapturePresented ? webgpu::resample_present_source(encoder, viewport, presentSource)
                                                   : presentSource,
-                                capturePath, capture);
+                                thisCapturePath, capture);
       const wgpu::CommandBufferDescriptor cmdBufDescriptor{.label = "Redraw command buffer"};
       wgpu::CommandBuffer buffer;
       {
@@ -1000,7 +1008,15 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       const wgpu::CommandEncoderDescriptor slotDescriptor{.label = "Interpolated frame encoder"};
       auto slotEncoder = g_device.CreateCommandEncoder(&slotDescriptor);
       replay.encode(slotEncoder, slot);
+      slotCapturePath.clear();
+      if (sCaptureSlots && !capturePath.empty()) {
+        const auto dot = capturePath.rfind('.');
+        slotCapturePath = dot == std::string::npos
+                              ? fmt::format("{}-s{}", capturePath, slot)
+                              : fmt::format("{}-s{}{}", capturePath.substr(0, dot), slot, capturePath.substr(dot));
+      }
       present(slotEncoder, false, true, deadline(slot), false);
+      slotCapturePath.clear();
     }
     // Without interpolation the native frame holds a steady phase on the retrace grid. A frame that
     // lost its slots while interpolation is on keeps presenting as soon as it is ready.
