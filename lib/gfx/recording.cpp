@@ -708,8 +708,9 @@ RecordedFrame end_recording() {
   // Safety net (B15): the range is sized for the race while it loads (presize_uniform_range); grow it from the next
   // frame on only when copies were dropped anyway or a frame used over 7/8 of it.
   if (!frame.uniforms.owned() &&
-      (frame.interpolationUniformsDropped || frame.uniforms.size() > frame.uniforms.capacity() / 8 * 7)) {
-    request_uniform_growth(frame.uniforms.size() / 7 * 8);
+      (frame.interpolationUniformsDropped || frame.uniformOverflowBytes != 0 ||
+       frame.uniforms.size() > frame.uniforms.capacity() / 8 * 7)) {
+    request_uniform_growth((frame.uniforms.size() + frame.uniformOverflowBytes) / 7 * 8);
   }
   if (frame.interpolationUniformBytes != 0) {
     note_frame_interpolated();
@@ -1392,20 +1393,56 @@ Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
   return push(current_frame_packet().indices, data, length, alignment);
 }
 
+// B34: whether `length` more aligned bytes fit the frame's mapped uniform range. When they don't, the bytes are
+// counted for the growth before the next frame and the caller hands back the first block instead (a mapped
+// ByteBuffer aborts on overflow: 12 screens on GBA Bowser Castle 3 needed just over 24 MiB in one frame).
+bool uniform_fits(FramePacket& frame, size_t length, size_t alignment) {
+  const auto& uniforms = frame.uniforms;
+  if (uniforms.owned() || AURORA_ALIGN(uniforms.size(), alignment) + length <= uniforms.capacity()) {
+    return true;
+  }
+  if (frame.uniformOverflowBytes == 0) {
+    static uint32_t s_logged = 0;
+    if (s_logged++ < 8) {
+      Log.warn("uniform range full ({} MiB) in frame {}: the rest of this frame's draws reuse its first block; "
+               "the range grows before the next frame",
+               uniforms.capacity() >> 20, current_frame());
+    }
+  }
+  frame.uniformOverflowBytes += AURORA_ALIGN(length, alignment);
+  return false;
+}
+
 Range push_uniform(const uint8_t* data, size_t length) {
   ZoneScoped;
   if (!check_recording("push_uniform")) {
     return {};
   }
-  return push(current_frame_packet().uniforms, data, length, resources().limits.minUniformBufferOffsetAlignment);
+  auto& frame = current_frame_packet();
+  const size_t alignment = resources().limits.minUniformBufferOffsetAlignment;
+  if (!uniform_fits(frame, length, alignment)) UNLIKELY {
+    return {0, static_cast<uint32_t>(length)};
+  }
+  return push(frame.uniforms, data, length, alignment);
 }
 
 std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
   if (!check_recording("map_uniform")) {
     return {};
   }
-  auto& uniforms = current_frame_packet().uniforms;
-  const auto range = map(uniforms, length, resources().limits.minUniformBufferOffsetAlignment);
+  auto& frame = current_frame_packet();
+  auto& uniforms = frame.uniforms;
+  const size_t alignment = resources().limits.minUniformBufferOffsetAlignment;
+  if (!uniform_fits(frame, length, alignment)) UNLIKELY {
+    // The caller writes into scratch memory that is thrown away; its draws read the frame's first block.
+    static std::vector<uint8_t> s_scratch;
+    if (s_scratch.size() < length) {
+      s_scratch.resize(length);
+    }
+    return {std::span{s_scratch.data(), length},
+            Range{0, static_cast<uint32_t>(length)}};
+  }
+  const auto range = map(uniforms, length, alignment);
   return {std::span{uniforms.data() + range.offset, range.size}, range};
 }
 

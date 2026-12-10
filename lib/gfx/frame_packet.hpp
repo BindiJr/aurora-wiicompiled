@@ -245,6 +245,9 @@ struct FramePacket {
   size_t interpolationUniformBytes = 0;
   // A draw's interpolation copies did not fit this frame (they present uninterpolated); the range grows next frame.
   bool interpolationUniformsDropped = false;
+  // B34: uniform bytes the frame's own draws asked for after the mapped range was full. Those draws reuse the
+  // frame's first block (a one-frame glitch, not an abort) and the range grows before the next frame.
+  size_t uniformOverflowBytes = 0;
   AuroraStats stats{};
 };
 

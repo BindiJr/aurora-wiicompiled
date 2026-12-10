@@ -424,14 +424,23 @@ void request_uniform_growth(uint64_t bytes) noexcept {
   }
 }
 
-// Uniform bytes a frame needs, from the peaks measured at 8 screens (doc 59, B15): ~4 MiB of the game's own
-// draws that do not depend on the screen count, 0.45 MiB a screen more, and 1.38 MiB a screen for each
-// interpolated slot (8 screens at 240: 7.2 own + 33.0 copies = 40.2 MiB peak). 30% margin, whole 8 MiB, never
-// below the 24 MiB start, so 1 player and play without interpolation keep 24 MiB.
+// Uniform bytes a frame needs, sized for the heaviest course measured (B34, Dec 10, 2026; new bloom, MSAA 4):
+//   own draws: GBA Bowser Castle 3 (0x19) 20.5 MiB at 8 screens, 31.3 at 12 (Luigi Circuit 7.3 / 11.3), so
+//   4 MiB that doesn't follow the screens plus 2.6 MiB a screen, with 25% margin. Own draws must fit: one that
+//   doesn't is drawn from the frame's first block (recording.cpp, uniform_fits) and the range grows.
+//   interpolation copies, per slot: 30.5 MiB at 12 screens on 0x19 with one slot, ~1.4x own on Luigi at 8
+//   screens and 240 (B15), so 2.6 MiB a screen a slot. Copies that don't fit are only dropped (that draw
+//   presents uninterpolated), so the cap may cut them.
+// Races of 3+ screens run at 30 (GameScene::SetFramerate), so 60 there is one slot (B15's formula counted
+// none, which left 12 screens at "30 interpolated to 60" at 24 MiB). Whole 8 MiB, at least the 24 MiB start
+// (1 player without interpolation keeps 24 MiB), at most the 160 MiB cap.
 uint64_t expected_uniform_bytes(uint32_t views, uint32_t interpolationFps) noexcept {
-  const uint32_t slots =
-      interpolationFps >= 120 ? std::min<uint32_t>(interpolationFps / 60 - 1, gx::MaxInterpolatedFrames) : 0;
-  const double mib = (4.0 + 0.45 * views + 1.38 * views * slots) * 1.3;
+  const uint32_t sourceFps = views > 2 ? 30u : 60u;
+  const uint32_t slots = interpolationFps > sourceFps
+                             ? std::min<uint32_t>(interpolationFps / sourceFps - 1, gx::MaxInterpolatedFrames)
+                             : 0;
+  const double own = 4.0 + 2.6 * views;
+  const double mib = own * 1.25 + 2.6 * views * slots;
   constexpr uint64_t Granule = 8ull << 20;
   const auto bytes = static_cast<uint64_t>(mib * 1024.0 * 1024.0);
   uint64_t rounded = (bytes + Granule - 1) / Granule * Granule;
