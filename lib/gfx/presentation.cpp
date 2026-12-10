@@ -305,6 +305,56 @@ uint64_t now_nanos() noexcept {
       std::chrono::duration_cast<std::chrono::nanoseconds>(PresentClock::now().time_since_epoch()).count());
 }
 
+namespace {
+constexpr size_t GfxEventCount = 64;
+std::mutex g_gfxEventMutex;
+std::array<AuroraGfxEvent, GfxEventCount> g_gfxEvents{};
+uint64_t g_gfxEventTotal = 0;
+} // namespace
+
+void note_gfx_event(const std::string& text) noexcept {
+  std::lock_guard lock{g_gfxEventMutex};
+  AuroraGfxEvent& e = g_gfxEvents[g_gfxEventTotal++ % GfxEventCount];
+  e.atNanos = now_nanos();
+  const size_t n = std::min(text.size(), sizeof(e.text) - 1);
+  std::memcpy(e.text, text.data(), n);
+  e.text[n] = '\0';
+}
+
+void note_present_for_stats(bool interpolated) noexcept {
+  // Render worker only: counts in one-second windows, published at the end of each.
+  static uint64_t s_windowStart = 0;
+  static uint32_t s_presented = 0;
+  static uint32_t s_interpolated = 0;
+  const uint64_t now = now_nanos();
+  if (s_windowStart == 0) {
+    s_windowStart = now;
+  }
+  ++s_presented;
+  s_interpolated += interpolated ? 1 : 0;
+  if (now - s_windowStart >= 1'000'000'000ull) {
+    auto& stats = detail::resources().stats;
+    stats.presentedFrameCount = s_presented;
+    stats.interpolatedFrameCount = s_interpolated;
+    s_presented = 0;
+    s_interpolated = 0;
+    s_windowStart = now;
+  }
+}
+
+uint32_t copy_gfx_events(AuroraGfxEvent* events, uint32_t capacity) noexcept {
+  if (events == nullptr || capacity == 0) {
+    return 0;
+  }
+  std::lock_guard lock{g_gfxEventMutex};
+  const uint64_t kept = std::min<uint64_t>(g_gfxEventTotal, GfxEventCount);
+  const uint64_t n = std::min<uint64_t>(kept, capacity);
+  for (uint64_t i = 0; i < n; ++i) {
+    events[i] = g_gfxEvents[(g_gfxEventTotal - n + i) % GfxEventCount];
+  }
+  return static_cast<uint32_t>(n);
+}
+
 void wait_until(uint64_t deadlineNanos) noexcept {
   if (deadlineNanos == 0) {
     return;
@@ -422,6 +472,10 @@ bool aurora_get_skip_unready_pipelines() { return g_skipUnreadyPipelines.load(st
 uint32_t aurora_get_queued_pipeline_count() { return aurora_get_stats()->queuedPipelines; }
 
 void aurora_set_msaa(uint32_t samples) { aurora::webgpu::request_msaa_samples(samples); }
+
+uint32_t aurora_get_gfx_events(AuroraGfxEvent* events, uint32_t capacity) {
+  return aurora::gfx::presentation::copy_gfx_events(events, capacity);
+}
 
 uint32_t aurora_get_msaa() { return aurora::webgpu::current_msaa_samples(); }
 

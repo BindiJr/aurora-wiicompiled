@@ -3,6 +3,7 @@
 #include "../gx/frame_interpolation.hpp"
 #include "encoding.hpp"
 #include "frame.hpp"
+#include "presentation.hpp"
 
 #include "pipeline_cache.hpp"
 #include "readback/readback.hpp"
@@ -402,6 +403,9 @@ void grow_uniform_buffers() {
            presize ? "sized for the race" : "grown on demand", from >> 20, to >> 20, g_frameIndex, ms(end - start),
            ms(drained - start), ms(made - drained), ms(end - made), staging_buffer_size() >> 20,
            g_stagingBuffers.size());
+  presentation::note_gfx_event(fmt::format("uniform staging {} {} -> {} MiB: stall {:.1f} ms",
+                                           presize ? "sized for the race" : "grown on demand", from >> 20, to >> 20,
+                                           ms(end - start)));
 }
 } // namespace
 

@@ -4,6 +4,7 @@
 #include "encoding.hpp"
 #include "color_peek.hpp"
 #include "frame.hpp"
+#include "presentation.hpp"
 #include "lru_cache.hpp"
 #include "resource_cache.hpp"
 
@@ -1415,6 +1416,8 @@ bool uniform_fits(FramePacket& frame, size_t length, size_t alignment) {
                "the range grows before the next frame",
                uniforms.capacity() >> 20, current_frame());
     }
+    presentation::note_gfx_event(fmt::format("uniform range full ({} MiB): rest of frame {} drawn from its first block",
+                                             uniforms.capacity() >> 20, current_frame()));
   }
   frame.uniformOverflowBytes += AURORA_ALIGN(length, alignment);
   return false;

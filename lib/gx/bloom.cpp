@@ -18,10 +18,12 @@
 
 #include "gx.hpp"
 
+#include "../gfx/frame.hpp"
 #include "../gfx/recording.hpp"
 #include "../gfx/texture.hpp"
 #include "../webgpu/gpu.hpp"
 
+#include <aurora/gfx.h>
 #include <aurora/gfx.hpp>
 
 #include <fmt/format.h>
@@ -33,10 +35,13 @@
 #include <cstdlib>
 #include <cstdio>
 #include <deque>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace aurora::gx::bloom {
+// Glitch recorder (B36): one bloom pass 0 of this frame (defined at the end, after the light-map code).
+void record_bloom_cell(const gfx::ClipRect& rect, float threshold) noexcept;
 namespace {
 constexpr Module Log{"aurora::gx::bloom"};
 
@@ -99,6 +104,7 @@ struct MaskPayload {
 // FIFO thread: the racer mask's sampled view at the last pass-0 screen copy, and its rectangle there.
 std::deque<wgpu::TextureView> g_maskViews;
 std::array<float, 4> g_captureMaskRect{};
+gfx::ClipRect g_captureRect{}; // the same in render-target pixels (glitch recorder)
 WGPUTextureView current_mask_view() {
   if (!webgpu::racer_mask_enabled()) {
     return nullptr;
@@ -606,6 +612,7 @@ void after_copy(const gfx::TextureHandle& tex, GXTexFmt format) noexcept {
     g_pass.capture = tex;
     // Where this screen copy sits in the racer mask (same size as the frame buffer).
     const auto rect = map_logical_scissor(g_gxState.texCopySrc);
+    g_captureRect = rect;
     const auto& fb = webgpu::g_frameBuffer.size;
     if (fb.width > 0 && fb.height > 0) {
       g_captureMaskRect = {static_cast<float>(rect.x) / fb.width, static_cast<float>(rect.y) / fb.height,
@@ -613,6 +620,8 @@ void after_copy(const gfx::TextureHandle& tex, GXTexFmt format) noexcept {
     }
   } else if (g_pass.luminanceSeen && !g_pass.threshold) {
     g_pass.threshold = tex;
+    // The game's threshold draw is still the current state: K0 = threshold (glitch recorder, B36).
+    record_bloom_cell(g_captureRect, g_gxState.kcolors[0].x());
     on_threshold_copy();
   }
   g_pass.glow = tex;
@@ -850,7 +859,59 @@ void trace_draw(u32 prim, u32 vtxCount) noexcept {
 }
 } // namespace aurora::gx::lightmap
 
+// Glitch recorder (B36): the bloom passes of the frame being drawn and of the last finished one, one cell a
+// screen. FIFO thread writes, aurora_get_bloom_cells reads from any thread.
+namespace aurora::gx::bloom {
+namespace {
+constexpr size_t MaxBloomCells = 16;
+std::mutex g_cellMutex;
+std::array<AuroraBloomCell, MaxBloomCells> g_cellsNow{};
+std::array<AuroraBloomCell, MaxBloomCells> g_cellsLast{};
+uint32_t g_cellsNowCount = 0;
+uint32_t g_cellsLastCount = 0;
+uint32_t g_cellsFrame = UINT32_MAX;
+} // namespace
+
+void record_bloom_cell(const gfx::ClipRect& rect, float threshold) noexcept {
+  std::lock_guard lock{g_cellMutex};
+  const uint32_t frame = gfx::current_frame();
+  if (frame != g_cellsFrame) {
+    g_cellsLast = g_cellsNow;
+    g_cellsLastCount = g_cellsNowCount;
+    g_cellsNowCount = 0;
+    g_cellsFrame = frame;
+  }
+  if (g_cellsNowCount >= MaxBloomCells) {
+    return;
+  }
+  AuroraBloomCell& c = g_cellsNow[g_cellsNowCount++];
+  c = {};
+  c.x = rect.x;
+  c.y = rect.y;
+  c.width = rect.width;
+  c.height = rect.height;
+  c.threshold = threshold;
+  c.softThreshold = soft_threshold() ? 1 : 0;
+  c.modernBlur = modern_blur() ? 1 : 0;
+  c.racerMask = webgpu::racer_mask_enabled() ? 1 : 0;
+  c.lightmapMode = static_cast<uint8_t>(std::max(lightmap::mode(), 0));
+  c.crispLightmaps = pixel_light_maps() ? 1 : 0;
+}
+} // namespace aurora::gx::bloom
+
 extern "C" {
+uint32_t aurora_get_bloom_cells(AuroraBloomCell* cells, uint32_t capacity) {
+  using namespace aurora::gx::bloom;
+  if (cells == nullptr) {
+    return 0;
+  }
+  std::lock_guard lock{g_cellMutex};
+  const uint32_t n = std::min(g_cellsLastCount, capacity);
+  for (uint32_t i = 0; i < n; ++i) {
+    cells[i] = g_cellsLast[i];
+  }
+  return n;
+}
 void aurora_set_lightmap_mode(int mode) {
   aurora::gx::lightmap::sMode.store(mode, std::memory_order_relaxed);
 }
