@@ -524,7 +524,7 @@ void on_threshold_copy() {
   if (!soft) {
     // Racer mask alone: the game's threshold result times (1 - mask), through a scratch copy.
     if (g_maskTask == gfx::InvalidEncoderTask) {
-      g_maskTask = gfx::register_encoder_task_type({.label = "Bloom racer mask", .callback = &encode_mask});
+      g_maskTask = gfx::register_encoder_task_type({.label = "Bloom racer mask", .callback = &encode_mask, .replayInInterpolatedFrames = true});
       if (g_maskTask == gfx::InvalidEncoderTask) {
         return;
       }
