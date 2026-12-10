@@ -16,6 +16,7 @@
 #include "gx/texture.hpp"
 #include "webgpu/gpu.hpp"
 
+#include <aurora/gfx.h>
 #include <dolphin/gx.h>
 
 #include "internal.hpp"
@@ -258,7 +259,14 @@ protected:
     if (adapter.GetInfo(&info) != wgpu::Status::Success || info.backendType == wgpu::BackendType::Null) {
       return;
     }
+    // Static GX_TF_I8 textures use R8 storage with an RRRR view swizzle when the device has it.
+    std::vector<wgpu::FeatureName> requiredFeatures;
+    if (adapter.HasFeature(wgpu::FeatureName::TextureComponentSwizzle)) {
+      requiredFeatures.push_back(wgpu::FeatureName::TextureComponentSwizzle);
+    }
     wgpu::DeviceDescriptor deviceDescriptor{};
+    deviceDescriptor.requiredFeatureCount = requiredFeatures.size();
+    deviceDescriptor.requiredFeatures = requiredFeatures.data();
     deviceDescriptor.SetUncapturedErrorCallback(
         [](const wgpu::Device&, wgpu::ErrorType type, wgpu::StringView message) {
           ADD_FAILURE() << "WebGPU error " << static_cast<int>(type) << ": " << std::string_view{message};
@@ -276,6 +284,7 @@ protected:
     }
     webgpu::g_queue = webgpu::g_device.GetQueue();
     webgpu::g_hasCoreFeatures = true;
+    webgpu::g_textureComponentSwizzleSupported = !requiredFeatures.empty();
     webgpu::g_graphicsConfig.surfaceConfiguration.format = ColorFormat;
     webgpu::g_graphicsConfig.depthFormat = DepthFormat;
     webgpu::g_graphicsConfig.msaaSamples = 1;
@@ -303,6 +312,7 @@ protected:
     }
     webgpu::g_frameBuffer = {};
     webgpu::g_depthBuffer = {};
+    webgpu::g_textureComponentSwizzleSupported = false;
     webgpu::g_queue = {};
     webgpu::g_device = {};
     webgpu::g_instance = {};
@@ -671,6 +681,219 @@ struct Out { @builtin(frag_depth) depth: f32 };
       }
     }
   }
+  AuroraReadbackDestroyStream(stream);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Static textures drawn through the GX pipeline
+// ---------------------------------------------------------------------------------------------------------------
+
+enum class TevSource { Color, Alpha };
+
+// Screen-space quads with one texture coordinate; TEV passes the texture color (or its alpha in RGB) through.
+void setup_textured_quads(TevSource source) {
+  GXSetPixelFmt(GX_PF_RGB8_Z24, GX_ZC_LINEAR);
+  GXPokeAlphaRead(GX_READ_FF);
+  GXSetViewport(0.f, 0.f, EfbWidth, EfbHeight, 0.f, 1.f);
+  GXSetScissor(0, 0, EfbWidth, EfbHeight);
+  f32 projection[4][4]{};
+  projection[0][0] = 2.f / EfbWidth;
+  projection[0][3] = -1.f;
+  projection[1][1] = -2.f / EfbHeight;
+  projection[1][3] = 1.f;
+  projection[2][2] = -1.f;
+  projection[2][3] = -1.f;
+  projection[3][3] = 1.f;
+  GXSetProjection(projection, GX_ORTHOGRAPHIC);
+  f32 identity[3][4]{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}};
+  GXLoadPosMtxImm(identity, GX_PNMTX0);
+  GXSetCurrentMtx(GX_PNMTX0);
+  GXClearVtxDesc();
+  GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+  GXSetVtxDesc(GX_VA_TEX0, GX_DIRECT);
+  GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+  GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_TEX_ST, GX_F32, 0);
+  GXSetNumChans(0);
+  GXSetNumTexGens(1);
+  GXSetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
+  GXSetNumTevStages(1);
+  GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR_NULL);
+  const auto color = source == TevSource::Color ? GX_CC_TEXC : GX_CC_TEXA;
+  GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, color);
+  GXSetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+  GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA);
+  GXSetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+  GXSetAlphaCompare(GX_ALWAYS, 0, GX_AOP_AND, GX_ALWAYS, 0);
+  GXSetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+  GXSetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
+  GXSetCullMode(GX_CULL_NONE);
+  GXSetColorUpdate(GX_TRUE);
+  GXSetAlphaUpdate(GX_TRUE);
+}
+
+void draw_quad(float x, float y, float size) {
+  GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+  GXPosition3f32(x, y, -0.5f);
+  GXTexCoord2f32(0.f, 0.f);
+  GXPosition3f32(x + size, y, -0.5f);
+  GXTexCoord2f32(1.f, 0.f);
+  GXPosition3f32(x + size, y + size, -0.5f);
+  GXTexCoord2f32(1.f, 1.f);
+  GXPosition3f32(x, y + size, -0.5f);
+  GXTexCoord2f32(0.f, 1.f);
+  GXEnd();
+}
+
+// An 8x8 GX_TF_I8 texture (optionally with a second 4x4 level) at `data`, nearest-filtered.
+void load_i8_texture(const u8* data, bool mipmapped) {
+  GXTexObj obj;
+  GXInitTexObj(&obj, data, 8, 8, GX_TF_I8, GX_CLAMP, GX_CLAMP, mipmapped ? GX_TRUE : GX_FALSE);
+  GXInitTexObjLOD(&obj, mipmapped ? GX_NEAR_MIP_NEAR : GX_NEAR, GX_NEAR, 0.f, mipmapped ? 1.f : 0.f, 0.f, GX_FALSE,
+                  GX_FALSE, GX_ANISO_1);
+  GXLoadTexObj(&obj, GX_TEXMAP0);
+}
+
+// Storage of the texture bound to GX_TEXMAP0 once everything published so far has been processed.
+const gfx::TextureRef& bound_texture() {
+  gx::fifo::drain();
+  return *gx::g_gxState.textures[GX_TEXMAP0].ref;
+}
+
+uint32_t rgb_at(AuroraReadbackStream stream, uint32_t key) {
+  uint32_t argb = 0;
+  AuroraReadbackDest result{key, &argb, sizeof(argb)};
+  EXPECT_TRUE(AuroraReadbackGet(stream, &result, 1));
+  EXPECT_TRUE(result.found) << "key " << key;
+  return argb & 0x00FFFFFFu;
+}
+
+constexpr uint32_t gray(uint8_t value) { return (uint32_t{value} << 16) | (uint32_t{value} << 8) | value; }
+
+TEST_F(ReadbackGpuTest, I8StaticTextureSamplesIntensityInEveryChannel) {
+  aurora_set_skip_unready_pipelines(false);
+  constexpr std::array<uint8_t, 8> Intensities{0x00, 0x01, 0x37, 0x7F, 0x80, 0xC9, 0xFE, 0xFF};
+  // Unmipped (R8 + RRRR when supported) and mipped (always RGBA8) copies of the same intensity.
+  alignas(32) static std::array<std::array<u8, 64>, Intensities.size()> unmipped;
+  alignas(32) static std::array<std::array<u8, 96>, Intensities.size()> mipped;
+  for (size_t i = 0; i < Intensities.size(); ++i) {
+    unmipped[i].fill(Intensities[i]);
+    mipped[i].fill(Intensities[i]);
+  }
+  const auto expectedUnmipped = webgpu::g_textureComponentSwizzleSupported ? wgpu::TextureFormat::R8Unorm
+                                                                           : wgpu::TextureFormat::RGBA8Unorm;
+  for (const auto source : {TevSource::Color, TevSource::Alpha}) {
+    const auto stream = AuroraReadbackCreateStream();
+    std::vector<AuroraReadbackPeekRequest> peeks;
+    run_frame([&] {
+      setup_textured_quads(source);
+      GXInvalidateTexAll();
+      for (uint32_t i = 0; i < Intensities.size(); ++i) {
+        const float x = 16.f + static_cast<float>(i) * 40.f;
+        load_i8_texture(unmipped[i].data(), false);
+        draw_quad(x, 16.f, 32.f);
+        const auto& unmippedRef = bound_texture();
+        EXPECT_EQ(unmippedRef.format, expectedUnmipped);
+        EXPECT_EQ(unmippedRef.mipCount, 1u);
+        load_i8_texture(mipped[i].data(), true);
+        draw_quad(x, 64.f, 32.f);
+        const auto& mippedRef = bound_texture();
+        EXPECT_EQ(mippedRef.format, wgpu::TextureFormat::RGBA8Unorm);
+        EXPECT_EQ(mippedRef.mipCount, 2u);
+        peeks.push_back({i * 2, AURORA_READBACK_PEEK_ARGB, static_cast<u16>(x + 16.f), 32});
+        peeks.push_back({i * 2 + 1, AURORA_READBACK_PEEK_ARGB, static_cast<u16>(x + 16.f), 80});
+      }
+      EXPECT_TRUE(AuroraReadbackCapturePeeks(stream, peeks.data(), static_cast<u32>(peeks.size())));
+    });
+    ASSERT_TRUE(wait_published(stream));
+    for (uint32_t i = 0; i < Intensities.size(); ++i) {
+      EXPECT_EQ(rgb_at(stream, i * 2), gray(Intensities[i]))
+          << (source == TevSource::Color ? "RGB" : "alpha") << " of unmipped I8 intensity " << int{Intensities[i]};
+      EXPECT_EQ(rgb_at(stream, i * 2 + 1), gray(Intensities[i]))
+          << (source == TevSource::Color ? "RGB" : "alpha") << " of mipped I8 intensity " << int{Intensities[i]};
+    }
+    AuroraReadbackDestroyStream(stream);
+  }
+}
+
+constexpr uint8_t frame_intensity(uint32_t frame) { return static_cast<uint8_t>(0x10 + frame * 0x17); }
+
+TEST_F(ReadbackGpuTest, StreamingI8TextureShowsEachFramesContent) {
+  aurora_set_skip_unready_pipelines(false);
+  alignas(32) static std::array<u8, 64> source;
+  constexpr uint32_t Frames = 10;
+  std::array<AuroraReadbackStream, Frames> streams{};
+  std::array<const gfx::TextureRef*, Frames> handles{};
+  uint64_t streamingUpdates = 0;
+  for (uint32_t frame = 0; frame < Frames; ++frame) {
+    streams[frame] = AuroraReadbackCreateStream();
+    run_frame([&] {
+      setup_textured_quads(TevSource::Color);
+      // Decoder output for this frame at the same guest address, then GXInvalidateTexAll.
+      source.fill(frame_intensity(frame));
+      GXInvalidateTexAll();
+      load_i8_texture(source.data(), false);
+      draw_quad(400.f, 200.f, 32.f);
+      const AuroraReadbackPeekRequest peek{0, AURORA_READBACK_PEEK_ARGB, 416, 216};
+      EXPECT_TRUE(AuroraReadbackCapturePeeks(streams[frame], &peek, 1));
+      handles[frame] = &bound_texture();
+      streamingUpdates += gx::texture_stats().streamingUpdates;
+    });
+  }
+  // Two changes promote the source on frame 2; every later frame rewrites that same texture in place.
+  EXPECT_EQ(streamingUpdates, Frames - 3);
+  for (uint32_t frame = 3; frame < Frames; ++frame) {
+    EXPECT_EQ(handles[frame], handles[2]) << "frame " << frame;
+  }
+  for (uint32_t frame = 0; frame < Frames; ++frame) {
+    ASSERT_TRUE(wait_published(streams[frame]));
+    EXPECT_EQ(rgb_at(streams[frame], 0), gray(frame_intensity(frame))) << "frame " << frame;
+    AuroraReadbackDestroyStream(streams[frame]);
+  }
+}
+
+TEST_F(ReadbackGpuTest, StreamingI8TextureRewrittenAfterDrawInSamePassKeepsEarlierDraw) {
+  aurora_set_skip_unready_pipelines(false);
+  alignas(32) static std::array<u8, 64> source;
+  constexpr uint8_t Before = 0x2A;
+  constexpr uint8_t After = 0xD5;
+  // Promote the source (sighting + two changes), then rewrite it in place once.
+  for (uint32_t frame = 0; frame < 4; ++frame) {
+    run_frame([&] {
+      setup_textured_quads(TevSource::Color);
+      source.fill(frame_intensity(frame));
+      GXInvalidateTexAll();
+      load_i8_texture(source.data(), false);
+      draw_quad(400.f, 300.f, 32.f);
+    });
+  }
+  const auto stream = AuroraReadbackCreateStream();
+  uint64_t streamingUpdates = 0;
+  uint64_t misses = 0;
+  run_frame([&] {
+    setup_textured_quads(TevSource::Color);
+    source.fill(Before);
+    GXInvalidateTexAll();
+    load_i8_texture(source.data(), false);
+    draw_quad(400.f, 360.f, 32.f);
+    // GXDrawDone lets the guest reuse the buffer, but the first draw is still unsubmitted GPU work.
+    GXDrawDone();
+    source.fill(After);
+    GXInvalidateTexAll();
+    load_i8_texture(source.data(), false);
+    draw_quad(450.f, 360.f, 32.f);
+    const AuroraReadbackPeekRequest peeks[] = {{0, AURORA_READBACK_PEEK_ARGB, 416, 376},
+                                               {1, AURORA_READBACK_PEEK_ARGB, 466, 376}};
+    EXPECT_TRUE(AuroraReadbackCapturePeeks(stream, peeks, 2));
+    bound_texture();
+    streamingUpdates = gx::texture_stats().streamingUpdates;
+    misses = gx::texture_stats().misses;
+  });
+  // The first draw's content went in place; the second could not, so it got a fresh texture.
+  EXPECT_EQ(streamingUpdates, 1u);
+  EXPECT_EQ(misses, 1u);
+  ASSERT_TRUE(wait_published(stream));
+  EXPECT_EQ(rgb_at(stream, 0), gray(Before));
+  EXPECT_EQ(rgb_at(stream, 1), gray(After));
   AuroraReadbackDestroyStream(stream);
 }
 

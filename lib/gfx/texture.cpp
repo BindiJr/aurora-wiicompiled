@@ -37,19 +37,20 @@ wgpu::Extent3D physical_size(wgpu::Extent3D size, TextureFormatInfo info) {
   return {.width = width, .height = height, .depthOrArrayLayers = size.depthOrArrayLayers};
 }
 
-bool setup_swizzle(wgpu::TextureComponentSwizzleDescriptor& swizzle, u32 format) noexcept {
+// R8 storage (GX_TF_R8_PC, unmipped GX_TF_I8) is sampled as RRRR, RG8 storage (GX_TF_RG8_PC) as RRRG.
+bool setup_swizzle(wgpu::TextureComponentSwizzleDescriptor& swizzle, wgpu::TextureFormat format) noexcept {
   if (!webgpu::g_textureComponentSwizzleSupported) {
     return false;
   }
 
   switch (format) {
-  case GX_TF_R8_PC:
+  case wgpu::TextureFormat::R8Unorm:
     swizzle.swizzle.r = wgpu::ComponentSwizzle::R;
     swizzle.swizzle.g = wgpu::ComponentSwizzle::R;
     swizzle.swizzle.b = wgpu::ComponentSwizzle::R;
     swizzle.swizzle.a = wgpu::ComponentSwizzle::R;
     return true;
-  case GX_TF_RG8_PC:
+  case wgpu::TextureFormat::RG8Unorm:
     swizzle.swizzle.r = wgpu::ComponentSwizzle::R;
     swizzle.swizzle.g = wgpu::ComponentSwizzle::R;
     swizzle.swizzle.b = wgpu::ComponentSwizzle::R;
@@ -118,7 +119,7 @@ TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mi
       CHECK(ref.mipCount == 1, "new_static_texture_2d[{}]: expected tlut mipCount 1, got {}", label, ref.mipCount);
       converted = convert_tlut(ref.gxFormat, ref.size.width, data);
     } else {
-      converted = convert_texture(ref.gxFormat, ref.size.width, ref.size.height, ref.mipCount, data);
+      converted = convert_texture(ref.gxFormat, ref.format, ref.size.width, ref.size.height, ref.mipCount, data);
     }
     if (!converted.data.empty()) {
       data = converted.data;
@@ -165,7 +166,7 @@ TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mi
 TextureHandle new_dynamic_texture_2d(uint32_t width, uint32_t height, uint32_t mips, u32 gxFormat,
                                      const char* label) noexcept {
   ZoneScopedS(3);
-  const auto wgpuFormat = to_wgpu(gxFormat);
+  const auto wgpuFormat = static_texture_format(gxFormat, mips);
   const wgpu::Extent3D size{
       .width = width,
       .height = height,
@@ -189,7 +190,7 @@ TextureHandle new_dynamic_texture_2d(uint32_t width, uint32_t height, uint32_t m
       .mipLevelCount = mips,
   };
   wgpu::TextureComponentSwizzleDescriptor swizzle;
-  if (setup_swizzle(swizzle, gxFormat)) {
+  if (setup_swizzle(swizzle, wgpuFormat)) {
     textureViewDescriptor.nextInChain = &swizzle;
   }
   auto textureView = texture.CreateView(&textureViewDescriptor);
@@ -270,7 +271,7 @@ void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept {
 
   ConvertedTexture converted;
   if (ref.gxFormat != InvalidTextureFormat) {
-    converted = convert_texture(ref.gxFormat, ref.size.width, ref.size.height, ref.mipCount, data);
+    converted = convert_texture(ref.gxFormat, ref.format, ref.size.width, ref.size.height, ref.mipCount, data);
     ref.hasArbitraryMips = converted.hasArbitraryMips;
     if (!converted.data.empty()) {
       data = converted.data;

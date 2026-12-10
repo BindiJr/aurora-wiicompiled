@@ -191,6 +191,27 @@ if (AURORA_ENABLE_GX)
   aurora_copy_runtime_dlls(gx_texture_cache_tests)
   gtest_discover_tests(gx_texture_cache_tests)
 
+  add_executable(gfx_texture_convert_tests
+    gfx_texture_convert_test.cpp
+    ../lib/gfx/texture_convert.cpp
+  )
+  target_include_directories(gfx_texture_convert_tests PRIVATE
+    ../include
+    ../lib
+  )
+  target_compile_definitions(gfx_texture_convert_tests PRIVATE AURORA TARGET_PC=1)
+  target_link_libraries(gfx_texture_convert_tests PRIVATE
+    gtest
+    gtest_main
+    fmt::fmt
+    xxHash::xxhash
+    dawn::webgpu_dawn
+    Tracy::TracyClient
+    ${AURORA_SDL3_TARGET}
+  )
+  aurora_copy_runtime_dlls(gfx_texture_convert_tests)
+  gtest_discover_tests(gfx_texture_convert_tests)
+
   add_executable(lru_cache_tests lru_cache_test.cpp)
   target_include_directories(lru_cache_tests PRIVATE ../lib)
   target_link_libraries(lru_cache_tests PRIVATE gtest gtest_main absl::flat_hash_map)
