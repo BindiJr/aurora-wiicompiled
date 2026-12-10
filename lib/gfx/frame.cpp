@@ -462,12 +462,17 @@ uint64_t expected_uniform_bytes(uint32_t views, uint32_t interpolationFps) noexc
   return std::clamp(rounded, UniformBufferSize, MaxUniformBufferSize);
 }
 
-void presize_uniform_range() noexcept {
+void presize_uniform_range(bool allowShrink) noexcept {
   const uint32_t views = g_expectedViews.load(std::memory_order_acquire);
   const uint32_t fps = gx::configured_frame_interpolation_fps();
-  const uint64_t target = expected_uniform_bytes(views, fps);
-  // Up or down: a race with fewer screens, or interpolation turned down, gives the memory back. The resize
-  // happens before the next frame begins, so for a race it falls inside the race's loading.
+  uint64_t target = expected_uniform_bytes(views, fps);
+  // Down only when a race loads (set_expected_views): a race with fewer screens, or interpolation turned down,
+  // gives the memory back inside the loading. A rate change during a race (Auto switching between 60 and
+  // 30 interpolated, or the F10 setting) only ever grows the range: each resize drains the GPU and remakes
+  // the buffers, a 60-390 ms stall, and Auto switched back and forth (B34 / B36).
+  if (!allowShrink) {
+    target = std::max(target, g_uniformBufferSize.load(std::memory_order_acquire));
+  }
   g_uniformResizeIsPresize.store(target != g_uniformBufferSize.load(std::memory_order_acquire),
                                  std::memory_order_release);
   g_uniformGrowTarget.store(target, std::memory_order_release);
@@ -480,7 +485,7 @@ void presize_uniform_range() noexcept {
 
 void set_expected_views(uint32_t views) noexcept {
   g_expectedViews.store(std::max<uint32_t>(views, 1), std::memory_order_release);
-  presize_uniform_range();
+  presize_uniform_range(true);
 }
 
 void note_frame_interpolated() noexcept {

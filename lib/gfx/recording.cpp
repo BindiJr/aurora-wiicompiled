@@ -1370,7 +1370,11 @@ void finish() {
   AURORA_ASSERT(!g_recorder.inOffscreen, "finish called while offscreen rendering is active");
   if (g_recorder.currentRenderPass != UINT32_MAX) {
     auto& frame = current_frame_packet();
-    frame.uniforms.append_zeroes(gx::MaxUniformSize);
+    // uniform_fits keeps this much free; the clamp is a backstop so a full mapped range never aborts here (B34).
+    const size_t pad = frame.uniforms.owned()
+                           ? gx::MaxUniformSize
+                           : std::min<size_t>(gx::MaxUniformSize, frame.uniforms.capacity() - frame.uniforms.size());
+    frame.uniforms.append_zeroes(pad);
     frame.renderPasses[g_recorder.currentRenderPass].captureDepthSnapshot = true;
     enqueue_pass(frame, g_recorder.currentRenderPass);
     g_recorder.currentRenderPass = UINT32_MAX;
@@ -1398,7 +1402,10 @@ Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
 // ByteBuffer aborts on overflow: 12 screens on GBA Bowser Castle 3 needed just over 24 MiB in one frame).
 bool uniform_fits(FramePacket& frame, size_t length, size_t alignment) {
   const auto& uniforms = frame.uniforms;
-  if (uniforms.owned() || AURORA_ALIGN(uniforms.size(), alignment) + length <= uniforms.capacity()) {
+  // finish() pads the frame with gx::MaxUniformSize bytes (a draw's binding reads that much from its offset), so
+  // that much stays free.
+  if (uniforms.owned() ||
+      AURORA_ALIGN(uniforms.size(), alignment) + length + gx::MaxUniformSize <= uniforms.capacity()) {
     return true;
   }
   if (frame.uniformOverflowBytes == 0) {

@@ -30,7 +30,7 @@ void request_uniform_growth(uint64_t bytes) noexcept;
 void set_expected_views(uint32_t views) noexcept;
 // Sizes the uniform range for the expected screens and the configured interpolation rate (also called when
 // that rate changes).
-void presize_uniform_range() noexcept;
+void presize_uniform_range(bool allowShrink = false) noexcept;
 // A frame staged interpolation copies (starts the race frame-time watch, if armed).
 void note_frame_interpolated() noexcept;
 
