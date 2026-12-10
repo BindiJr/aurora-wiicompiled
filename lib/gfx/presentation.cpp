@@ -53,6 +53,7 @@ std::optional<PresentClock::time_point> g_lastPresent;
 uint64_t g_totalPresentCount = 0;
 std::atomic_uint64_t g_skippedSlotCount = 0;
 std::atomic_uint64_t g_skippedAdmitCount = 0;
+std::atomic_uint64_t g_skippedLateCount = 0;
 std::atomic_bool g_vblankPacedPresents = false;
 // Render worker only.
 uint64_t g_lastShownVblank = 0;
@@ -123,9 +124,7 @@ void record_present(bool duplicated, bool interpolated, uint64_t waitNanos, uint
 
 void record_skipped_slot(bool admitRefused) noexcept {
   g_skippedSlotCount.fetch_add(1, std::memory_order_relaxed);
-  if (admitRefused) {
-    g_skippedAdmitCount.fetch_add(1, std::memory_order_relaxed);
-  }
+  (admitRefused ? g_skippedAdmitCount : g_skippedLateCount).fetch_add(1, std::memory_order_relaxed);
 }
 
 uint32_t copy_present_history(AuroraPresentSample* samples, uint32_t capacity) noexcept {
@@ -513,6 +512,10 @@ uint64_t aurora_get_skipped_interpolation_slots() {
 
 uint64_t aurora_get_admit_refused_interpolation_slots() {
   return aurora::gfx::presentation::g_skippedAdmitCount.load(std::memory_order_relaxed);
+}
+
+uint64_t aurora_get_late_interpolation_slots() {
+  return aurora::gfx::presentation::g_skippedLateCount.load(std::memory_order_relaxed);
 }
 
 void aurora_set_vblank_paced_presents(bool enabled) {
