@@ -1429,6 +1429,34 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
       vtxXfrAttrs += fmt::format("\n    var tc{0}_tmp = vec3f(tc{0}.xy, 1.0f);", i);
     }
 
+    // Night readability (doc 57, ShaderConfig::pixelNrmTexgen): a normalized normal-based texgen (EGG light
+    // maps) runs its normalize, post matrix and divide per pixel on the interpolated transformed normal,
+    // so the lookup follows the surface at full resolution instead of the model's vertices.
+    if (config.pixelNrmTexgen && config.lineMode == 0 && tcg.src == GX_TG_NRM && tcg.normalize &&
+        (tcg.type == GX_TG_MTX3x4 || tcg.type == GX_TG_MTX2x4)) {
+      // The 2x4 matrix has no third row; the per-vertex path normalizes (x, y, 1), so this does too.
+      vtxOutAttrs.replace(vtxOutAttrs.rfind("\n    @location("), std::string::npos,
+                          fmt::format("\n    @location({}) tex{}_nrm: vec3f,", vtxOutIdx - 1, i));
+      vtxXfrAttrs += fmt::format("\n    out.tex{0}_nrm = tc{0}_tmp.xyz;", i);
+      fragmentFnPre += fmt::format("\n    let tc{0}_n = normalize(in.tex{0}_nrm);", i);
+      if (tcg.postMtx == GX_PTIDENTITY) {
+        fragmentFnPre += fmt::format("\n    let tc{0}_p = tc{0}_n;", i);
+      } else {
+        fragmentFnPre += fmt::format("\n    let tc{0}_p = vec4f(tc{0}_n, 1.0) * ubuf.postmtx[{1}];", i,
+                                     (tcg.postMtx - GX_PTTEXMTX0) / 3);
+      }
+      if (tcg.type == GX_TG_MTX3x4) {
+        fragmentFnPre += fmt::format("\n    var tex{0}_uv = tc{0}_p.xy;"
+                                     "\n    if (tc{0}_p.z != 0.0) {{"
+                                     "\n      tex{0}_uv = tc{0}_p.xy / tc{0}_p.z;"
+                                     "\n    }}",
+                                     i);
+      } else {
+        fragmentFnPre += fmt::format("\n    var tex{0}_uv = tc{0}_p.xy;", i);
+      }
+      continue;
+    }
+
     if (tcg.normalize) {
       vtxXfrAttrs += fmt::format("\n    tc{0}_tmp = normalize(tc{0}_tmp);", i);
     }

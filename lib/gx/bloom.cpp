@@ -196,6 +196,14 @@ fn fs_lm(in: VertexOutput) -> @location(0) vec4f {
     } else if (mode < 3.5) {
         // the facing value (centre of the map) everywhere: no rim at all
         c = textureSample(src, samp, vec2f(0.5)).rgb;
+    } else if (mode > 4.5) {
+        // soft: the light map's highlights rolled off in linear light (shoulder from knee k to limit L),
+        // so the lift that keeps racers readable stays and the hot, saturated top end goes
+        let k = 0.25;
+        let L = 0.5;
+        let x = to_linear(c);
+        let y = select(x, vec3f(k) + (L - k) * (vec3f(1.0) - exp(-(x - vec3f(k)) / (L - k))), x > vec3f(k));
+        c = to_gamma(y);
     } else {
         // the facing value, scaled, plus a narrow fresnel rim in the map's own edge colour
         let centre = to_linear(textureSample(src, samp, vec2f(0.5)).rgb);
@@ -531,7 +539,10 @@ void trace_copy(const void* dest, bool clear) noexcept {
 // materials then sample it with a normal-based texgen. The runtime marks those copies (bloom phase
 // lightmap::PhaseCopy) and, when a mode is on, the copy is redrawn right after it is made:
 //   1 flat grey (diagnostic), 2 scaled by gain (diagnostic), 3 the facing value everywhere (no rim),
-//   4 the facing value x gain plus a narrow fresnel rim.
+//   4 the facing value x gain plus a narrow fresnel rim, 5 soft (highlights rolled off in linear light).
+// Moonview (Dec 10, 2026): two 32x32 RGBA8 light maps per screen; drivers sample them with a normalized
+// GX_TG_NRM texgen (texmtx 30/33/36, post 64/67/70), on top of a lit channel with a warm ambient.
+// The per-pixel lookup of those texgens is ShaderConfig::pixelNrmTexgen (shader.cpp).
 // AURORA_LIGHTMAP_TRACE=N logs the first N light-map copies and the first N draws that sample one.
 namespace aurora::gx::lightmap {
 namespace {
@@ -691,6 +702,7 @@ extern "C" {
 void aurora_set_lightmap_mode(int mode) {
   aurora::gx::lightmap::sMode.store(mode, std::memory_order_relaxed);
 }
+void aurora_set_lightmap_pixel(bool enabled) { aurora::gx::set_pixel_light_maps(enabled); }
 void aurora_set_bloom_soft_threshold(bool enabled) {
   aurora::gx::bloom::sSoftThreshold.store(enabled, std::memory_order_relaxed);
 }

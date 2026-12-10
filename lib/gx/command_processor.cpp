@@ -843,6 +843,9 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     if (per_pixel_lighting()) {
       targetLayoutKey ^= 0x9e3779b97f4a7c15ull;
     }
+    if (pixel_light_maps()) {
+      targetLayoutKey ^= 0x6a09e667f3bcc909ull;
+    }
   }
   rprof::Scope profilePipeline{rprof::Pipeline};
   const bool pipelineValid = cache.hasPipeline && (state.dirty & DirtyPipeline) == 0 && cache.fmt == fmt &&
