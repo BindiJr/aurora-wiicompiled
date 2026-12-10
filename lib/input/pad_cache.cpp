@@ -81,6 +81,57 @@ constexpr Uint32 kUnusedEventTypes[] = {
 };
 std::array<bool, std::size(kUnusedEventTypes)> g_unusedWereEnabled{};
 
+// Connection health (aurora_pad_health_enable): per gamepad, its reports' timing since the last take.
+struct Health {
+  SDL_JoystickID id = 0;
+  Uint64 lastNs = 0;
+  Uint64 reports = 0;
+  Uint64 sumNs = 0;
+  Uint64 maxNs = 0;
+  Uint32 spikes = 0;
+  Uint32 gaps = 0;
+};
+std::atomic_bool g_healthOn{false};
+std::mutex g_healthMutex;
+std::vector<Health> g_health;
+std::atomic<Uint64> g_loopMaxNs{0};
+
+void note_report(SDL_JoystickID id, Uint64 ns) {
+  std::lock_guard lock(g_healthMutex);
+  Health* h = nullptr;
+  for (Health& e : g_health) {
+    if (e.id == id) {
+      h = &e;
+      break;
+    }
+  }
+  if (h == nullptr) {
+    g_health.push_back({});
+    h = &g_health.back();
+    h->id = id;
+  }
+  if (h->lastNs != 0 && ns > h->lastNs) {
+    const Uint64 dt = ns - h->lastNs;
+    ++h->reports;
+    h->sumNs += dt;
+    h->maxNs = std::max(h->maxNs, dt);
+    h->spikes += dt > 25'000'000 ? 1 : 0;
+    h->gaps += dt > 250'000'000 ? 1 : 0;
+  }
+  h->lastNs = ns;
+}
+
+// Wireless-friendly rumble (aurora_pad_set_wireless_friendly): what each pad was last sent, by id.
+struct SentRumble {
+  SDL_JoystickID id = 0;
+  Uint16 low = 0;
+  Uint16 high = 0;
+  Uint64 sentNs = 0;
+  Uint64 endNs = 0;
+};
+std::atomic_bool g_wirelessFriendly{false};
+std::vector<SentRumble> g_sentRumble; // input thread only
+
 std::atomic_bool g_active{false};
 std::atomic_bool g_stop{false};
 std::thread g_thread;
@@ -410,6 +461,12 @@ void copy_string(char* dst, size_t size, const char* src) {
 }
 
 bool SDLCALL watch_devices(void*, SDL_Event* event) {
+  if (event->type == SDL_EVENT_GAMEPAD_UPDATE_COMPLETE) {
+    if (g_healthOn.load(std::memory_order_relaxed)) {
+      note_report(event->gdevice.which, event->common.timestamp);
+    }
+    return true;
+  }
   if (event->type == SDL_EVENT_GAMEPAD_ADDED || event->type == SDL_EVENT_GAMEPAD_REMOVED) {
     std::lock_guard lock(g_workMutex);
     (event->type == SDL_EVENT_GAMEPAD_ADDED ? g_added : g_removed).push_back(event->gdevice.which);
@@ -603,9 +660,50 @@ void send_rumble() {
     std::lock_guard lock(g_workMutex);
     rumble.swap(g_rumble);
   }
+  const bool friendly = g_wirelessFriendly.load(std::memory_order_relaxed);
+  const Uint64 now = SDL_GetTicksNS();
+  std::vector<Rumble> later;
   for (const Rumble& r : rumble) {
+    if (friendly) {
+      SentRumble* sent = nullptr;
+      for (SentRumble& e : g_sentRumble) {
+        if (e.id == r.id) {
+          sent = &e;
+          break;
+        }
+      }
+      const bool stop = r.low == 0 && r.high == 0;
+      if (sent != nullptr && !stop) {
+        const Uint64 half = Uint64{r.duration} * 500'000;
+        if (sent->low == r.low && sent->high == r.high && sent->endNs > now + half) {
+          continue; // the same rumble is still running for more than half of the new one's time
+        }
+        if (now - sent->sentNs < 50'000'000) {
+          later.push_back(r); // too soon after the last write: send the newest later
+          continue;
+        }
+      }
+      if (sent == nullptr) {
+        g_sentRumble.push_back({});
+        sent = &g_sentRumble.back();
+        sent->id = r.id;
+      }
+      *sent = {r.id, r.low, r.high, now, now + Uint64{r.duration} * 1'000'000};
+    }
     if (SDL_Gamepad* pad = SDL_GetGamepadFromID(r.id)) {
       SDL_RumbleGamepad(pad, r.low, r.high, r.duration);
+    }
+  }
+  if (!later.empty()) {
+    std::lock_guard lock(g_workMutex);
+    for (const Rumble& r : later) {
+      bool newer = false;
+      for (const Rumble& q : g_rumble) {
+        newer |= q.id == r.id;
+      }
+      if (!newer) {
+        g_rumble.push_back(r);
+      }
     }
   }
 }
@@ -661,13 +759,23 @@ void run() {
   ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
   while (!g_stop.load(std::memory_order_acquire)) {
+    const Uint64 passStart = SDL_GetTicksNS();
     SDL_UpdateJoysticks();
+    if (g_healthOn.load(std::memory_order_relaxed)) {
+      SDL_FlushEvent(SDL_EVENT_GAMEPAD_UPDATE_COMPLETE); // counted by the watch; nothing reads them
+    }
     open_and_close();
     take_snapshot();
     release_opening();
     send_rumble();
     send_leds();
     trim_event_backlog();
+    if (g_healthOn.load(std::memory_order_relaxed)) {
+      const Uint64 pass = SDL_GetTicksNS() - passStart;
+      Uint64 prev = g_loopMaxNs.load(std::memory_order_relaxed);
+      while (pass > prev && !g_loopMaxNs.compare_exchange_weak(prev, pass)) {
+      }
+    }
     SDL_DelayNS(1'000'000);
   }
   for (const auto& [id, pad] : g_ownRefs) {
@@ -732,7 +840,8 @@ void aurora_pad_cache_start(void) {
   SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");
   for (size_t i = 0; i < std::size(kUnusedEventTypes); ++i) {
     g_unusedWereEnabled[i] = SDL_EventEnabled(kUnusedEventTypes[i]);
-    SDL_SetEventEnabled(kUnusedEventTypes[i], false);
+    SDL_SetEventEnabled(kUnusedEventTypes[i], kUnusedEventTypes[i] == SDL_EVENT_GAMEPAD_UPDATE_COMPLETE &&
+                                                  g_healthOn.load(std::memory_order_relaxed));
   }
   SDL_AddEventWatch(watch_devices, nullptr);
   take_snapshot();
@@ -1054,6 +1163,44 @@ bool aurora_RumbleGamepad(SDL_Gamepad* gamepad, Uint16 low_frequency_rumble, Uin
   }
   return SDL_RumbleGamepad(gamepad, low_frequency_rumble, high_frequency_rumble, duration_ms);
 }
+
+void aurora_pad_health_enable(bool on) {
+  g_healthOn.store(on, std::memory_order_relaxed);
+  SDL_SetEventEnabled(SDL_EVENT_GAMEPAD_UPDATE_COMPLETE, on);
+}
+
+bool aurora_pad_health_enabled(void) { return g_healthOn.load(std::memory_order_relaxed); }
+
+bool aurora_pad_health_take(SDL_JoystickID instance_id, AuroraPadHealth* out) {
+  std::lock_guard lock(g_healthMutex);
+  for (Health& h : g_health) {
+    if (h.id != instance_id || h.lastNs == 0) {
+      continue;
+    }
+    if (out != nullptr) {
+      const Uint64 now = SDL_GetTicksNS();
+      out->reports = static_cast<Uint32>(h.reports);
+      out->avgIntervalUs = h.reports != 0 ? static_cast<Uint32>(h.sumNs / h.reports / 1000) : 0;
+      out->maxIntervalUs = static_cast<Uint32>(h.maxNs / 1000);
+      out->spikes = h.spikes;
+      out->gaps = h.gaps;
+      out->sinceLastUs = now > h.lastNs ? static_cast<Uint32>(std::min<Uint64>((now - h.lastNs) / 1000, 0xFFFFFFFFu)) : 0;
+    }
+    h.reports = 0;
+    h.sumNs = 0;
+    h.maxNs = 0;
+    h.spikes = 0;
+    h.gaps = 0;
+    return true;
+  }
+  return false;
+}
+
+Uint32 aurora_pad_health_take_loop_max_us(void) {
+  return static_cast<Uint32>(g_loopMaxNs.exchange(0) / 1000);
+}
+
+void aurora_pad_set_wireless_friendly(bool on) { g_wirelessFriendly.store(on, std::memory_order_relaxed); }
 
 bool aurora_SetGamepadLED(SDL_Gamepad* gamepad, Uint8 red, Uint8 green, Uint8 blue) {
   if (gamepad == nullptr) {

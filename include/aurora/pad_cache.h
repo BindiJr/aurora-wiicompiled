@@ -93,6 +93,28 @@ bool aurora_RumbleGamepad(SDL_Gamepad* gamepad, Uint16 low_frequency_rumble, Uin
 // call takes SDL's controller lock and waits on the pad, 100-280 ms seen on the game thread).
 bool aurora_SetGamepadLED(SDL_Gamepad* gamepad, Uint8 red, Uint8 green, Uint8 blue);
 
+// Connection health (diagnostic, off by default): with it on, the input thread times every report each
+// gamepad sends (SDL_EVENT_GAMEPAD_UPDATE_COMPLETE, which is otherwise switched off) and how long its own
+// pass takes (a stall there freezes every pad's input). Readers take the numbers since their last take.
+typedef struct AuroraPadHealth {
+  Uint32 reports;         // reports in the window
+  Uint32 avgIntervalUs;   // mean time between reports
+  Uint32 maxIntervalUs;   // longest time between two reports
+  Uint32 spikes;          // gaps over 25 ms (a lag spike: two frames without news from the pad)
+  Uint32 gaps;            // gaps over 250 ms (input frozen, a near-disconnect)
+  Uint32 sinceLastUs;     // time since the pad's last report, at the take
+} AuroraPadHealth;
+void aurora_pad_health_enable(bool on);
+bool aurora_pad_health_enabled(void);
+// The window for this gamepad (by instance id) since the last take; false when it has no reports yet.
+bool aurora_pad_health_take(SDL_JoystickID instance_id, AuroraPadHealth* out);
+// The input thread's longest pass (input, opens, snapshot, rumble, lights) since the last take, in us.
+Uint32 aurora_pad_health_take_loop_max_us(void);
+// Wireless-friendly output (off by default): a rumble that only repeats one still running is not sent
+// again, and a pad gets at most one rumble write per 50 ms (the newest wins; a stop always goes out).
+// Fewer output reports leave a Bluetooth link more room for the pad's input reports.
+void aurora_pad_set_wireless_friendly(bool on);
+
 #ifdef __cplusplus
 }
 #endif
