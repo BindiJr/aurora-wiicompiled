@@ -45,6 +45,10 @@ struct PresentTimingSample {
   int64_t wakeLateNanos = 0;
   bool duplicated = false;
   bool interpolated = false;
+  bool viBlack = false;
+  bool efbFallback = false;
+  float brightness = -1.f;
+  uint64_t number = 0;
 };
 
 std::mutex g_timingMutex;
@@ -82,7 +86,8 @@ std::atomic<AuroraGuestWriteNotifyCallback> g_guestWriteNotify = nullptr;
 } // namespace
 
 void record_present(bool duplicated, bool interpolated, uint64_t waitNanos, uint64_t deadlineNanos,
-                    uint64_t readyNanos, uint64_t wakeNanos, uint64_t presentCallNanos) noexcept {
+                    uint64_t readyNanos, uint64_t wakeNanos, uint64_t presentCallNanos, bool viBlack,
+                    bool efbFallback) noexcept {
   const auto now = PresentClock::now();
   // Lateness is measured at the Present call: in FIFO modes Present itself blocks for vblank, and
   // counting that would flag nearly every present as late.
@@ -106,10 +111,33 @@ void record_present(bool duplicated, bool interpolated, uint64_t waitNanos, uint
       .wakeLateNanos = deadlineNanos != 0 && wakeNanos != 0 ? static_cast<int64_t>(wakeNanos) - static_cast<int64_t>(deadlineNanos) : 0,
       .duplicated = duplicated,
       .interpolated = interpolated,
+      .viBlack = viBlack,
+      .efbFallback = efbFallback,
+      .brightness = -1.f,
+      .number = g_totalPresentCount,
   };
   g_timingWriteIndex = (g_timingWriteIndex + 1) % g_timingSamples.size();
   g_timingSampleCount = std::min(g_timingSampleCount + 1, g_timingSamples.size());
   ++g_totalPresentCount;
+}
+
+uint64_t next_present_number() noexcept {
+  std::lock_guard lock(g_timingMutex);
+  return g_totalPresentCount;
+}
+
+void set_present_brightness(uint64_t presentNumber, float brightness) noexcept {
+  std::lock_guard lock(g_timingMutex);
+  // The newest samples: a read-back arrives a frame or two after its present.
+  const size_t size = g_timingSamples.size();
+  const size_t look = std::min<size_t>(g_timingSampleCount, 64);
+  for (size_t i = 1; i <= look; ++i) {
+    auto& sample = g_timingSamples[(g_timingWriteIndex + size - i) % size];
+    if (sample.number == presentNumber) {
+      sample.brightness = brightness;
+      return;
+    }
+  }
 }
 
 void record_skipped_slot() noexcept { g_skippedSlotCount.fetch_add(1, std::memory_order_relaxed); }
@@ -135,6 +163,9 @@ uint32_t copy_present_history(AuroraPresentSample* samples, uint32_t capacity) n
         .wakeLateMs = static_cast<float>(sample.wakeLateNanos) / 1e6f,
         .interpolated = static_cast<uint8_t>(sample.interpolated ? 1 : 0),
         .duplicated = static_cast<uint8_t>(sample.duplicated ? 1 : 0),
+        .viBlack = static_cast<uint8_t>(sample.viBlack ? 1 : 0),
+        .efbFallback = static_cast<uint8_t>(sample.efbFallback ? 1 : 0),
+        .brightness = sample.brightness,
     };
   }
   return static_cast<uint32_t>(count);

@@ -11,7 +11,12 @@ namespace aurora::gfx::presentation {
 // image instead of showing new motion, `interpolated` one that showed an interpolated slot rather
 // than the native frame, and `waitNanos` how long acquiring and presenting the surface blocked.
 void record_present(bool duplicated, bool interpolated = false, uint64_t waitNanos = 0, uint64_t deadlineNanos = 0,
-                    uint64_t readyNanos = 0, uint64_t wakeNanos = 0, uint64_t presentCallNanos = 0) noexcept;
+                    uint64_t readyNanos = 0, uint64_t wakeNanos = 0, uint64_t presentCallNanos = 0,
+                    bool viBlack = false, bool efbFallback = false) noexcept;
+// Black-frame detection (B36): the number the next record_present gives its sample, and the brightness
+// (0-255) of that sample's image once its read-back arrives (any thread; ignored if the sample is gone).
+uint64_t next_present_number() noexcept;
+void set_present_brightness(uint64_t presentNumber, float brightness) noexcept;
 // Counts an interpolated slot that was dropped instead of presented.
 void record_skipped_slot() noexcept;
 uint32_t copy_present_history(AuroraPresentSample* samples, uint32_t capacity) noexcept;

@@ -44,6 +44,8 @@
 #include "system_info.hpp"
 #include "tracy/Tracy.hpp"
 
+#include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -646,6 +648,158 @@ void write(Readback& item) {
   }
 }
 } // namespace frame_capture
+
+// Black-frame detection (B36): the mean brightness of every presented image, real or generated. Eight pixel
+// rows of the present source are copied into a small buffer in the present's own encoder and read back when
+// the GPU is done (a frame or two later, no waiting); every 8th pixel of them gives the value stored in the
+// present's sample (AuroraPresentSample.brightness). The rows avoid the split-screen dividers (halves,
+// thirds, quarters). AURORA_BRIGHTNESS_PROBE=0 turns it off.
+// AURORA_TEST_BLACK_PRESENT=<n> (testing): present number n shows a black image (its source is cleared).
+namespace brightness_probe {
+constexpr uint32_t Rows = 8;
+constexpr std::array<float, Rows> RowAt{0.11f, 0.21f, 0.30f, 0.42f, 0.57f, 0.70f, 0.81f, 0.91f};
+struct Slot {
+  wgpu::Buffer buffer;
+  uint32_t width = 0;
+  uint32_t rowBytes = 0;
+  bool bgra = false;
+  uint64_t number = 0;
+  std::atomic_bool busy{false};
+};
+std::array<Slot, 8> g_slots;
+std::atomic_uint64_t g_recordNanos = 0;
+std::atomic_uint64_t g_readNanos = 0;
+std::atomic_uint64_t g_probes = 0;
+std::atomic_uint64_t g_noSlot = 0;
+
+bool enabled() {
+  static const bool sOn = [] {
+    const char* v = std::getenv("AURORA_BRIGHTNESS_PROBE");
+    return v == nullptr || v[0] != '0';
+  }();
+  return sOn;
+}
+
+// Testing: clears the present source for one present, before it is drawn to the surface.
+void test_black(const wgpu::CommandEncoder& encoder, const webgpu::TextureWithSampler& source) {
+  static const uint64_t sAt = [] {
+    const char* v = std::getenv("AURORA_TEST_BLACK_PRESENT");
+    return v != nullptr ? std::strtoull(v, nullptr, 10) : 0ull;
+  }();
+  if (sAt == 0 || !source.view || gfx::presentation::next_present_number() != sAt) {
+    return;
+  }
+  const std::array attachments{
+      wgpu::RenderPassColorAttachment{
+          .view = source.view,
+          .loadOp = wgpu::LoadOp::Clear,
+          .storeOp = wgpu::StoreOp::Store,
+          .clearValue = {0.0, 0.0, 0.0, 1.0},
+      },
+  };
+  const wgpu::RenderPassDescriptor descriptor{
+      .label = "Test black present",
+      .colorAttachmentCount = attachments.size(),
+      .colorAttachments = attachments.data(),
+  };
+  encoder.BeginRenderPass(&descriptor).End();
+  Log.info("AURORA_TEST_BLACK_PRESENT: present {} shows a black image", sAt);
+}
+
+// Records the row copies; nullptr when the image can't be sampled or every buffer is still in flight.
+Slot* record(const wgpu::CommandEncoder& encoder, const webgpu::TextureWithSampler& source) {
+  if (!enabled() || !source.texture) {
+    return nullptr;
+  }
+  const uint64_t start = gfx::presentation::now_nanos();
+  using F = wgpu::TextureFormat;
+  const F format = source.format;
+  const bool bgra = format == F::BGRA8Unorm || format == F::BGRA8UnormSrgb;
+  if ((!bgra && format != F::RGBA8Unorm && format != F::RGBA8UnormSrgb) ||
+      !(source.texture.GetUsage() & wgpu::TextureUsage::CopySrc) || source.size.width == 0 || source.size.height < Rows) {
+    return nullptr;
+  }
+  Slot* slot = nullptr;
+  for (auto& candidate : g_slots) {
+    bool expected = false;
+    if (candidate.busy.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+      slot = &candidate;
+      break;
+    }
+  }
+  if (slot == nullptr) {
+    g_noSlot.fetch_add(1, std::memory_order_relaxed);
+    return nullptr;
+  }
+  const uint32_t rowBytes = (source.size.width * 4u + 255u) & ~255u;
+  if (!slot->buffer || slot->rowBytes != rowBytes) {
+    const wgpu::BufferDescriptor descriptor{
+        .label = "Brightness probe",
+        .usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst,
+        .size = static_cast<uint64_t>(rowBytes) * Rows,
+    };
+    slot->buffer = g_device.CreateBuffer(&descriptor);
+    slot->rowBytes = rowBytes;
+  }
+  slot->width = source.size.width;
+  slot->bgra = bgra;
+  for (uint32_t i = 0; i < Rows; ++i) {
+    const uint32_t y = std::min(source.size.height - 1u, static_cast<uint32_t>(RowAt[i] * static_cast<float>(source.size.height)));
+    const wgpu::TexelCopyTextureInfo src{.texture = source.texture, .origin = {0, y, 0}};
+    const wgpu::TexelCopyBufferInfo dst{
+        .layout = {.offset = static_cast<uint64_t>(rowBytes) * i, .bytesPerRow = rowBytes, .rowsPerImage = 1},
+        .buffer = slot->buffer,
+    };
+    const wgpu::Extent3D extent{source.size.width, 1, 1};
+    encoder.CopyTextureToBuffer(&src, &dst, &extent);
+  }
+  g_recordNanos.fetch_add(gfx::presentation::now_nanos() - start, std::memory_order_relaxed);
+  return slot;
+}
+
+// After the encoder with the copies was submitted: asks for the rows; the value arrives in a callback.
+void after_submit(Slot* slot) {
+  if (slot == nullptr) {
+    return;
+  }
+  const uint64_t start = gfx::presentation::now_nanos();
+  slot->number = gfx::presentation::next_present_number();
+  const uint64_t size = static_cast<uint64_t>(slot->rowBytes) * Rows;
+  slot->buffer.MapAsync(wgpu::MapMode::Read, 0, size, wgpu::CallbackMode::AllowSpontaneous,
+                        [slot, size](wgpu::MapAsyncStatus status, wgpu::StringView) {
+                          if (status == wgpu::MapAsyncStatus::Success) {
+                            const uint64_t readStart = gfx::presentation::now_nanos();
+                            const auto* data = static_cast<const uint8_t*>(slot->buffer.GetConstMappedRange(0, size));
+                            uint64_t sum = 0;
+                            uint32_t count = 0;
+                            for (uint32_t row = 0; data != nullptr && row < Rows; ++row) {
+                              const uint8_t* in = data + static_cast<size_t>(slot->rowBytes) * row;
+                              for (uint32_t x = 0; x < slot->width; x += 8, ++count) {
+                                const uint8_t* px = in + static_cast<size_t>(x) * 4;
+                                const uint32_t r = slot->bgra ? px[2] : px[0];
+                                const uint32_t b = slot->bgra ? px[0] : px[2];
+                                sum += (r * 54u + px[1] * 183u + b * 19u) >> 8;
+                              }
+                            }
+                            slot->buffer.Unmap();
+                            if (count != 0) {
+                              gfx::presentation::set_present_brightness(
+                                  slot->number, static_cast<float>(sum) / static_cast<float>(count));
+                            }
+                            g_readNanos.fetch_add(gfx::presentation::now_nanos() - readStart, std::memory_order_relaxed);
+                          }
+                          slot->busy.store(false, std::memory_order_release);
+                        });
+  g_recordNanos.fetch_add(gfx::presentation::now_nanos() - start, std::memory_order_relaxed);
+  // The cost, once a few thousand presents in and then rarely.
+  const uint64_t probes = g_probes.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (probes == 3600 || probes % 216000 == 0) {
+    Log.info("brightness probe: {} presents sampled, {:.1f} us each to record, {:.1f} us each to read back, {} without a free buffer",
+             probes, static_cast<double>(g_recordNanos.load()) / 1e3 / static_cast<double>(probes),
+             static_cast<double>(g_readNanos.load()) / 1e3 / static_cast<double>(probes), g_noSlot.load());
+  }
+}
+} // namespace brightness_probe
 #endif
 
 // AURORA_PRESENT_TRACE=<file>: one line per present attempt, for finding hitches and odd frames that
@@ -767,6 +921,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         encoder = g_device.CreateCommandEncoder(&presentDescriptor);
       }
 
+      brightness_probe::test_black(encoder, presentSource);
       wgpu::Texture currentTexture;
       wgpu::TextureView currentView;
       auto surfaceStatus = wgpu::SurfaceGetCurrentTextureStatus::Error;
@@ -894,6 +1049,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
                                 sCapturePresented ? webgpu::resample_present_source(encoder, viewport, presentSource)
                                                   : presentSource,
                                 thisCapturePath, capture);
+      brightness_probe::Slot* const probe = canPresent ? brightness_probe::record(encoder, presentSource) : nullptr;
       const wgpu::CommandBufferDescriptor cmdBufDescriptor{.label = "Redraw command buffer"};
       wgpu::CommandBuffer buffer;
       {
@@ -905,6 +1061,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       if (capturing) {
         frame_capture::write(capture);
       }
+      brightness_probe::after_submit(probe);
 
       if (g_metalfxPendingOutput) {
         if (!g_metalfxPendingOutput->end_output()) metalfx_failed(g_metalfxPendingOutput->error());
@@ -945,7 +1102,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           gfx::after_present();
           present_trace::record(!finalPresent, true, static_cast<bool>(displayCopy), black, brightness, surfaceWaitNanos);
           gfx::presentation::record_present(false, !finalPresent, surfaceWaitNanos, presentAt, readyNanos, wakeNanos,
-                                            presentCallNanos);
+                                            presentCallNanos, black, !displayCopy);
         } else {
           Log.warn("Surface present failed");
           gfx::presentation::note_gfx_event(fmt::format("surface present failed ({} frame); surface released",

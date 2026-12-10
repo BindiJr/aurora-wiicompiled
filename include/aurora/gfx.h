@@ -71,6 +71,13 @@ typedef struct {
   // Showed an interpolated slot rather than the native frame.
   uint8_t interpolated;
   uint8_t duplicated;
+  // The game had the screen blanked (VISetBlack) for this present.
+  uint8_t viBlack;
+  // The image came from the frame buffer itself because the frame made no display copy.
+  uint8_t efbFallback;
+  // Mean brightness of the presented image, 0-255, from 8 pixel rows of it read back a frame or two later;
+  // -1 while not known yet or when the image could not be sampled (black-frame detection, B36).
+  float brightness;
 } AuroraPresentSample;
 
 const AuroraStats* aurora_get_stats();
