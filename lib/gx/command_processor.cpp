@@ -208,14 +208,16 @@ int index_once_mode() noexcept {
   return sMode;
 }
 
-// AURORA_GEOMETRY_REUSE (off by default; docs/8-player/59-geometry-reuse.md): a first, within-frame cache
+// AURORA_GEOMETRY_REUSE (on by default since Dec 12, 2026, P14: the played build's setting; =0 turns it off;
+// docs/8-player/59-geometry-reuse.md): a first, within-frame cache
 // of staged geometry. A run of consecutive draw commands that would form one draw of its own is hashed as
 // it stands in the command stream (headers and vertex bytes, XXH3-128, with the vertex format and stride).
 // The first time a run is seen in a frame it is processed as usual and the draw's staged vertex and index
 // ranges are remembered; when the same bytes come again in that frame (the same model on another screen),
 // the draw is recorded straight from the remembered ranges: no per-primitive decode, no vertex copy, no
 // index build. Everything per draw (pipeline, textures, uniforms) runs as before.
-//   1      on (implies AURORA_INDEX_ONCE)
+//   1      on, the default (implies AURORA_INDEX_ONCE)
+//   0      off: every run is processed as usual
 //   check  every run is processed as usual; a run that would have been reused is compared with the
 //          remembered one (counts, the vertex bytes, the index bytes) and mismatches are logged and counted
 // Not cached (the usual path runs): lines and points, runs with a partial trailing primitive, runs over
@@ -258,9 +260,9 @@ GeometryCache sGeometry;
 int geometry_reuse_mode() noexcept {
   static const int sMode = [] {
     const char* v = std::getenv("AURORA_GEOMETRY_REUSE");
-    if (v != nullptr && std::strcmp(v, "1") == 0) return 1;
+    if (v != nullptr && std::strcmp(v, "0") == 0) return 0;
     if (v != nullptr && std::strcmp(v, "check") == 0) return 2;
-    return 0;
+    return 1;
   }();
   return sMode;
 }
