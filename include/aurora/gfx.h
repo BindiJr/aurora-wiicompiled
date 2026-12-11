@@ -176,6 +176,10 @@ void aurora_set_force_texture_anisotropy(bool enabled);
 // AURORA_PER_PIXEL_LIGHTING=1 too. A change during play applies from the next frame and re-queues the
 // pipeline warm-up (aurora_get_queued_pipeline_count), which the caller may wait for.
 void aurora_set_per_pixel_lighting(bool enabled);
+// Texture detail (doc 82): true = Sharp (sharper magnification of 3D textures, deband of 16-bit/CMPR textures as
+// they load). AURORA_TEXTURE_DETAIL=1 too. A change re-queues the pipeline warm-up; the deband part reaches textures
+// as they load.
+void aurora_set_texture_detail(bool sharp);
 // MSAA samples of the game's frame buffer (1 = off, 2, 4, 8), changed during play: applied at the next
 // frame begin (render targets recreated, pipeline warm-up re-queued for the new sample count).
 void aurora_set_msaa(uint32_t samples);
