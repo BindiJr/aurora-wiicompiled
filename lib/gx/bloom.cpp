@@ -234,12 +234,35 @@ fn fs_up(in: VertexOutput) -> @location(0) vec4f {
     return vec4f(up(in.uv), 1.0);
 }
 
-// Last step: the sum of the levels, averaged, scaled, back to the game's gamma for its pass 2.
-const GAIN: f32 = 0.6;
+// The glow's strength follows the course (bright-fix, Dec 10, 2026): the game's own glow texture and the threshold
+// texture are each brought down the same 4 levels; fs_ratio averages the smallest levels and writes how much light
+// the game's glow holds per unit of thresholded light (its ring weights, from the course's bloom file). A fixed gain
+// here (0.6) ignored the course: DK Summit asks for a faint cyan glow and got a full-screen cyan wash.
+fn mean_of(t: texture_2d<f32>) -> vec3f {
+    let d = textureDimensions(t);
+    var s = vec3f(0.0);
+    for (var y = 0u; y < d.y; y = y + 1u) {
+        for (var x = 0u; x < d.x; x = x + 1u) {
+            s = s + textureLoad(t, vec2u(x, y), 0).rgb;
+        }
+    }
+    return s / f32(max(d.x * d.y, 1u));
+}
 
 @fragment
+fn fs_ratio(in: VertexOutput) -> @location(0) vec4f {
+    let w = vec3f(0.2126, 0.7152, 0.0722);
+    let game = dot(mean_of(src), w);
+    let thr = dot(mean_of(mask), w);
+    return vec4f(vec3f(select(0.0, clamp(game / thr, 0.0, 4.0), thr > 1e-5)), 1.0);
+}
+
+// Last step: the sum of the levels, averaged, times the course's ratio (binding 3), back to the game's gamma for its
+// pass 2. Same light as the game's glow, a tighter shape.
+@fragment
 fn fs_final(in: VertexOutput) -> @location(0) vec4f {
-    let c = up(in.uv) / 4.0 * GAIN;
+    let ratio = textureLoad(mask, vec2u(0u, 0u), 0).r;
+    let c = up(in.uv) / 4.0 * ratio;
     return vec4f(to_gamma(min(c, vec3f(1.0))), 1.0);
 }
 
@@ -284,7 +307,7 @@ fn fs_lm(in: VertexOutput) -> @location(0) vec4f {
 )";
 
 // Render worker only.
-enum class Kind : u8 { Soft, DownFirst, Down, Up, Final, LmCopy, Lm, Mask };
+enum class Kind : u8 { Soft, DownFirst, Down, Up, Final, LmCopy, Lm, Mask, Ratio };
 struct PipelineEntry {
   Kind kind;
   wgpu::TextureFormat format;
@@ -300,10 +323,12 @@ wgpu::TextureView g_dummyMask; // 1x1 black, for passes without the racer mask
 struct LevelSet {
   uint32_t width;
   uint32_t height;
+  uint32_t slot; // 0 the threshold's levels, 1 the game glow's (its average)
   std::array<wgpu::Texture, Levels> textures;
   std::array<wgpu::TextureView, Levels> views;
 };
 std::vector<LevelSet> g_levels;
+wgpu::TextureView g_ratioView; // 1x1: the game glow's light per unit of thresholded light
 
 void init_shared(const wgpu::Device& device) {
   if (g_module) {
@@ -366,6 +391,7 @@ wgpu::RenderPipeline pipeline_for(const wgpu::Device& device, Kind kind, wgpu::T
   case Kind::LmCopy: entry = "fs_lm_copy"; break;
   case Kind::Lm: entry = "fs_lm"; break;
   case Kind::Mask: entry = "fs_mask"; break;
+  case Kind::Ratio: entry = "fs_ratio"; break;
   }
   // The up steps add onto the level below (which holds that level's downsample).
   const wgpu::BlendState add{
@@ -465,13 +491,13 @@ void encode_mask(const gfx::EncoderTaskContext& ctx, const wgpu::CommandEncoder&
 }
 gfx::EncoderTaskId g_maskTask = gfx::InvalidEncoderTask;
 
-LevelSet& levels_for(const wgpu::Device& device, uint32_t width, uint32_t height) {
+LevelSet& levels_for(const wgpu::Device& device, uint32_t width, uint32_t height, uint32_t slot = 0) {
   for (auto& set : g_levels) {
-    if (set.width == width && set.height == height) {
+    if (set.width == width && set.height == height && set.slot == slot) {
       return set;
     }
   }
-  LevelSet set{.width = width, .height = height};
+  LevelSet set{.width = width, .height = height, .slot = slot};
   uint32_t w = width;
   uint32_t h = height;
   for (u32 i = 0; i < Levels; ++i) {
@@ -507,11 +533,28 @@ void encode_blur(const gfx::EncoderTaskContext& ctx, const wgpu::CommandEncoder&
   for (u32 i = 1; i < Levels; ++i) {
     run_pass(ctx.device, cmd, Kind::Down, set.views[i - 1], set.views[i], f16, false, g_dummyUniform, none);
   }
+  // The game's glow, brought down the same way before it is replaced: its average sets the strength.
+  auto& gameSet = levels_for(ctx.device, p.dst->size.width, p.dst->size.height, 1);
+  run_pass(ctx.device, cmd, Kind::DownFirst, p.dst->sampleTextureView, gameSet.views[0], f16, false, g_dummyUniform, none);
+  for (u32 i = 1; i < Levels; ++i) {
+    run_pass(ctx.device, cmd, Kind::Down, gameSet.views[i - 1], gameSet.views[i], f16, false, g_dummyUniform, none);
+  }
+  if (!g_ratioView) {
+    const wgpu::TextureDescriptor desc{
+        .label = "Bloom glow ratio",
+        .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::RenderAttachment,
+        .size = {1, 1, 1},
+        .format = f16,
+    };
+    g_ratioView = ctx.device.CreateTexture(&desc).CreateView();
+  }
+  run_pass(ctx.device, cmd, Kind::Ratio, gameSet.views[Levels - 1], g_ratioView, f16, false, g_dummyUniform, none,
+           set.views[Levels - 1].Get());
   for (u32 i = Levels - 1; i > 0; --i) {
     run_pass(ctx.device, cmd, Kind::Up, set.views[i], set.views[i - 1], f16, true, g_dummyUniform, none);
   }
   run_pass(ctx.device, cmd, Kind::Final, set.views[0], p.dst->attachmentTextureView, p.dst->format, false,
-           g_dummyUniform, none);
+           g_dummyUniform, none, g_ratioView.Get());
 }
 
 float tev_scale(GXTevScale scale) {
