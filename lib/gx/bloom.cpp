@@ -174,17 +174,22 @@ fn racer_mask(uv: vec2f) -> f32 {
     return clamp(r, 0.0, 1.0);
 }
 
-// Soft-knee threshold on luminance, in linear light (Karis / Unity style), keeps hue.
+// Soft threshold: the game's own ramp, (c - threshold) * slope per channel and clamped (P.knee.x threshold, .y slope,
+// as the game's TEV stage has them), with its lower corner rounded off by a quadratic knee half a ramp unit wide.
+// So it never lets more of the picture glow than the game's threshold does (the earlier luminance knee in linear
+// light, scaled by 1 / (1 - threshold), flooded bright courses such as DK Summit: everything above mid grey glowed
+// at up to 9x).
+fn knee_ramp(x: vec3f) -> vec3f {
+    let h = 0.5;
+    let q = clamp(x + vec3f(h), vec3f(0.0), vec3f(2.0 * h));
+    return clamp(max(q * q / (4.0 * h), x), vec3f(0.0), vec3f(1.0));
+}
+
 @fragment
 fn fs_soft(in: VertexOutput) -> @location(0) vec4f {
-    let c = to_linear(tap(in.uv));
-    let l = dot(c, vec3f(0.2126, 0.7152, 0.0722));
-    let t = P.knee.x;
-    let k = P.knee.y;
-    let soft = clamp(l - t + k, 0.0, 2.0 * k);
-    let w = max(soft * soft / (4.0 * k + 1e-5), l - t) / max(l, 1e-5);
+    let c = tap(in.uv);
     let keep = 1.0 - racer_mask(in.uv);
-    return vec4f(to_gamma(min(c * w * P.knee.z * keep, vec3f(1.0))), 1.0);
+    return vec4f(knee_ramp((c - vec3f(P.knee.x)) * P.knee.y) * keep, 1.0);
 }
 
 // The game's own threshold result with racers left out (racer mask without the soft threshold).
@@ -551,11 +556,9 @@ void on_threshold_copy() {
     }
   }
   // The game's threshold draw is still the current state: K0 = threshold, stage 0 scale = slope.
-  const float t = std::clamp(g_gxState.kcolors[0].x(), 0.f, 0.95f);
+  const float t = std::clamp(g_gxState.kcolors[0].x(), 0.f, 1.f);
   const float slope = tev_scale(g_gxState.tevStages[0].colorOp.scale);
-  const float half = std::min(t + 0.5f / slope, 0.95f); // where the game's glow is half on
-  const float tLin = std::pow(half, 2.2f);
-  SoftParams params{{tLin, 0.5f * tLin, 1.f / std::max(1.f - tLin, 0.05f), 0.f}};
+  SoftParams params{{t, slope, 0.f, 0.f}};
   if (mask != nullptr) {
     std::copy(g_captureMaskRect.begin(), g_captureMaskRect.end(), params.maskRect);
   }
