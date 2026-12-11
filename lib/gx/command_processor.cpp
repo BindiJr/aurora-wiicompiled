@@ -21,6 +21,7 @@
 
 #include <bit>
 #include <tracy/Tracy.hpp>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -802,6 +803,87 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   }
   if (lightmap::gTraceDraws > 0) [[unlikely]] {
     lightmap::trace_draw(prim, vtxCount);
+  }
+  // G7 (Moonview glow) diagnostics, testing only: additive draws (blend dst factor ONE) outside the bloom passes.
+  // AURORA_SKIP_ADDITIVE=1 drops them; AURORA_TRACE_ADDITIVE=[<first frame>:]<count> logs them from that frame on.
+  {
+    static const bool sSkip = [] {
+      const char* v = std::getenv("AURORA_SKIP_ADDITIVE");
+      return v != nullptr && v[0] == '1';
+    }();
+    static uint32_t sTraceFrom = 0;
+    static int sTraceLeft = [] {
+      const char* v = std::getenv("AURORA_TRACE_ADDITIVE");
+      unsigned from = 0, count = 0;
+      // "<count>" or "<first frame>:<count>" (a colon, so it survives comma-separated switch lists)
+      const int n = v != nullptr ? std::sscanf(v, "%u:%u", &from, &count) : 0;
+      if (n == 2) {
+        sTraceFrom = from;
+        return static_cast<int>(count);
+      }
+      if (n == 1) {
+        return static_cast<int>(from);
+      }
+      return 0;
+    }();
+    if ((sSkip || sTraceLeft > 0) && (bloom::gPhase & 0xFFu) == bloom::PhaseNone &&
+        state.blendMode == GX_BM_BLEND && state.blendFacDst == GX_BL_ONE) [[unlikely]] {
+      if (sTraceLeft > 0 && gfx::current_frame() >= sTraceFrom) {
+        --sTraceLeft;
+        Log.info("additive draw in frame {} (src factor {}):", gfx::current_frame(),
+                 static_cast<int>(state.blendFacSrc));
+        bloom::trace_draw(prim, vtxCount);
+      }
+      if (sSkip) {
+        return;
+      }
+    }
+    // AURORA_SKIP_BLEND=<src>:<dst>[+<src>:<dst>...] drops blended draws with those GX blend factors (e.g. 6:7 for
+    // DSTALPHA / INVDSTALPHA); AURORA_TRACE_DSTALPHA=[<first frame>:]<count> logs blended draws that read the
+    // EFB alpha (a factor of DSTALPHA or INVDSTALPHA), outside the bloom passes.
+    static const std::vector<std::pair<int, int>> sSkipPairs = [] {
+      std::vector<std::pair<int, int>> pairs;
+      if (const char* v = std::getenv("AURORA_SKIP_BLEND")) {
+        int s = 0, d = 0, n = 0;
+        while (std::sscanf(v, "%d:%d%n", &s, &d, &n) == 2) {
+          pairs.emplace_back(s, d);
+          v += n;
+          if (*v != '+') {
+            break;
+          }
+          ++v;
+        }
+      }
+      return pairs;
+    }();
+    static uint32_t sDstTraceFrom = 0;
+    static int sDstTraceLeft = [] {
+      const char* v = std::getenv("AURORA_TRACE_DSTALPHA");
+      unsigned from = 0, count = 0;
+      const int n = v != nullptr ? std::sscanf(v, "%u:%u", &from, &count) : 0;
+      if (n == 2) {
+        sDstTraceFrom = from;
+        return static_cast<int>(count);
+      }
+      return n == 1 ? static_cast<int>(from) : 0;
+    }();
+    if ((!sSkipPairs.empty() || sDstTraceLeft > 0) && (bloom::gPhase & 0xFFu) == bloom::PhaseNone &&
+        state.blendMode == GX_BM_BLEND) [[unlikely]] {
+      const int s = static_cast<int>(state.blendFacSrc);
+      const int d = static_cast<int>(state.blendFacDst);
+      const bool readsDstAlpha = s == GX_BL_DSTALPHA || s == GX_BL_INVDSTALPHA || d == GX_BL_DSTALPHA ||
+                                 d == GX_BL_INVDSTALPHA;
+      if (readsDstAlpha && sDstTraceLeft > 0 && gfx::current_frame() >= sDstTraceFrom) {
+        --sDstTraceLeft;
+        Log.info("dst-alpha draw in frame {}:", gfx::current_frame());
+        bloom::trace_draw(prim, vtxCount);
+      }
+      for (const auto& [ps, pd] : sSkipPairs) {
+        if (ps == s && pd == d) {
+          return;
+        }
+      }
+    }
   }
 
   DrawImmediateData immediates{.vtxStart = vertRange.offset, .currentPnMtx = state.currentPnMtx};

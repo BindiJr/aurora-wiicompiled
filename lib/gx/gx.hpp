@@ -621,6 +621,13 @@ inline bool tracing() noexcept { return (gPhase & PhaseTraceBit) != 0; }
 // light-map copy can be redrawn (night readability options) and traced.
 namespace lightmap {
 constexpr u32 PhaseCopy = 0x10u;
+// EGG::LightTexture::Draw (the light map being drawn from the course's lights), marked by the runtime (G7).
+constexpr u32 PhaseDraw = 0x11u;
+// Racer key light (G7): while a light map is drawn and the option is on, TEV colour registers brighter than
+// 0.7 luminance (the light set's key light) are scaled and desaturated before they reach the uniforms.
+bool key_light_active() noexcept;
+Vec4<float> adjust_key_light(const Vec4<float>& color) noexcept;
+void set_key_light(float gain, float saturation, float cap, float cool) noexcept;
 inline int gTraceDraws = 0; // testing only (AURORA_LIGHTMAP_TRACE): draws sampling a light map still to log
 void after_copy(const gfx::TextureHandle& tex, GXTexFmt format, const void* dest) noexcept;
 void trace_draw(u32 prim, u32 vtxCount) noexcept;
