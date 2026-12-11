@@ -540,7 +540,10 @@ struct ShaderConfig {
   // Writes 1 to the racer mask (light-mapped racers, i.e. a normalized normal-based texgen) while the
   // bloom racer mask is on (webgpu::racer_mask_enabled); only set then.
   u8 racerMask : 1 = false;
-  u8 pad1 : 2 = 0;
+  // Texture detail Sharp (doc 82): perspective (3D) draws take magnified textures' colour from a Catmull-Rom
+  // filter (sample_sharp); only while the setting is on.
+  u8 sharpMagnify : 1 = false;
+  u8 pad1 : 1 = 0;
   u8 zTextureOp : 2 = GX_ZT_DISABLE;
   u8 zTextureFormat : 2 = 0;
   u8 forceAlphaOne : 1 = false;
@@ -580,6 +583,10 @@ void set_pixel_light_maps(bool enabled) noexcept;
 // Used for every config the game builds and for the saved configs the pipeline cache warms up at start
 // (saved with the setting of the run that first used them), so the warm-up compiles what draws will ask for.
 void apply_per_pixel_lighting(ShaderConfig& config) noexcept;
+// Texture detail (doc 82, [video] texture_detail): Original, or Sharp = sharper magnification of 3D textures plus
+// deband on decode (texture_convert.cpp). aurora_set_texture_detail; AURORA_TEXTURE_DETAIL=1 for testing.
+bool texture_detail_sharp() noexcept;
+void set_texture_detail_sharp(bool enabled) noexcept;
 
 // Soft shadow edges and wall fade (doc 55): at GX_AURORA_SHADOW_VOLUMES (after the game's last shadow
 // volumes, just before its DSTALPHA shadow tint) the screen's EFB alpha is blurred and faded on walls

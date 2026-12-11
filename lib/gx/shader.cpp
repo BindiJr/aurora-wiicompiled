@@ -1798,8 +1798,10 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
     }
 
     fragmentFnPre +=
-        fmt::format("\n    var sampled{0} = textureSampleBias(tex{1}, tex{1}_samp, {2}, ubuf.tex{1}_size_bias.z);", i,
-                    underlying(stage.texMapId), uvIn);
+        fmt::format(fmt::runtime(config.sharpMagnify
+                        ? "\n    var sampled{0} = sample_sharp(tex{1}, tex{1}_samp, {2}, ubuf.tex{1}_size_bias.z);"
+                        : "\n    var sampled{0} = textureSampleBias(tex{1}, tex{1}_samp, {2}, ubuf.tex{1}_size_bias.z);"),
+                    i, underlying(stage.texMapId), uvIn);
   }
 
   if (info.usesPTTexMtx.any()) {
@@ -2420,6 +2422,43 @@ fn fs_main(in: VertexOutput) -> {10} {{{6}{5}{11}
 )""",
                   uniBufAttrs, texBindings, vtxOutAttrs, vtxInAttrs, vtxXfrAttrs, fragmentFn, fragmentFnPre,
                   vtxXfrAttrsPre, uniformPre, fragmentOutput, fragmentOutputType, fragmentReturn);
+  if (config.sharpMagnify) {
+    // Texture detail Sharp (doc 82): where a texture is magnified (less than half a texel per pixel), its colour from
+    // a Catmull-Rom filter (9 bilinear taps at level 0), blended in up to a quarter texel per pixel. Alpha stays the
+    // game's bilinear value, so cutout shapes don't move.
+    shaderSource.insert(0, R"""(
+fn sample_sharp(t: texture_2d<f32>, s: sampler, uv: vec2f, bias: f32) -> vec4f {
+    let base = textureSampleBias(t, s, uv, bias);
+    let size = vec2f(textureDimensions(t, 0));
+    let px = uv * size;
+    let fw = max(length(dpdx(px)), length(dpdy(px)));
+    let mag = clamp((0.5 - fw) / 0.25, 0.0, 1.0);
+    if (mag <= 0.0) {
+        return base;
+    }
+    let tc = floor(px - 0.5) + 0.5;
+    let f = px - tc;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+    let t0 = (tc - 1.0) / size;
+    let t3 = (tc + 2.0) / size;
+    let t12 = (tc + w2 / w12) / size;
+    var c = textureSampleLevel(t, s, vec2f(t0.x, t0.y), 0.0).rgb * (w0.x * w0.y);
+    c += textureSampleLevel(t, s, vec2f(t12.x, t0.y), 0.0).rgb * (w12.x * w0.y);
+    c += textureSampleLevel(t, s, vec2f(t3.x, t0.y), 0.0).rgb * (w3.x * w0.y);
+    c += textureSampleLevel(t, s, vec2f(t0.x, t12.y), 0.0).rgb * (w0.x * w12.y);
+    c += textureSampleLevel(t, s, vec2f(t12.x, t12.y), 0.0).rgb * (w12.x * w12.y);
+    c += textureSampleLevel(t, s, vec2f(t3.x, t12.y), 0.0).rgb * (w3.x * w12.y);
+    c += textureSampleLevel(t, s, vec2f(t0.x, t3.y), 0.0).rgb * (w0.x * w3.y);
+    c += textureSampleLevel(t, s, vec2f(t12.x, t3.y), 0.0).rgb * (w12.x * w3.y);
+    c += textureSampleLevel(t, s, vec2f(t3.x, t3.y), 0.0).rgb * (w3.x * w3.y);
+    return vec4f(mix(base.rgb, clamp(c, vec3f(0.0), vec3f(1.0)), mag), base.a);
+}
+)""");
+  }
   if (dstAlphaMode == DstAlphaMode::DualSource) {
     shaderSource.insert(0, "enable dual_source_blending;\n");
   }

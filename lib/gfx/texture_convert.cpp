@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include <tracy/Tracy.hpp>
 
@@ -16,6 +18,10 @@
 #include <arm_neon.h>
 #define AURORA_TEXTURE_CONVERT_NEON 1
 #endif
+
+namespace aurora::gx {
+bool texture_detail_sharp() noexcept; // gx.cpp (doc 82)
+} // namespace aurora::gx
 
 namespace aurora::gfx {
 static Module Log("aurora::gfx");
@@ -650,6 +656,53 @@ static ByteBuffer BuildRGBA8FromBC1(uint32_t width, uint32_t height, uint32_t mi
   return buf;
 }
 
+// Texture detail Sharp, deband on decode (doc 82): 16-bit (RGB565 / RGB5A3) and CMPR textures store slow gradients as
+// dither, which reads as grain at high resolution. Once per texture at decode, each texel's colour becomes the average
+// of its 3x3 neighbours whose every channel is within 12/255 of it, so dither smooths and real edges stay. Alpha is
+// untouched. Textures already loaded keep their look until they load again (the next course).
+static void deband_rgba8(ByteBuffer& buf, uint32_t width, uint32_t height, uint32_t mips) {
+  constexpr int Threshold = 12;
+  uint8_t* base = buf.data();
+  size_t offset = 0;
+  std::vector<uint8_t> src;
+  for (uint32_t level = 0; level < std::max(mips, 1u); ++level) {
+    const uint32_t w = std::max(width >> level, 1u);
+    const uint32_t h = std::max(height >> level, 1u);
+    const size_t bytes = static_cast<size_t>(w) * h * 4;
+    if (offset + bytes > buf.size()) {
+      return;
+    }
+    uint8_t* levelData = base + offset;
+    src.assign(levelData, levelData + bytes);
+    for (uint32_t y = 0; y < h; ++y) {
+      for (uint32_t x = 0; x < w; ++x) {
+        const uint8_t* c = &src[(static_cast<size_t>(y) * w + x) * 4];
+        int sum[3] = {0, 0, 0};
+        int n = 0;
+        for (int dy = -1; dy <= 1; ++dy) {
+          for (int dx = -1; dx <= 1; ++dx) {
+            const auto nx = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(x) + dx, 0, static_cast<int>(w) - 1));
+            const auto ny = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(y) + dy, 0, static_cast<int>(h) - 1));
+            const uint8_t* q = &src[(static_cast<size_t>(ny) * w + nx) * 4];
+            if (std::abs(q[0] - c[0]) <= Threshold && std::abs(q[1] - c[1]) <= Threshold &&
+                std::abs(q[2] - c[2]) <= Threshold) {
+              sum[0] += q[0];
+              sum[1] += q[1];
+              sum[2] += q[2];
+              ++n;
+            }
+          }
+        }
+        uint8_t* out = levelData + (static_cast<size_t>(y) * w + x) * 4;
+        for (int ch = 0; ch < 3; ++ch) {
+          out[ch] = static_cast<uint8_t>((sum[ch] + n / 2) / n);
+        }
+      }
+    }
+    offset += bytes;
+  }
+}
+
 ConvertedTexture convert_texture(u32 format, uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data) {
   return convert_texture(format, to_wgpu(format), width, height, mips, data);
 }
@@ -716,6 +769,10 @@ ConvertedTexture convert_texture(u32 format, wgpu::TextureFormat targetFormat, u
   case GX_TF_CMPR:
     converted = BuildRGBA8FromCMPR(width, height, mips, data);
     break;
+  }
+  if ((format == GX_TF_RGB565 || format == GX_TF_RGB5A3 || format == GX_TF_CMPR) &&
+      targetFormat == wgpu::TextureFormat::RGBA8Unorm && aurora::gx::texture_detail_sharp()) [[unlikely]] {
+    deband_rgba8(converted, width, height, mips);
   }
   bool hasArbitraryMips = false;
   if (!is_pc_texture_format(format) && targetFormat == wgpu::TextureFormat::RGBA8Unorm && mips > 1) {

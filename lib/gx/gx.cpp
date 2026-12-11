@@ -536,6 +536,25 @@ bool per_pixel_lighting() noexcept {
 
 // A live change (settings menu) re-queues the warm-up of every known pipeline with the new setting,
 // so the game can wait for them behind the "Preparing shaders" box instead of materials blinking out.
+namespace {
+std::atomic_bool sTextureDetailSharp = false;
+} // namespace
+
+bool texture_detail_sharp() noexcept {
+  static const bool sEnv = [] {
+    const char* v = std::getenv("AURORA_TEXTURE_DETAIL");
+    return v != nullptr && v[0] == '1';
+  }();
+  return sEnv || sTextureDetailSharp.load(std::memory_order_relaxed);
+}
+
+// A live change re-queues the pipeline warm-up like per-pixel lighting; the deband part reaches textures as they load.
+void set_texture_detail_sharp(bool enabled) noexcept {
+  if (sTextureDetailSharp.exchange(enabled, std::memory_order_relaxed) != enabled) {
+    gfx::request_pipeline_rewarm();
+  }
+}
+
 void set_per_pixel_lighting(bool enabled) noexcept {
   if (sPerPixelLighting.exchange(enabled, std::memory_order_relaxed) != enabled) {
     gfx::request_pipeline_rewarm();
@@ -558,6 +577,7 @@ void apply_per_pixel_lighting(ShaderConfig& config) noexcept {
   }
   config.pixelNrmTexgen = nrm && pixel;
   config.racerMask = nrm && mask;
+  config.sharpMagnify = texture_detail_sharp() && g_gxState.projType == GX_PERSPECTIVE;
 }
 
 namespace {
@@ -903,3 +923,6 @@ void shutdown() noexcept {
   texture::shutdown();
 }
 } // namespace aurora::gx
+
+// Texture detail (doc 82, [video] texture_detail): true = Sharp.
+extern "C" void aurora_set_texture_detail(bool sharp) { aurora::gx::set_texture_detail_sharp(sharp); }
