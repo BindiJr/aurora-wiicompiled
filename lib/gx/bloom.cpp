@@ -327,7 +327,7 @@ struct LevelSet {
   std::array<wgpu::Texture, Levels> textures;
   std::array<wgpu::TextureView, Levels> views;
 };
-std::vector<LevelSet> g_levels;
+std::deque<LevelSet> g_levels; // a deque: encode_blur holds two sets at once, and adding one must not move the other
 wgpu::TextureView g_ratioView; // 1x1: the game glow's light per unit of thresholded light
 
 void init_shared(const wgpu::Device& device) {
@@ -526,7 +526,8 @@ void encode_blur(const gfx::EncoderTaskContext& ctx, const wgpu::CommandEncoder&
     return;
   }
   init_shared(ctx.device);
-  auto& set = levels_for(ctx.device, p.src->size.width, p.src->size.height);
+  // Copies of the views (counted handles): fetching the second set below may drop an old set from the list.
+  const auto set = levels_for(ctx.device, p.src->size.width, p.src->size.height);
   const auto f16 = wgpu::TextureFormat::RGBA16Float;
   const gfx::Range none{};
   run_pass(ctx.device, cmd, Kind::DownFirst, p.src->sampleTextureView, set.views[0], f16, false, g_dummyUniform, none);
@@ -534,7 +535,7 @@ void encode_blur(const gfx::EncoderTaskContext& ctx, const wgpu::CommandEncoder&
     run_pass(ctx.device, cmd, Kind::Down, set.views[i - 1], set.views[i], f16, false, g_dummyUniform, none);
   }
   // The game's glow, brought down the same way before it is replaced: its average sets the strength.
-  auto& gameSet = levels_for(ctx.device, p.dst->size.width, p.dst->size.height, 1);
+  const auto gameSet = levels_for(ctx.device, p.dst->size.width, p.dst->size.height, 1);
   run_pass(ctx.device, cmd, Kind::DownFirst, p.dst->sampleTextureView, gameSet.views[0], f16, false, g_dummyUniform, none);
   for (u32 i = 1; i < Levels; ++i) {
     run_pass(ctx.device, cmd, Kind::Down, gameSet.views[i - 1], gameSet.views[i], f16, false, g_dummyUniform, none);
