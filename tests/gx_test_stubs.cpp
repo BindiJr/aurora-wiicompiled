@@ -170,6 +170,7 @@ void trace_draw(u32, u32) noexcept {}
 } // namespace lightmap
 bool per_pixel_lighting() noexcept { return false; }
 bool pixel_light_maps() noexcept { return false; }
+bool texture_detail_sharp() noexcept { return false; }
 } // namespace aurora::gx
 
 // --- Shader/pipeline stubs ---

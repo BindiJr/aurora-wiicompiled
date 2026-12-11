@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -18,10 +19,6 @@
 #include <arm_neon.h>
 #define AURORA_TEXTURE_CONVERT_NEON 1
 #endif
-
-namespace aurora::gx {
-bool texture_detail_sharp() noexcept; // gx.cpp (doc 82)
-} // namespace aurora::gx
 
 namespace aurora::gfx {
 static Module Log("aurora::gfx");
@@ -660,6 +657,22 @@ static ByteBuffer BuildRGBA8FromBC1(uint32_t width, uint32_t height, uint32_t mi
 // dither, which reads as grain at high resolution. Once per texture at decode, each texel's colour becomes the average
 // of its 3x3 neighbours whose every channel is within 12/255 of it, so dither smooths and real edges stay. Alpha is
 // untouched. Textures already loaded keep their look until they load again (the next course).
+// Its own switch here (set by gx::set_texture_detail_sharp), so this file links without gx.cpp (the texture tests
+// compile it alone).
+namespace {
+std::atomic_bool sDebandOnDecode = false;
+} // namespace
+
+void set_deband_on_decode(bool enabled) noexcept { sDebandOnDecode.store(enabled, std::memory_order_relaxed); }
+
+bool deband_on_decode() noexcept {
+  static const bool sEnv = [] {
+    const char* v = std::getenv("AURORA_TEXTURE_DETAIL");
+    return v != nullptr && v[0] == '1';
+  }();
+  return sEnv || sDebandOnDecode.load(std::memory_order_relaxed);
+}
+
 static void deband_rgba8(ByteBuffer& buf, uint32_t width, uint32_t height, uint32_t mips) {
   constexpr int Threshold = 12;
   uint8_t* base = buf.data();
@@ -771,7 +784,7 @@ ConvertedTexture convert_texture(u32 format, wgpu::TextureFormat targetFormat, u
     break;
   }
   if ((format == GX_TF_RGB565 || format == GX_TF_RGB5A3 || format == GX_TF_CMPR) &&
-      targetFormat == wgpu::TextureFormat::RGBA8Unorm && aurora::gx::texture_detail_sharp()) [[unlikely]] {
+      targetFormat == wgpu::TextureFormat::RGBA8Unorm && deband_on_decode()) [[unlikely]] {
     deband_rgba8(converted, width, height, mips);
   }
   bool hasArbitraryMips = false;

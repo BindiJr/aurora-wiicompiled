@@ -5,6 +5,7 @@
 #include "../dolphin/vi/vi_internal.hpp"
 #include "../webgpu/gpu.hpp"
 #include "../internal.hpp"
+#include "../gfx/texture_convert.hpp"
 #include "../window.hpp"
 #include "../gfx/resources.hpp"
 #include "../gfx/recording.hpp"
@@ -550,6 +551,7 @@ bool texture_detail_sharp() noexcept {
 
 // A live change re-queues the pipeline warm-up like per-pixel lighting; the deband part reaches textures as they load.
 void set_texture_detail_sharp(bool enabled) noexcept {
+  gfx::set_deband_on_decode(enabled);
   if (sTextureDetailSharp.exchange(enabled, std::memory_order_relaxed) != enabled) {
     gfx::request_pipeline_rewarm();
   }

@@ -61,6 +61,9 @@ struct ConvertedTexture {
 // Returns converted bytes when Aurora must transform the source layout before upload.
 // Empty data means callers should upload the original bytes directly using to_wgpu(format).
 // hasArbitraryMips is only meaningful for decoded RGBA8 GC formats; PC formats skip that check.
+// Texture detail Sharp's deband on decode (doc 82): set by gx::set_texture_detail_sharp; AURORA_TEXTURE_DETAIL=1 too.
+void set_deband_on_decode(bool enabled) noexcept;
+bool deband_on_decode() noexcept;
 ConvertedTexture convert_texture(u32 format, uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data);
 // Same, producing `targetFormat`: to_wgpu(format), or R8Unorm for GX_TF_I8 (see static_texture_format).
 ConvertedTexture convert_texture(u32 format, wgpu::TextureFormat targetFormat, uint32_t width, uint32_t height,
