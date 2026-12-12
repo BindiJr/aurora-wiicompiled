@@ -84,6 +84,14 @@ TextureWithSampler create_render_texture(uint32_t width, uint32_t height, bool m
 bool enable_normal_buffer();
 const TextureWithSampler& present_source() noexcept;
 wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source);
+// The XFB copy (opaque, and dimmed by the blend constant) for another output format; null before initialize.
+struct CopyPipelines {
+  wgpu::RenderPipeline opaque;
+  wgpu::RenderPipeline dimmed;
+};
+CopyPipelines create_copy_pipelines(wgpu::TextureFormat format);
+// Capabilities of a surface other than the primary one, on the selected adapter.
+wgpu::Status get_surface_capabilities(const wgpu::Surface& surface, wgpu::SurfaceCapabilities* capabilities);
 void set_resampler(AuroraSampler sampler) noexcept;
 AuroraSampler get_resampler() noexcept;
 // On by default: a present source larger than the window is shrunk with the area resampler.

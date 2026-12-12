@@ -21,6 +21,7 @@
 #include "gx/gx.hpp"
 #include "gx/texture.hpp"
 #include "imgui.hpp"
+#include "mirror.hpp"
 #include "webgpu/gpu.hpp"
 #include "webgpu/gpu_prof.hpp"
 #include "webgpu/metalfx.hpp"
@@ -427,8 +428,15 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   // Shown once the graphics, the pipeline cache (which merges the shipped shader list on a first
   // run) and ImGui are set up: a visible window that doesn't answer Windows' messages for 5 s is
   // marked "not responding", and none of that work pumps them.
+#ifdef AURORA_ENABLE_GX
+  // MKW_MIRROR_WINDOW (doc 86): the optional audience window, opened beside the player window.
+  mirror::initialize(g_config.startHidden);
+#endif
   if (!g_config.startHidden) {
     window::show_window();
+#ifdef AURORA_ENABLE_GX
+    mirror::show();
+#endif
   }
   g_initialFrame = true;
   g_config.desiredBackend = selectedBackend;
@@ -447,6 +455,7 @@ void shutdown() noexcept {
 #ifdef AURORA_ENABLE_GX
   gx::fifo::shutdown();
   gfx::render_worker::synchronize();
+  mirror::shutdown();
 #ifdef AURORA_ENABLE_RMLUI
   rmlui::shutdown();
 #endif
@@ -888,8 +897,9 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
   const auto surfaceWidth = webgpu::g_graphicsConfig.surfaceConfiguration.width;
   const auto surfaceHeight = webgpu::g_graphicsConfig.surfaceConfiguration.height;
   float presentAspect = 0.f;
+  const bool hasPresentAspect = window::get_present_aspect_ratio(presentAspect);
   const auto viewport =
-      window::get_present_aspect_ratio(presentAspect)
+      hasPresentAspect
           ? webgpu::calculate_present_viewport_for_aspect(surfaceWidth, surfaceHeight, presentAspect)
           : webgpu::calculate_present_viewport(surfaceWidth, surfaceHeight, presentSource.size.width,
                                                presentSource.size.height);
@@ -908,7 +918,8 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
   const bool black = video::is_black();
   const float brightness = video::brightness();
   const bool metalfxEnabled = g_metalfxRequested.load();
-  gfx::end_frame([black, brightness, metalfxEnabled, rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport, presentSource,
+  const float mirrorAspect = hasPresentAspect ? presentAspect : 0.f;
+  gfx::end_frame([black, brightness, metalfxEnabled, mirrorAspect, rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport, presentSource,
                   displayCopy = std::move(displayCopy), schedule, capturePath = std::move(capturePath),
                   imguiDrawData = std::move(imguiDrawData)](
                      wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> afterSubmitCallbacks,
@@ -1270,6 +1281,38 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       const uint64_t nativeDeadline =
           slots != 0 ? deadline(slots) : (steadyNative ? gfx::presentation::native_present_deadline(schedule) : 0);
       present(encoder, true, admit(nativeDeadline), nativeDeadline, steadyNative, nativeDeadline);
+    }
+
+    // The mirror window (doc 86): the native frame only, after its present was submitted (queue order makes
+    // it sample this frame's image, never an interpolated slot's). Its own surface, timing and failures;
+    // nothing here feeds the primary's pacing, statistics, vblank tracking or recovery.
+    if (mirror::active()) {
+      std::string mirrorCapturePath;
+      if (!capturePath.empty()) {
+        const auto dot = capturePath.rfind('.');
+        mirrorCapturePath = dot == std::string::npos
+                                ? capturePath + "-mirror"
+                                : capturePath.substr(0, dot) + "-mirror" + capturePath.substr(dot);
+      }
+      frame_capture::Readback mirrorCapture;
+      bool mirrorCapturing = false;
+      const auto recordCapture = [&](const wgpu::CommandEncoder& mirrorEncoder,
+                                     const webgpu::TextureWithSampler& image) {
+        mirrorCapturing = frame_capture::record(mirrorEncoder, image, mirrorCapturePath, mirrorCapture);
+      };
+      mirror::present(
+          mirror::Frame{
+              .source = presentSource,
+              .black = black,
+              .brightness = brightness,
+              .aspect = mirrorAspect,
+          },
+          mirrorCapturePath.empty()
+              ? std::function<void(const wgpu::CommandEncoder&, const webgpu::TextureWithSampler&)>{}
+              : recordCapture);
+      if (mirrorCapturing) {
+        frame_capture::write(mirrorCapture);
+      }
     }
 
     for (auto& callback : afterSubmitCallbacks) {

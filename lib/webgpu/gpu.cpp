@@ -53,6 +53,9 @@ TextureWithSampler g_normalBuffer;
 
 // EFB -> XFB copy pipeline
 static wgpu::BindGroupLayout g_CopyBindGroupLayout;
+// Kept for copy pipelines targeting another format (a second output, mirror.cpp).
+static wgpu::ShaderModule g_CopyModule;
+static wgpu::PipelineLayout g_CopyPipelineLayout;
 wgpu::RenderPipeline g_CopyPipeline;
 wgpu::RenderPipeline g_CopyDimmedPipeline;
 wgpu::RenderPipeline g_CopyPremultipliedAlphaPipeline;
@@ -497,6 +500,76 @@ bool enable_normal_buffer() {
   return true;
 }
 
+static wgpu::RenderPipeline make_copy_pipeline_for(wgpu::TextureFormat format, const char* label,
+                                                  const char* fragmentEntryPoint, const wgpu::BlendState* blend) {
+  const auto& module = g_CopyModule;
+  const auto& pipelineLayout = g_CopyPipelineLayout;
+  const std::array colorTargets{wgpu::ColorTargetState{
+      .format = format,
+      .blend = blend,
+      .writeMask = wgpu::ColorWriteMask::All,
+  }};
+  const wgpu::FragmentState fragmentState{
+      .module = module,
+      .entryPoint = fragmentEntryPoint,
+      .targetCount = colorTargets.size(),
+      .targets = colorTargets.data(),
+  };
+  const wgpu::RenderPipelineDescriptor pipelineDescriptor{
+      .label = label,
+      .layout = pipelineLayout,
+      .vertex =
+          wgpu::VertexState{
+              .module = module,
+              .entryPoint = "vs_main",
+          },
+      .primitive =
+          wgpu::PrimitiveState{
+              .topology = wgpu::PrimitiveTopology::TriangleList,
+          },
+      .multisample =
+          wgpu::MultisampleState{
+              .count = 1,
+              .mask = UINT32_MAX,
+          },
+      .fragment = &fragmentState,
+  };
+  return g_device.CreateRenderPipeline(&pipelineDescriptor);
+}
+
+// Brightness below 1: the copy is scaled by the blend constant (pass.SetBlendConstant).
+static constexpr wgpu::BlendState kDimmingBlend{
+    .color =
+        {
+            .operation = wgpu::BlendOperation::Add,
+            .srcFactor = wgpu::BlendFactor::Constant,
+            .dstFactor = wgpu::BlendFactor::Zero,
+        },
+    .alpha =
+        {
+            .operation = wgpu::BlendOperation::Add,
+            .srcFactor = wgpu::BlendFactor::One,
+            .dstFactor = wgpu::BlendFactor::Zero,
+        },
+};
+
+CopyPipelines create_copy_pipelines(wgpu::TextureFormat format) {
+  if (!g_CopyModule || !g_CopyPipelineLayout) {
+    return {};
+  }
+  return {
+      .opaque = make_copy_pipeline_for(format, "Output Copy Pipeline", "fs_opaque", nullptr),
+      .dimmed = make_copy_pipeline_for(format, "Output Dimmed Copy Pipeline", "fs_opaque", &kDimmingBlend),
+  };
+}
+
+wgpu::Status get_surface_capabilities(const wgpu::Surface& surface, wgpu::SurfaceCapabilities* capabilities) {
+  if (!surface || !g_adapter) {
+    return wgpu::Status::Error;
+  }
+  return surface.GetCapabilities(g_adapter, capabilities);
+}
+
 void create_copy_pipeline() {
   wgpu::ShaderSourceWGSL sourceDescriptor{};
   sourceDescriptor.code = R"""(
@@ -574,40 +647,12 @@ fn fs_premultiplied_alpha(in: VertexOutput) -> @location(0) vec4<f32> {
       .bindGroupLayouts = &g_CopyBindGroupLayout,
   };
   auto pipelineLayout = g_device.CreatePipelineLayout(&layoutDescriptor);
+  g_CopyModule = module;
+  g_CopyPipelineLayout = pipelineLayout;
 
   const auto make_copy_pipeline = [&](const char* label, const char* fragmentEntryPoint,
                                       const wgpu::BlendState* blend) {
-    const std::array colorTargets{wgpu::ColorTargetState{
-        .format = g_graphicsConfig.surfaceConfiguration.format,
-        .blend = blend,
-        .writeMask = wgpu::ColorWriteMask::All,
-    }};
-    const wgpu::FragmentState fragmentState{
-        .module = module,
-        .entryPoint = fragmentEntryPoint,
-        .targetCount = colorTargets.size(),
-        .targets = colorTargets.data(),
-    };
-    const wgpu::RenderPipelineDescriptor pipelineDescriptor{
-        .label = label,
-        .layout = pipelineLayout,
-        .vertex =
-            wgpu::VertexState{
-                .module = module,
-                .entryPoint = "vs_main",
-            },
-        .primitive =
-            wgpu::PrimitiveState{
-                .topology = wgpu::PrimitiveTopology::TriangleList,
-            },
-        .multisample =
-            wgpu::MultisampleState{
-                .count = 1,
-                .mask = UINT32_MAX,
-            },
-        .fragment = &fragmentState,
-    };
-    return g_device.CreateRenderPipeline(&pipelineDescriptor);
+    return make_copy_pipeline_for(g_graphicsConfig.surfaceConfiguration.format, label, fragmentEntryPoint, blend);
   };
   g_CopyPipeline = make_copy_pipeline("XFB Copy Pipeline", "fs_opaque", nullptr);
   const wgpu::BlendState dimmingBlend{
@@ -1310,6 +1355,8 @@ void shutdown() {
   gfx::gpu_synchronize();
   gpu_prof::shutdown();
   g_CopyBindGroupLayout = {};
+  g_CopyModule = {};
+  g_CopyPipelineLayout = {};
   g_CopyPipeline = {};
   g_CopyDimmedPipeline = {};
   g_CopyPremultipliedAlphaPipeline = {};

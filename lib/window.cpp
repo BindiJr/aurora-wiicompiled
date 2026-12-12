@@ -3,6 +3,7 @@
 
 #ifdef AURORA_ENABLE_GX
 #include "imgui.hpp"
+#include "mirror.hpp"
 #include "webgpu/gpu.hpp"
 #endif
 #include "gamepad.hpp"
@@ -540,6 +541,12 @@ void reconcile_gamepads() {
 }
 
 void process_event(SDL_Event& event) {
+#ifdef AURORA_ENABLE_GX
+  // The mirror window's own events (close, resize, keys, mouse) stay with it (doc 86).
+  if (mirror::handle_event(event)) {
+    return;
+  }
+#endif
   const bool primaryWindow = targets_primary_window(&event);
   switch (event.type) {
   case SDL_EVENT_KEY_DOWN:
@@ -573,7 +580,8 @@ void process_event(SDL_Event& event) {
 
   switch (event.type) {
   case SDL_EVENT_KEY_DOWN:
-    if (is_alt_enter_event(event)) {
+    // Only the player window's own Alt+Enter: another window's keys must never fullscreen it (doc 86).
+    if (primaryWindow && is_alt_enter_event(event)) {
       set_display_mode(get_fullscreen() ? AURORA_DISPLAY_MODE_WINDOWED : AURORA_DISPLAY_MODE_BORDERLESS);
       g_nativeResizePending.store(true, std::memory_order_release);
     }
@@ -866,6 +874,9 @@ const AuroraEvent* poll_events() {
     gamepad_added(which);
   }
   reconcile_gamepads();
+#ifdef AURORA_ENABLE_GX
+  mirror::pump();
+#endif
   const uint64_t drained = SDL_GetTicksNS();
   input::reconcile();
   input::sdl::update_cursor();
