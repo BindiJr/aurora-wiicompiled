@@ -2,6 +2,8 @@
 
 #include <aurora/pad_cache.h>
 
+#include "controller_bridge.hpp"
+
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_hidapi.h>
 #include <SDL3/SDL_hints.h>
@@ -28,6 +30,8 @@
 #include <windows.h>
 #include <objbase.h>
 #endif
+
+namespace bridge = aurora::input::bridge;
 
 namespace {
 
@@ -564,6 +568,7 @@ void open_and_close() {
       copy_string(info.name, sizeof(info.name), SDL_GetGamepadName(pad));
       copy_string(info.path, sizeof(info.path), SDL_GetGamepadPath(pad));
       copy_string(info.serial, sizeof(info.serial), SDL_GetGamepadSerial(pad));
+      bridge::identity(id, info.path, sizeof(info.path), info.serial, sizeof(info.serial));
       SDL_GUIDToString(SDL_GetGamepadGUIDForID(id), info.guid, sizeof(info.guid));
       const SDL_PropertiesID props = SDL_GetGamepadProperties(pad);
       info.hasRumble = SDL_GetBooleanProperty(props, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, true);
@@ -760,6 +765,7 @@ void run() {
 #endif
   while (!g_stop.load(std::memory_order_acquire)) {
     const Uint64 passStart = SDL_GetTicksNS();
+    bridge::poll(); // the controller bridge's virtual gamepads, written before SDL reads them
     SDL_UpdateJoysticks();
     if (g_healthOn.load(std::memory_order_relaxed)) {
       SDL_FlushEvent(SDL_EVENT_GAMEPAD_UPDATE_COMPLETE); // counted by the watch; nothing reads them
@@ -782,6 +788,7 @@ void run() {
     SDL_CloseGamepad(pad);
   }
   g_ownRefs.clear();
+  bridge::stop();
   g_wanted.clear();
   release_opening();
   {
