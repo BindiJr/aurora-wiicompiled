@@ -71,6 +71,8 @@ void AuroraGetRenderSize(u32* width, u32* height) {
 
 void AuroraSetDualCanvas(bool on) { aurora::window::set_dual_canvas(on); }
 
+u32 AuroraDisplayCount() { return aurora::window::display_count(); }
+
 void AuroraGXSync() {
   GXFlush();
   aurora::gx::fifo::drain();

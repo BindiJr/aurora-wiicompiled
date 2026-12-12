@@ -371,6 +371,7 @@ void set_frame_buffer_aspect_fit(bool) {}
 void set_display_copy_source(uint32_t, uint32_t) noexcept {}
 void set_dual_canvas(bool) noexcept {}
 bool dual_canvas() noexcept { return false; }
+uint32_t display_count() noexcept { return 1; }
 } // namespace aurora::window
 
 // --- WebGPU C API stubs (prevent linker errors from wgpu:: destructors) ---

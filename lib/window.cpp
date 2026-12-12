@@ -1296,6 +1296,14 @@ void set_dual_canvas(bool on) noexcept {
 
 bool dual_canvas() noexcept { return g_dualCanvas.load(std::memory_order_acquire); }
 
+uint32_t display_count() noexcept {
+  int count = 0;
+  if (SDL_DisplayID* displays = SDL_GetDisplays(&count)) {
+    SDL_free(displays);
+  }
+  return count > 0 ? static_cast<uint32_t>(count) : 1u;
+}
+
 void set_display_copy_source(uint32_t width, uint32_t height) noexcept {
   const uint64_t packed = (static_cast<uint64_t>(width) << 32) | height;
   if (g_displayCopySource.exchange(packed, std::memory_order_acq_rel) == packed) {

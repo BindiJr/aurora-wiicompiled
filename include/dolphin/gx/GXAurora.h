@@ -208,6 +208,11 @@ void AuroraGetSurfaceSize(u32* width, u32* height);
 void AuroraSetDualCanvas(bool on);
 
 /**
+ * The number of displays connected now (SDL_GetDisplays), at least 1. Doc 92: Screen Settings is offered with two.
+ */
+u32 AuroraDisplayCount(void);
+
+/**
  * Marks the calling thread as the GX producer when it is not the main thread, so GX resource
  * destructions it issues stay in command-stream order.
  */
