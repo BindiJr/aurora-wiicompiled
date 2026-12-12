@@ -369,6 +369,8 @@ namespace aurora::window {
 AuroraWindowSize get_window_size() { return {640, 480, 640, 480, 640, 480, 1.0f}; }
 void set_frame_buffer_aspect_fit(bool) {}
 void set_display_copy_source(uint32_t, uint32_t) noexcept {}
+void set_dual_canvas(bool) noexcept {}
+bool dual_canvas() noexcept { return false; }
 } // namespace aurora::window
 
 // --- WebGPU C API stubs (prevent linker errors from wgpu:: destructors) ---
