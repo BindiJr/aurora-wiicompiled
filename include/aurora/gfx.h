@@ -81,6 +81,14 @@ typedef struct {
   // The same per patch of the image: 8 rows (at 11, 21, 30, 42, 57, 70, 81 and 91% of the height) by 12
   // columns, row by row from the top left, so one screen of a split-screen race can be told from the others.
   uint8_t cells[96];
+  // Of waitMs, how long acquiring the surface texture blocked.
+  float acquireMs;
+  // When the Present call was made (steady clock, 0 if unknown).
+  uint64_t presentCallNanos;
+  // When acquiring the surface texture started (steady clock, 0 if unknown).
+  uint64_t acquireStartNanos;
+  // The time the shown image depicts: its slot's deadline on the retrace grid (0 if unpaced).
+  uint64_t contentNanos;
 } AuroraPresentSample;
 
 const AuroraStats* aurora_get_stats();
@@ -90,6 +98,15 @@ void aurora_get_present_timing(AuroraPresentTiming* timing);
 uint32_t aurora_get_present_history(AuroraPresentSample* samples, uint32_t capacity);
 // Interpolated slots dropped (late or refused by the display pacer) since startup.
 uint64_t aurora_get_skipped_interpolation_slots();
+// Of those, the slots dropped as surplus to the display rate, and those dropped as too late.
+uint64_t aurora_get_admit_refused_interpolation_slots();
+uint64_t aurora_get_late_interpolation_slots();
+// A vblank time (may lie ahead) and the refresh period of the window's display, steady clock ns, as
+// reported right now. False where there is no report.
+bool aurora_get_display_vblank(uint64_t* vblankNanos, uint64_t* periodNanos);
+// With vsync and frame interpolation, time each present against the display's vblanks instead of
+// the retrace grid (Windows only; elsewhere this has no effect). Off by default.
+void aurora_set_vblank_paced_presents(bool enabled);
 
 // Glitch recorder (B36): aurora's own record of graphics events that can show as a hitch or a flash (surface
 // reconfigure/lost/present failed, render targets made again, MSAA change, uniform staging resize, a uniform

@@ -841,6 +841,7 @@ static bool release_surface_locked() noexcept {
   }
   g_surface.Unconfigure();
   g_surface = {};
+  gfx::presentation::reset_vblank_pacing();
   return true;
 }
 
@@ -1383,6 +1384,7 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
     window::SurfaceLock surfaceLock;
     g_surface.Configure(&surfaceConfiguration);
   }
+  gfx::presentation::reset_vblank_pacing();
   g_frameBuffer = create_render_texture(width, height, true);
   g_frameBufferResolved = create_render_texture(width, height, false);
   g_depthBuffer = create_depth_texture(width, height);
