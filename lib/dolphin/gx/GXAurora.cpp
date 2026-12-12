@@ -51,7 +51,8 @@ void AuroraSetViewportPolicy(AuroraViewportPolicy policy) { aurora::gx::set_view
 void AuroraGetSurfaceSize(u32* width, u32* height) {
   const auto windowSize = aurora::window::get_window_size();
   if (width != nullptr) {
-    *width = windowSize.native_fb_width;
+    // Dual display: the game's canvas is the double-wide image (two windows' worth side by side).
+    *width = windowSize.native_fb_width * (aurora::window::dual_canvas() ? 2u : 1u);
   }
   if (height != nullptr) {
     *height = windowSize.native_fb_height;
@@ -67,6 +68,8 @@ void AuroraGetRenderSize(u32* width, u32* height) {
     *height = windowSize.fb_height;
   }
 }
+
+void AuroraSetDualCanvas(bool on) { aurora::window::set_dual_canvas(on); }
 
 void AuroraGXSync() {
   GXFlush();

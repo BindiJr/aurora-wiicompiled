@@ -898,10 +898,16 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
   const auto surfaceHeight = webgpu::g_graphicsConfig.surfaceConfiguration.height;
   float presentAspect = 0.f;
   const bool hasPresentAspect = window::get_present_aspect_ratio(presentAspect);
+  // Dual display (doc 87): a double-wide frame; this window shows its left half, the mirror its right half.
+  const bool splitSource = mirror::is_split_source(
+      presentSource, hasPresentAspect ? presentAspect
+                     : surfaceHeight != 0 ? static_cast<float>(surfaceWidth) / static_cast<float>(surfaceHeight)
+                                          : 0.f);
   const auto viewport =
       hasPresentAspect
           ? webgpu::calculate_present_viewport_for_aspect(surfaceWidth, surfaceHeight, presentAspect)
-          : webgpu::calculate_present_viewport(surfaceWidth, surfaceHeight, presentSource.size.width,
+          : webgpu::calculate_present_viewport(surfaceWidth, surfaceHeight,
+                                               presentSource.size.width / (splitSource ? 2u : 1u),
                                                presentSource.size.height);
 
   wgpu::BindGroup rmlBindGroup;
@@ -919,7 +925,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
   const float brightness = video::brightness();
   const bool metalfxEnabled = g_metalfxRequested.load();
   const float mirrorAspect = hasPresentAspect ? presentAspect : 0.f;
-  gfx::end_frame([black, brightness, metalfxEnabled, mirrorAspect, rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport, presentSource,
+  gfx::end_frame([black, brightness, metalfxEnabled, mirrorAspect, splitSource, rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport, presentSource,
                   displayCopy = std::move(displayCopy), schedule, capturePath = std::move(capturePath),
                   imguiDrawData = std::move(imguiDrawData)](
                      wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> afterSubmitCallbacks,
@@ -990,9 +996,11 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         if (rmlBindGroup && !rmlOverlay) {
           presentBindGroup = rmlBindGroup;
         } else {
-          presentBindGroup = upscale_presentation(encoder, presentSource, viewport, metalfxEnabled);
+          const webgpu::TextureWithSampler shownSource =
+              splitSource ? mirror::half_of(encoder, presentSource, 0) : presentSource;
+          presentBindGroup = upscale_presentation(encoder, shownSource, viewport, metalfxEnabled);
           if (!presentBindGroup) {
-            const auto& resampledSource = webgpu::resample_present_source(encoder, viewport, presentSource);
+            const auto& resampledSource = webgpu::resample_present_source(encoder, viewport, shownSource);
             presentBindGroup = webgpu::create_copy_bind_group(resampledSource);
           }
         }
@@ -1306,6 +1314,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
               .black = black,
               .brightness = brightness,
               .aspect = mirrorAspect,
+              .rightHalf = splitSource,
           },
           mirrorCapturePath.empty()
               ? std::function<void(const wgpu::CommandEncoder&, const webgpu::TextureWithSampler&)>{}

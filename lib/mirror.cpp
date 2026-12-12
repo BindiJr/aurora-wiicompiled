@@ -105,8 +105,15 @@ void log_stats(const char* what, const Stats& s) noexcept {
 // a display mechanism (doc 86).
 const char* switch_value() noexcept {
   const char* v = std::getenv("MKW_MIRROR_WINDOW");
-  return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0 ? v : nullptr;
+  if (v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0) {
+    return v;
+  }
+  // Dual display (doc 87) needs the second window: the default mode unless MKW_MIRROR_WINDOW names one.
+  return dual_display_requested() ? "1" : nullptr;
 }
+
+// The two halves' textures (render worker).
+std::array<webgpu::TextureWithSampler, 2> sHalves;
 
 bool supports(const wgpu::SurfaceCapabilities& caps, wgpu::PresentMode mode) noexcept {
   for (size_t i = 0; i < caps.presentModeCount; ++i) {
@@ -258,8 +265,9 @@ void encode_pass(const wgpu::CommandEncoder& encoder, const wgpu::TextureView& t
     pass.SetBindGroup(0, bindGroup, 0, nullptr);
     const auto viewport = frame.aspect > 0.f
                               ? webgpu::calculate_present_viewport_for_aspect(width, height, frame.aspect)
-                              : webgpu::calculate_present_viewport(width, height, frame.source.size.width,
-                                                                   frame.source.size.height);
+                              : webgpu::calculate_present_viewport(
+                                    width, height, frame.source.size.width / (frame.rightHalf ? 2u : 1u),
+                                    frame.source.size.height);
     pass.SetViewport(viewport.left, viewport.top, viewport.width, viewport.height, 0.f, 1.f);
     pass.Draw(3);
   }
@@ -488,7 +496,8 @@ void present(const Frame& frame,
 
   const wgpu::CommandEncoderDescriptor encoderDescriptor{.label = "Mirror encoder"};
   const auto encoder = g_device.CreateCommandEncoder(&encoderDescriptor);
-  const auto bindGroup = webgpu::create_copy_bind_group(frame.source);
+  const auto bindGroup =
+      webgpu::create_copy_bind_group(frame.rightHalf ? half_of(encoder, frame.source, 1) : frame.source);
   encode_pass(encoder, surfaceTexture.texture.CreateView(), width, height, frame, bindGroup);
   if (capture) {
     const auto& target = capture_target(width, height);
@@ -515,6 +524,58 @@ void present(const Frame& frame,
     log_stats("last 600", sWindowStats);
     sWindowStats = {};
   }
+}
+
+bool dual_display_requested() noexcept {
+  static const bool on = [] {
+    const char* v = std::getenv("MKW_DUAL_DISPLAY");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+  }();
+  return on;
+}
+
+bool is_split_source(const webgpu::TextureWithSampler& source, float windowAspect) noexcept {
+  if (!window::dual_canvas() || source.size.width == 0 || source.size.height == 0) {
+    return false;
+  }
+  const float aspect = windowAspect > 0.f ? windowAspect : 16.f / 9.f;
+  return static_cast<float>(source.size.width) / static_cast<float>(source.size.height) > 1.5f * aspect;
+}
+
+webgpu::TextureWithSampler half_of(const wgpu::CommandEncoder& encoder, const webgpu::TextureWithSampler& source,
+                                   int half) noexcept {
+  const uint32_t width = source.size.width / 2;
+  const uint32_t height = source.size.height;
+  if (!source.texture || width == 0 || height == 0) {
+    return source;
+  }
+  auto& out = sHalves[half != 0 ? 1 : 0];
+  if (!out.texture || out.size.width != width || out.size.height != height || out.format != source.format) {
+    const wgpu::TextureDescriptor descriptor{
+        .label = half != 0 ? "Dual display right half" : "Dual display left half",
+        .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst | wgpu::TextureUsage::CopySrc |
+                 wgpu::TextureUsage::RenderAttachment,
+        .dimension = wgpu::TextureDimension::e2D,
+        .size = {.width = width, .height = height, .depthOrArrayLayers = 1},
+        .format = source.format,
+        .mipLevelCount = 1,
+        .sampleCount = 1,
+    };
+    out.texture = g_device.CreateTexture(&descriptor);
+    out.view = out.texture.CreateView();
+    out.size = {.width = width, .height = height, .depthOrArrayLayers = 1};
+    out.format = source.format;
+    Log.info("Dual display: {} half {}x{}", half != 0 ? "right" : "left", width, height);
+  }
+  out.sampler = source.sampler;
+  const wgpu::TexelCopyTextureInfo src{
+      .texture = source.texture,
+      .origin = {.x = half != 0 ? width : 0u, .y = 0, .z = 0},
+  };
+  const wgpu::TexelCopyTextureInfo dst{.texture = out.texture};
+  const wgpu::Extent3D extent{.width = width, .height = height, .depthOrArrayLayers = 1};
+  encoder.CopyTextureToTexture(&src, &dst, &extent);
+  return out;
 }
 
 } // namespace aurora::mirror

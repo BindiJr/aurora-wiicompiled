@@ -72,6 +72,9 @@ std::atomic_int g_presentAspectWidth{0};
 std::atomic_int g_presentAspectHeight{0};
 // Display copy source size in logical pixels, packed width << 32 | height (0 until the first copy).
 std::atomic_uint64_t g_displayCopySource{0};
+// Dual display (doc 87, L5): while on, the game renders a double-wide image (two window-shaped halves side
+// by side); the player window shows the left half and the mirror window the right half.
+std::atomic_bool g_dualCanvas{false};
 AuroraWindowSize g_windowSize;
 std::vector<AuroraEvent> g_events;
 std::deque<std::string> g_eventStrings;
@@ -299,6 +302,15 @@ Vec2<int> frame_buffer_size(int nativeW, int nativeH, float scale, Vec2<int>& sh
   float aspect = shown_aspect(nativeW, nativeH);
   if (aspect <= 0.f && baseW > 0 && baseH > 0) {
     aspect = static_cast<float>(baseW) / static_cast<float>(baseH);
+  }
+  if (g_dualCanvas.load(std::memory_order_acquire)) {
+    // Two halves of the window's shown shape side by side: the render (and so the display copy) is twice as
+    // wide; each half lands on its window one pixel to one pixel as before.
+    nativeW *= 2;
+    shown.x = nativeW;
+    if (aspect > 0.f) {
+      aspect *= 2.f;
+    }
   }
   if (aspect > 0.f) {
     // Same fit as webgpu::calculate_present_viewport_for_aspect.
@@ -1273,6 +1285,16 @@ void unlock_present_aspect_ratio() {
   g_presentAspectHeight.store(0, std::memory_order_release);
   request_frame_buffer_resize();
 }
+
+void set_dual_canvas(bool on) noexcept {
+  if (g_dualCanvas.exchange(on, std::memory_order_acq_rel) == on) {
+    return;
+  }
+  Log.info("Dual display canvas {}", on ? "on (double-wide render: left half here, right half on the mirror)" : "off");
+  request_frame_buffer_resize();
+}
+
+bool dual_canvas() noexcept { return g_dualCanvas.load(std::memory_order_acquire); }
 
 void set_display_copy_source(uint32_t width, uint32_t height) noexcept {
   const uint64_t packed = (static_cast<uint64_t>(width) << 32) | height;

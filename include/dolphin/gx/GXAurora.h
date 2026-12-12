@@ -201,6 +201,13 @@ void AuroraGetRenderSize(u32* width, u32* height);
 void AuroraGetSurfaceSize(u32* width, u32* height);
 
 /**
+ * Dual display (doc 87): renders a double-wide image (twice the window's width; AuroraGetSurfaceSize reports it)
+ * whose left half the player window shows and whose right half the mirror window shows. Takes effect at the next
+ * frame boundary.
+ */
+void AuroraSetDualCanvas(bool on);
+
+/**
  * Marks the calling thread as the GX producer when it is not the main thread, so GX resource
  * destructions it issues stay in command-stream order.
  */
