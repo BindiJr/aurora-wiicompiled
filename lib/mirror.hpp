@@ -35,14 +35,14 @@ struct Frame {
   bool black = false;
   float brightness = 1.f;
   float aspect = 0.f; // 0: the source's own aspect
-  bool rightHalf = false; // dual display (doc 87): show only the right half of a double-wide source
+  bool rightHalf = false; // dual display (doc 91): show only the right half of a double-wide source
 };
 // Render worker, after the native present. `capture` (may be empty) is given an offscreen copy of the mirror
 // image in the mirror's encoder before it is submitted, for test captures.
 void present(const Frame& frame,
              const std::function<void(const wgpu::CommandEncoder&, const webgpu::TextureWithSampler&)>& capture) noexcept;
 
-// Dual display (doc 87, L5): MKW_DUAL_DISPLAY=1 opens the mirror window too, and the runtime then renders races
+// Dual display (doc 91, L5): MKW_DUAL_DISPLAY=1 opens the mirror window too, and the runtime then renders races
 // double-wide (window::set_dual_canvas): the player window shows the left half, the mirror the right half.
 bool dual_display_requested() noexcept;
 // Render worker: whether a present source is a double-wide image to split (dual canvas on and the source at

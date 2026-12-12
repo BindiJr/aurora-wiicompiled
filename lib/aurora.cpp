@@ -898,7 +898,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
   const auto surfaceHeight = webgpu::g_graphicsConfig.surfaceConfiguration.height;
   float presentAspect = 0.f;
   const bool hasPresentAspect = window::get_present_aspect_ratio(presentAspect);
-  // Dual display (doc 87): a double-wide frame; this window shows its left half, the mirror its right half.
+  // Dual display (doc 91): a double-wide frame; this window shows its left half, the mirror its right half.
   const bool splitSource = mirror::is_split_source(
       presentSource, hasPresentAspect ? presentAspect
                      : surfaceHeight != 0 ? static_cast<float>(surfaceWidth) / static_cast<float>(surfaceHeight)

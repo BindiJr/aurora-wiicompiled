@@ -201,7 +201,7 @@ void AuroraGetRenderSize(u32* width, u32* height);
 void AuroraGetSurfaceSize(u32* width, u32* height);
 
 /**
- * Dual display (doc 87): renders a double-wide image (twice the window's width; AuroraGetSurfaceSize reports it)
+ * Dual display (doc 91): renders a double-wide image (twice the window's width; AuroraGetSurfaceSize reports it)
  * whose left half the player window shows and whose right half the mirror window shows. Takes effect at the next
  * frame boundary.
  */

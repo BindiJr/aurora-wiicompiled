@@ -108,7 +108,7 @@ const char* switch_value() noexcept {
   if (v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0) {
     return v;
   }
-  // Dual display (doc 87) needs the second window: the default mode unless MKW_MIRROR_WINDOW names one.
+  // Dual display (doc 91) needs the second window: the default mode unless MKW_MIRROR_WINDOW names one.
   return dual_display_requested() ? "1" : nullptr;
 }
 

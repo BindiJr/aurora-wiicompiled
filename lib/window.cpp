@@ -72,7 +72,7 @@ std::atomic_int g_presentAspectWidth{0};
 std::atomic_int g_presentAspectHeight{0};
 // Display copy source size in logical pixels, packed width << 32 | height (0 until the first copy).
 std::atomic_uint64_t g_displayCopySource{0};
-// Dual display (doc 87, L5): while on, the game renders a double-wide image (two window-shaped halves side
+// Dual display (doc 91, L5): while on, the game renders a double-wide image (two window-shaped halves side
 // by side); the player window shows the left half and the mirror window the right half.
 std::atomic_bool g_dualCanvas{false};
 AuroraWindowSize g_windowSize;
