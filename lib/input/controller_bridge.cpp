@@ -125,7 +125,7 @@ void on_frame(uint8_t type, const uint8_t* p, size_t n) {
     w.triggers[0] = read16(&p[19]);
     w.triggers[1] = read16(&p[21]);
     ++w.stateCount;
-  } else if (type == kPadDown && n == 2) {
+  } else if (type == kPadDown && (n == 2 || n == 3)) { // 3 from firmware 0.2 on (the HCI reason)
     w.up = false;
   }
 }
