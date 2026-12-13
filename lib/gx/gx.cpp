@@ -282,11 +282,18 @@ gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcep
 
   const auto x = draw_half::x_map(static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth), targetWidth);
   const float scaleY = static_cast<float>(targetHeight) / static_cast<float>(logicalFbHeight);
+  gfx::Viewport lv = logicalViewport;
+  if (const auto& r = draw_half::gRemap; r.on) {
+    lv.left = lv.left * r.scale + r.ox * static_cast<float>(logicalFbWidth);
+    lv.top = lv.top * r.scale + r.oy * static_cast<float>(logicalFbHeight);
+    lv.width *= r.scale;
+    lv.height *= r.scale;
+  }
   return {
-      .left = logicalViewport.left * x.scale + x.offset,
-      .top = logicalViewport.top * scaleY,
-      .width = logicalViewport.width * x.scale,
-      .height = logicalViewport.height * scaleY,
+      .left = lv.left * x.scale + x.offset,
+      .top = lv.top * scaleY,
+      .width = lv.width * x.scale,
+      .height = lv.height * scaleY,
       .znear = logicalViewport.znear,
       .zfar = logicalViewport.zfar,
   };
@@ -306,10 +313,20 @@ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept 
   const auto x = draw_half::x_map(static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth), targetWidth);
   const float scaleY = static_cast<float>(targetHeight) / static_cast<float>(logicalFbHeight);
 
-  const float left = static_cast<float>(logicalScissor.x) * x.scale + x.offset;
-  const float top = static_cast<float>(logicalScissor.y) * scaleY;
-  const float right = static_cast<float>(logicalScissor.x + logicalScissor.width) * x.scale + x.offset;
-  const float bottom = static_cast<float>(logicalScissor.y + logicalScissor.height) * scaleY;
+  float sl = static_cast<float>(logicalScissor.x), st = static_cast<float>(logicalScissor.y);
+  float sr = static_cast<float>(logicalScissor.x + logicalScissor.width);
+  float sb = static_cast<float>(logicalScissor.y + logicalScissor.height);
+  if (const auto& r = draw_half::gRemap; r.on) {
+    const float ox = r.ox * static_cast<float>(logicalFbWidth), oy = r.oy * static_cast<float>(logicalFbHeight);
+    sl = sl * r.scale + ox;
+    sr = sr * r.scale + ox;
+    st = st * r.scale + oy;
+    sb = sb * r.scale + oy;
+  }
+  const float left = sl * x.scale + x.offset;
+  const float top = st * scaleY;
+  const float right = sr * x.scale + x.offset;
+  const float bottom = sb * scaleY;
 
   // Pixel-center rule, matching how the rasterizer fills a viewport-mapped quad over the same rect.
   const auto mappedLeft = std::clamp(static_cast<int32_t>(std::ceil(left - 0.5f)), x.lo, x.hi);
@@ -465,6 +482,18 @@ void set_draw_half(int32_t half) noexcept {
     return;
   }
   draw_half::gHalf = half;
+  g_gxState.dirty |= DirtyUniform;
+  set_logical_viewport(g_gxState.logicalViewport);
+  set_logical_scissor(g_gxState.logicalScissor);
+}
+
+void set_draw_remap(float scale, float ox, float oy) noexcept {
+  const draw_half::Remap r = scale > 0.f ? draw_half::Remap{true, scale, ox, oy} : draw_half::Remap{};
+  const auto& c = draw_half::gRemap;
+  if (r.on == c.on && r.scale == c.scale && r.ox == c.ox && r.oy == c.oy) {
+    return;
+  }
+  draw_half::gRemap = r;
   g_gxState.dirty |= DirtyUniform;
   set_logical_viewport(g_gxState.logicalViewport);
   set_logical_scissor(g_gxState.logicalScissor);

@@ -67,6 +67,7 @@ namespace aurora::gx {
 GXState g_gxState{};
 void set_viewport_policy(AuroraViewportPolicy policy) noexcept {}
 void set_draw_half(int32_t half) noexcept {}
+void set_draw_remap(float scale, float ox, float oy) noexcept {}
 } // namespace aurora::gx
 
 namespace aurora::vi {

@@ -159,6 +159,12 @@ extern "C" {
  * usual). Doc 92, stage 2: two TV pages drawn into one frame (lib/gx/draw_half.hpp, AuroraSetCanvasHalves).
  */
 #define GX_AURORA_DRAW_HALF 0x0064
+/**
+ * A remap of what is drawn next (f32 scale, f32 ox, f32 oy: the logical framebuffer's x, y as fractions of its size to
+ * x * scale + ox, y * scale + oy; scale <= 0 ends it). Doc 92 stage 2: the other TV's players in a strip
+ * (lib/gx/draw_half.hpp).
+ */
+#define GX_AURORA_DRAW_REMAP 0x0065
 
 #define GX2_SET_POLYGON_OFFSET 0x1000
 
@@ -223,6 +229,9 @@ void AuroraSetCanvasHalves(bool on);
  * it as usual (-1).
  */
 void GXSetDrawHalf(s32 half);
+
+/** Sends GX_AURORA_DRAW_REMAP (see there); scale <= 0 ends the remap. */
+void GXSetDrawRemap(f32 scale, f32 ox, f32 oy);
 
 /**
  * The number of displays connected now (SDL_GetDisplays), at least 1. Doc 92: Screen Settings is offered with two.

@@ -26,6 +26,15 @@ struct XMap {
   float offset = 0.f;
   int32_t lo = 0, hi = 0;
 };
+// A remap of what is drawn next (GXSetDrawRemap, GX_AURORA_DRAW_REMAP): the logical framebuffer's x, y (as fractions
+// of its size) to x * scale + ox, y * scale + oy, before the half's mapping. The runtime draws the other TV's players'
+// controls shrunk into a strip with it (doc 92 7.10). Off (the default) changes nothing.
+struct Remap {
+  bool on = false;
+  float scale = 1.f, ox = 0.f, oy = 0.f;
+};
+inline Remap gRemap{};
+
 inline XMap x_map(float scaleX, uint32_t targetWidth) noexcept {
   if (gHalf < 0) {
     return {scaleX, 0.f, 0, static_cast<int32_t>(targetWidth)};

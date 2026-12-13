@@ -1977,6 +1977,11 @@ void handle_aurora(ByteReader& reader) noexcept {
     bloom::set_phase(reader.read<u32>());
   } else if (subCmd == GX_AURORA_DRAW_HALF) {
     set_draw_half(static_cast<s32>(reader.read<u32>()));
+  } else if (subCmd == GX_AURORA_DRAW_REMAP) {
+    const f32 scale = reader.read<f32>();
+    const f32 ox = reader.read<f32>();
+    const f32 oy = reader.read<f32>();
+    set_draw_remap(scale, ox, oy);
   } else if (subCmd == GX_AURORA_SHADOW_STRENGTH) {
     const f32 strength = reader.read<f32>();
     if (strength != shadow_fade::gStrength) {

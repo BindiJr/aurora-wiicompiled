@@ -84,6 +84,13 @@ void GXSetDrawHalf(s32 half) {
   GX_WRITE_U32(static_cast<u32>(half));
 }
 
+void GXSetDrawRemap(f32 scale, f32 ox, f32 oy) {
+  GX_WRITE_AURORA(GX_AURORA_DRAW_REMAP);
+  GX_WRITE_F32(scale);
+  GX_WRITE_F32(ox);
+  GX_WRITE_F32(oy);
+}
+
 u32 AuroraDisplayCount() { return aurora::window::display_count(); }
 
 void AuroraGXSync() {
