@@ -160,8 +160,8 @@ extern "C" {
  */
 #define GX_AURORA_DRAW_HALF 0x0064
 /**
- * A remap of what is drawn next (f32 scale, f32 ox, f32 oy: the logical framebuffer's x, y as fractions of its size to
- * x * scale + ox, y * scale + oy; scale <= 0 ends it). Doc 92 stage 2: the other TV's players in a strip
+ * A remap of what is drawn next (f32 scale, f32 ox, f32 oy: a point at fraction u, v of the viewport set when it starts
+ * goes to u * scale + ox, v * scale + oy of it; scale <= 0 ends it). Doc 92 stage 2: the other TV's players in a strip
  * (lib/gx/draw_half.hpp).
  */
 #define GX_AURORA_DRAW_REMAP 0x0065

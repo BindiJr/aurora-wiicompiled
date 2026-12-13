@@ -284,8 +284,8 @@ gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcep
   const float scaleY = static_cast<float>(targetHeight) / static_cast<float>(logicalFbHeight);
   gfx::Viewport lv = logicalViewport;
   if (const auto& r = draw_half::gRemap; r.on) {
-    lv.left = lv.left * r.scale + r.ox * static_cast<float>(logicalFbWidth);
-    lv.top = lv.top * r.scale + r.oy * static_cast<float>(logicalFbHeight);
+    lv.left = r.x(lv.left);
+    lv.top = r.y(lv.top);
     lv.width *= r.scale;
     lv.height *= r.scale;
   }
@@ -317,11 +317,10 @@ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept 
   float sr = static_cast<float>(logicalScissor.x + logicalScissor.width);
   float sb = static_cast<float>(logicalScissor.y + logicalScissor.height);
   if (const auto& r = draw_half::gRemap; r.on) {
-    const float ox = r.ox * static_cast<float>(logicalFbWidth), oy = r.oy * static_cast<float>(logicalFbHeight);
-    sl = sl * r.scale + ox;
-    sr = sr * r.scale + ox;
-    st = st * r.scale + oy;
-    sb = sb * r.scale + oy;
+    sl = r.x(sl);
+    sr = r.x(sr);
+    st = r.y(st);
+    sb = r.y(sb);
   }
   const float left = sl * x.scale + x.offset;
   const float top = st * scaleY;
@@ -488,9 +487,14 @@ void set_draw_half(int32_t half) noexcept {
 }
 
 void set_draw_remap(float scale, float ox, float oy) noexcept {
-  const draw_half::Remap r = scale > 0.f ? draw_half::Remap{true, scale, ox, oy} : draw_half::Remap{};
+  draw_half::Remap r{};
+  if (scale > 0.f) {
+    const auto& v = g_gxState.logicalViewport;
+    r = {true, scale, ox, oy, v.left, v.top, std::max(v.width, 1.f), std::max(v.height, 1.f)};
+  }
   const auto& c = draw_half::gRemap;
-  if (r.on == c.on && r.scale == c.scale && r.ox == c.ox && r.oy == c.oy) {
+  if (r.on == c.on && r.scale == c.scale && r.ox == c.ox && r.oy == c.oy && r.left == c.left && r.top == c.top &&
+      r.width == c.width && r.height == c.height) {
     return;
   }
   draw_half::gRemap = r;

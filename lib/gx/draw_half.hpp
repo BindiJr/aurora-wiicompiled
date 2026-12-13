@@ -26,12 +26,17 @@ struct XMap {
   float offset = 0.f;
   int32_t lo = 0, hi = 0;
 };
-// A remap of what is drawn next (GXSetDrawRemap, GX_AURORA_DRAW_REMAP): the logical framebuffer's x, y (as fractions
-// of its size) to x * scale + ox, y * scale + oy, before the half's mapping. The runtime draws the other TV's players'
-// controls shrunk into a strip with it (doc 92 7.10). Off (the default) changes nothing.
+// A remap of what is drawn next (GXSetDrawRemap, GX_AURORA_DRAW_REMAP), in the frame of the viewport set when it
+// starts (the 2D layer's, 608 x 456 in a 640 x 528 framebuffer on the menus): a point at fraction u, v of that
+// viewport goes to u * scale + ox, v * scale + oy of it, before the half's mapping. Viewports and scissors set while
+// it is on (a 3D kart's) move with it. The runtime draws the other TV's players' controls shrunk into a strip with it
+// (doc 92 7.10). Off (the default) changes nothing.
 struct Remap {
   bool on = false;
   float scale = 1.f, ox = 0.f, oy = 0.f;
+  float left = 0.f, top = 0.f, width = 1.f, height = 1.f; // the frame (logical framebuffer units)
+  float x(float v) const noexcept { return left + (v - left) * scale + ox * width; }
+  float y(float v) const noexcept { return top + (v - top) * scale + oy * height; }
 };
 inline Remap gRemap{};
 
