@@ -1,3 +1,4 @@
+#include "../../gx/draw_half.hpp"
 #include "dolphin/gx/GXAurora.h"
 
 #include <limits>
@@ -52,7 +53,9 @@ void AuroraGetSurfaceSize(u32* width, u32* height) {
   const auto windowSize = aurora::window::get_window_size();
   if (width != nullptr) {
     // Dual display: the game's canvas is the double-wide image (two windows' worth side by side).
-    *width = windowSize.native_fb_width * (aurora::window::dual_canvas() ? 2u : 1u);
+    // (Not while the canvas is in halves: each half is the game's whole page, draw_half.hpp.)
+    const bool doubled = aurora::window::dual_canvas() && !aurora::gx::draw_half::gCanvasHalves.load(std::memory_order_acquire);
+    *width = windowSize.native_fb_width * (doubled ? 2u : 1u);
   }
   if (height != nullptr) {
     *height = windowSize.native_fb_height;
@@ -70,6 +73,16 @@ void AuroraGetRenderSize(u32* width, u32* height) {
 }
 
 void AuroraSetDualCanvas(bool on) { aurora::window::set_dual_canvas(on); }
+
+void AuroraSetCanvasHalves(bool on) {
+  aurora::gx::draw_half::gCanvasHalves.store(on, std::memory_order_release);
+  aurora::window::set_dual_canvas(on);
+}
+
+void GXSetDrawHalf(s32 half) {
+  GX_WRITE_AURORA(GX_AURORA_DRAW_HALF);
+  GX_WRITE_U32(static_cast<u32>(half));
+}
 
 u32 AuroraDisplayCount() { return aurora::window::display_count(); }
 

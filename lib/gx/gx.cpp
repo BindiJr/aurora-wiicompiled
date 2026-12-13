@@ -1,3 +1,4 @@
+#include "draw_half.hpp"
 #include "gx.hpp"
 
 #include "pipeline.hpp"
@@ -279,12 +280,12 @@ gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcep
     return logicalViewport;
   }
 
-  const float scaleX = static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth);
+  const auto x = draw_half::x_map(static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth), targetWidth);
   const float scaleY = static_cast<float>(targetHeight) / static_cast<float>(logicalFbHeight);
   return {
-      .left = logicalViewport.left * scaleX,
+      .left = logicalViewport.left * x.scale + x.offset,
       .top = logicalViewport.top * scaleY,
-      .width = logicalViewport.width * scaleX,
+      .width = logicalViewport.width * x.scale,
       .height = logicalViewport.height * scaleY,
       .znear = logicalViewport.znear,
       .zfar = logicalViewport.zfar,
@@ -302,20 +303,18 @@ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept 
     return logicalScissor;
   }
 
-  const float scaleX = static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth);
+  const auto x = draw_half::x_map(static_cast<float>(targetWidth) / static_cast<float>(logicalFbWidth), targetWidth);
   const float scaleY = static_cast<float>(targetHeight) / static_cast<float>(logicalFbHeight);
 
-  const float left = static_cast<float>(logicalScissor.x) * scaleX;
+  const float left = static_cast<float>(logicalScissor.x) * x.scale + x.offset;
   const float top = static_cast<float>(logicalScissor.y) * scaleY;
-  const float right = static_cast<float>(logicalScissor.x + logicalScissor.width) * scaleX;
+  const float right = static_cast<float>(logicalScissor.x + logicalScissor.width) * x.scale + x.offset;
   const float bottom = static_cast<float>(logicalScissor.y + logicalScissor.height) * scaleY;
 
   // Pixel-center rule, matching how the rasterizer fills a viewport-mapped quad over the same rect.
-  const auto mappedLeft =
-      std::clamp(static_cast<int32_t>(std::ceil(left - 0.5f)), 0, static_cast<int32_t>(targetWidth));
+  const auto mappedLeft = std::clamp(static_cast<int32_t>(std::ceil(left - 0.5f)), x.lo, x.hi);
   const auto mappedTop = std::clamp(static_cast<int32_t>(std::ceil(top - 0.5f)), 0, static_cast<int32_t>(targetHeight));
-  const auto mappedRight =
-      std::clamp(static_cast<int32_t>(std::ceil(right - 0.5f)), mappedLeft, static_cast<int32_t>(targetWidth));
+  const auto mappedRight = std::clamp(static_cast<int32_t>(std::ceil(right - 0.5f)), mappedLeft, x.hi);
   const auto mappedBottom =
       std::clamp(static_cast<int32_t>(std::ceil(bottom - 0.5f)), mappedTop, static_cast<int32_t>(targetHeight));
 
@@ -457,6 +456,18 @@ void set_logical_scissor(const gfx::ClipRect& scissor) noexcept {
   if (has_scissor_offset()) {
     set_render_viewport(mapped_render_viewport());
   }
+}
+
+// GX_AURORA_DRAW_HALF (draw_half.hpp): the half of the double-wide canvas the next draws go to; the viewport and
+// scissor set now are mapped again.
+void set_draw_half(int32_t half) noexcept {
+  if (half == draw_half::gHalf) {
+    return;
+  }
+  draw_half::gHalf = half;
+  g_gxState.dirty |= DirtyUniform;
+  set_logical_viewport(g_gxState.logicalViewport);
+  set_logical_scissor(g_gxState.logicalScissor);
 }
 
 void set_render_scissor(const gfx::ClipRect& scissor) noexcept {

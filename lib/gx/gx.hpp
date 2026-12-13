@@ -483,6 +483,7 @@ gfx::ClipRect mapped_render_scissor() noexcept;
 void set_logical_viewport(const gfx::Viewport& viewport) noexcept;
 void set_render_viewport(const gfx::Viewport& viewport) noexcept;
 void set_logical_scissor(const gfx::ClipRect& scissor) noexcept;
+void set_draw_half(int32_t half) noexcept; // draw_half.hpp
 void set_render_scissor(const gfx::ClipRect& scissor) noexcept;
 void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept;
 void copy_disp(GXBool clear, u32 copyControl) noexcept;

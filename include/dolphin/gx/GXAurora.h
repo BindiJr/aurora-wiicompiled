@@ -154,6 +154,11 @@ extern "C" {
  * (0 = build the glow texture, 2 = add it to the screen, 0xFF = outside), bit 8 = trace it (testing only).
  */
 #define GX_AURORA_BLOOM_PHASE 0x0063
+/**
+ * The half of the double-wide canvas the next draws go to (s32 payload: 0 left, 1 right, -1 the whole canvas as
+ * usual). Doc 92, stage 2: two TV pages drawn into one frame (lib/gx/draw_half.hpp, AuroraSetCanvasHalves).
+ */
+#define GX_AURORA_DRAW_HALF 0x0064
 
 #define GX2_SET_POLYGON_OFFSET 0x1000
 
@@ -206,6 +211,18 @@ void AuroraGetSurfaceSize(u32* width, u32* height);
  * frame boundary.
  */
 void AuroraSetDualCanvas(bool on);
+
+/**
+ * Doc 92, stage 2: the dual canvas on (AuroraSetDualCanvas) while the game keeps seeing a single-wide surface
+ * (AuroraGetSurfaceSize), for a frame drawn twice, once into each half (GXSetDrawHalf). Off turns the canvas off too.
+ */
+void AuroraSetCanvasHalves(bool on);
+
+/**
+ * Sends GX_AURORA_DRAW_HALF: the next draws go to half `half` (0 left, 1 right) of the double-wide canvas, or across
+ * it as usual (-1).
+ */
+void GXSetDrawHalf(s32 half);
 
 /**
  * The number of displays connected now (SDL_GetDisplays), at least 1. Doc 92: Screen Settings is offered with two.
