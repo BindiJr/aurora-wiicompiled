@@ -1347,7 +1347,24 @@ AuroraRenderSize render_size_for_scale(float scale) noexcept {
   return result;
 }
 
+namespace {
+// The runtime's one-display preview of the two-display flow (doc 92): a double-wide frame with no mirror window
+// is shown whole, two window-shaped halves side by side, so its picture is twice as wide as the window's.
+bool preview_double_wide() noexcept { return dual_canvas() && !mirror::dual_display_requested(); }
+} // namespace
+
 bool get_present_aspect_ratio(float& aspect) noexcept {
+  if (preview_double_wide()) {
+    if (!get_single_present_aspect_ratio(aspect)) {
+      return false; // (the viewport then follows the frame's own size, which is already double-wide)
+    }
+    aspect *= 2.f;
+    return true;
+  }
+  return get_single_present_aspect_ratio(aspect);
+}
+
+bool get_single_present_aspect_ratio(float& aspect) noexcept {
   if (g_forceAspect169.load(std::memory_order_acquire)) {
     aspect = 16.f / 9.f;
     return true;
