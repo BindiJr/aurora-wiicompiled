@@ -29,6 +29,10 @@ using webgpu::g_queue;
 // --- Main thread ---
 SDL_Window* sWindow = nullptr;
 bool sStartHidden = false;
+bool sTried = false; // initialize ran (a failed or closed mirror is not opened again)
+
+// --- Any thread -> main thread ---
+std::atomic<bool> sRuntimeDual{false}; // the runtime asked for two displays (request_dual_display)
 
 // --- Main thread -> render worker ---
 std::atomic<bool> sEnabled{false};        // the worker may use the surface
@@ -276,11 +280,12 @@ void encode_pass(const wgpu::CommandEncoder& encoder, const wgpu::TextureView& t
 } // namespace
 
 void initialize(bool startHidden) noexcept {
+  sStartHidden = startHidden;
   const char* value = switch_value();
   if (value == nullptr) {
     return;
   }
-  sStartHidden = startHidden;
+  sTried = true;
   if (!g_device || !webgpu::g_instance) {
     Log.warn("Mirror: no GPU device; mirror off");
     return;
@@ -402,6 +407,11 @@ bool handle_event(const SDL_Event& event) noexcept {
 }
 
 void pump() noexcept {
+  // Two displays asked for during the game (doc 92 7.12, "How many screens?"): the window opens now, once.
+  if (!sTried && sWindow == nullptr && sRuntimeDual.load(std::memory_order_acquire)) {
+    initialize(sStartHidden);
+    show();
+  }
   if (sWindow != nullptr && sReleased.load(std::memory_order_acquire)) {
     SDL_DestroyWindow(sWindow);
     sWindow = nullptr;
@@ -531,7 +541,13 @@ bool dual_display_requested() noexcept {
     const char* v = std::getenv("MKW_DUAL_DISPLAY");
     return v != nullptr && std::strcmp(v, "1") == 0;
   }();
-  return on;
+  return on || sRuntimeDual.load(std::memory_order_acquire);
+}
+
+void request_dual_display(bool on) noexcept {
+  if (sRuntimeDual.exchange(on, std::memory_order_acq_rel) != on) {
+    Log.info("Dual display: {} by the game", on ? "asked for" : "no longer asked for");
+  }
 }
 
 bool is_split_source(const webgpu::TextureWithSampler& source, float windowAspect) noexcept {

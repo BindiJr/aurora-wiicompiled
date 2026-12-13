@@ -45,6 +45,10 @@ void present(const Frame& frame,
 // Dual display (doc 91, L5): MKW_DUAL_DISPLAY=1 opens the mirror window too, and the runtime then renders races
 // double-wide (window::set_dual_canvas): the player window shows the left half, the mirror the right half.
 bool dual_display_requested() noexcept;
+// Any thread: the game's choice of two displays (doc 92 7.12, "How many screens?"), as MKW_DUAL_DISPLAY=1 but from
+// the menus. On opens the mirror window at the next event poll if it never opened; off leaves it open (it then shows
+// the whole picture, as an audience mirror) and races single-wide.
+void request_dual_display(bool on) noexcept;
 // Render worker: whether a present source is a double-wide image to split (dual canvas on and the source at
 // least 1.5x as wide as a window-shaped one; `windowAspect` 0 means 16:9).
 bool is_split_source(const webgpu::TextureWithSampler& source, float windowAspect) noexcept;

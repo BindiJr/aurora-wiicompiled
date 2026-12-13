@@ -239,6 +239,12 @@ void GXSetDrawRemap(f32 scale, f32 ox, f32 oy);
 u32 AuroraDisplayCount(void);
 
 /**
+ * Doc 92 7.12: the game picked two displays ("How many screens?"), as MKW_DUAL_DISPLAY=1 does at start-up: the second
+ * display's window opens if it never did, and a double-wide race splits across the two windows.
+ */
+void AuroraSetDualDisplayRequested(bool on);
+
+/**
  * Marks the calling thread as the GX producer when it is not the main thread, so GX resource
  * destructions it issues stay in command-stream order.
  */

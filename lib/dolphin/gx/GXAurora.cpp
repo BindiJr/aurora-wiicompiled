@@ -6,6 +6,9 @@
 #include "__gx.h"
 #include "gx.hpp"
 #include "../../window.hpp"
+#ifdef AURORA_ENABLE_GX
+#include "../../mirror.hpp"
+#endif
 
 #include "../../gfx/readback/readback.hpp"
 #include "../../gx/fifo.hpp"
@@ -92,6 +95,14 @@ void GXSetDrawRemap(f32 scale, f32 ox, f32 oy) {
 }
 
 u32 AuroraDisplayCount() { return aurora::window::display_count(); }
+
+void AuroraSetDualDisplayRequested(bool on) {
+#ifdef AURORA_ENABLE_GX
+  aurora::mirror::request_dual_display(on);
+#else
+  (void)on;
+#endif
+}
 
 void AuroraGXSync() {
   GXFlush();
