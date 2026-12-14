@@ -10,6 +10,7 @@
 #include "gx_fmt.hpp"
 #include "shader_info.hpp"
 
+#include <cstddef>
 #include <cstring>
 
 #include <tracy/Tracy.hpp>
@@ -90,10 +91,22 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   }
   const auto& pipeline = state.pipeline;
   const auto& resources = gfx::detail::resources();
-  if (!state.hasImmediates || std::memcmp(&state.immediates, &data.immediateData, sizeof(data.immediateData)) != 0) {
+  static_assert(offsetof(DrawImmediateData, vtxStart) == 0 && sizeof(DrawImmediateData::vtxStart) == 4);
+  constexpr size_t vtxStartBytes = sizeof(DrawImmediateData::vtxStart);
+  if (!state.hasImmediates) {
     pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
     state.immediates = data.immediateData;
     state.hasImmediates = true;
+  } else if (std::memcmp(&state.immediates, &data.immediateData, sizeof(data.immediateData)) != 0) {
+    // Immediates persist through the pass, so a draw that only moves its vertex range rewrites just that word.
+    const auto* previous = reinterpret_cast<const uint8_t*>(&state.immediates);
+    const auto* next = reinterpret_cast<const uint8_t*>(&data.immediateData);
+    if (std::memcmp(previous + vtxStartBytes, next + vtxStartBytes, sizeof(data.immediateData) - vtxStartBytes) == 0) {
+      pass.SetImmediates(0, &data.immediateData.vtxStart, vtxStartBytes);
+    } else {
+      pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
+    }
+    state.immediates = data.immediateData;
   }
   uint32_t uniformOffset = data.uniformRange.offset;
   if (const int slot = g_interpolationEncodeSlot; slot >= 0 && data.interpUniformBase != UINT32_MAX) {

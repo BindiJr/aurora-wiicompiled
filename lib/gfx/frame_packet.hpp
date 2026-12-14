@@ -215,6 +215,8 @@ struct FrameOp {
   EncoderTask* encoderTask = nullptr;
   ReadbackTask* readbackTask = nullptr;
   StagingHighWater highWater;
+  // Uploads queued after the previous op, the first being upload number textureUploadBase of the frame.
+  size_t textureUploadBase = 0;
   std::vector<const TextureUpload*> textureUploads;
 };
 

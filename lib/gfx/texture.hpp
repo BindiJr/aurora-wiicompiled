@@ -22,6 +22,10 @@ struct TextureUpload {
 void queue_texture_upload(TextureUpload upload);
 void queue_texture_upload_data(const uint8_t* data, uint32_t bytesPerRow, uint32_t rowsPerImage,
                                wgpu::TexelCopyTextureInfo tex, wgpu::Extent3D size);
+// Upload staging for callers that write texels in place: `rowsPerImage` rows at the copy pitch
+// AURORA_ALIGN(bytesPerRow, 256), with `range.offset` for the upload layout. Returns nullptr when the staging is
+// full. Queue the upload with queue_texture_upload once every row is written.
+uint8_t* map_texture_upload(uint32_t bytesPerRow, uint32_t rowsPerImage, Range& range);
 
 struct TextureFormatInfo {
   uint8_t blockWidth;

@@ -90,8 +90,15 @@ inline void write_f32(const float val) {
 // Overwrites an unpublished u32 previously written at the given offset.
 void patch_u32(uint32_t offset, uint32_t val);
 
-// Marks a complete draw and publishes when the configured draw batch is full.
+// Completed draws and display lists published together, unless a sync point comes first.
+inline constexpr uint32_t kDrawBatchSize = 8;
+
+// Marks a complete draw and publishes when the draw batch or unpublished bytes are full.
 void finish_draw() noexcept;
+
+// Marks a display list written to the FIFO. Lists that may hold a sync point, draw done or frame
+// buffer transition publish at once, the rest batch like draws.
+void finish_display_list(const void* data, uint32_t size) noexcept;
 
 // Makes commands written so far available to the FIFO processor.
 void publish() noexcept;

@@ -947,6 +947,8 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
                      const gfx::InterpolationReplay& replay) {
     const auto presentMode = webgpu::g_graphicsConfig.surfaceConfiguration.presentMode;
     const bool blockingPresent = presentMode == wgpu::PresentMode::Fifo || presentMode == wgpu::PresentMode::FifoRelaxed;
+    // A headless window never reaches the screen: render and submit as usual, but skip the acquire, blit and present.
+    const bool headless = window::is_headless();
     // The last present's Present call time, for the vblank pacer.
     uint64_t lastPresentCallNanos = 0;
     // `presentAt` is when the image should reach the surface (0: immediately). All GPU work,
@@ -963,6 +965,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
     const auto present = [&](wgpu::CommandEncoder& encoder, bool finalPresent, bool show, uint64_t presentAt,
                              bool reportNativeReady, uint64_t contentNanos) {
       lastPresentCallNanos = 0;
+      show = show && !headless;
       if (show && blockingPresent) {
         const wgpu::CommandBufferDescriptor sceneDescriptor{.label = "Scene command buffer"};
         const auto sceneCommands = encoder.Finish(&sceneDescriptor);

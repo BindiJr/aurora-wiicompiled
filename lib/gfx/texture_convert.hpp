@@ -72,5 +72,11 @@ ConvertedTexture convert_texture_palette(u32 textureFormat, uint32_t width, uint
                                          ArrayRef<uint8_t> textureData, GXTlutFmt tlutFormat, uint16_t tlutEntries,
                                          ArrayRef<uint8_t> tlutData);
 ConvertedTexture convert_tlut(u32 format, uint32_t width, ArrayRef<uint8_t> data);
+// Source bytes of one tiled GX_TF_I8 level, partial edge tiles included.
+size_t i8_tiled_size(uint32_t width, uint32_t height) noexcept;
+// Detiles one GX_TF_I8 level of i8_tiled_size bytes into `dst`, rows `rowPitch` bytes apart, as RGBA8 when `rgba`
+// is set and one byte per texel (R8) otherwise.
+void decode_i8_level(bool rgba, uint32_t width, uint32_t height, const uint8_t* data, uint8_t* dst,
+                     size_t rowPitch) noexcept;
 GXTexFmt tlut_texture_format(GXTlutFmt format) noexcept;
 } // namespace aurora::gfx

@@ -153,15 +153,18 @@ TEST_F(GXFifoTest, CommandsAfterFinalDrawRemainPendingUntilDrain) {
   aurora::gfx::g_testDrawCount = 0;
   aurora::gfx::g_testProcessedDrawCount.store(0, std::memory_order_relaxed);
 
-  GXBegin(GX_TRIANGLES, GX_VTXFMT0, 3);
-  GXPosition3u8(0, 1, 2);
-  GXPosition3u8(3, 4, 5);
-  GXPosition3u8(6, 7, 8);
-  GXEnd();
+  // One full batch, so the draws publish without a drain.
+  for (uint32_t i = 0; i < aurora::gx::fifo::kDrawBatchSize; ++i) {
+    GXBegin(GX_TRIANGLES, GX_VTXFMT0, 3);
+    GXPosition3u8(0, 1, 2);
+    GXPosition3u8(3, 4, 5);
+    GXPosition3u8(6, 7, 8);
+    GXEnd();
+  }
 
   const std::array<u8, 5> trailingBpWrite{GX_LOAD_BP_REG, 0x41, 0x12, 0x34, 0x56};
   aurora::gx::fifo::write_data(trailingBpWrite.data(), trailingBpWrite.size());
-  ASSERT_TRUE(wait_for(aurora::gfx::g_testProcessedDrawCount, 1));
+  ASSERT_TRUE(wait_for(aurora::gfx::g_testProcessedDrawCount, aurora::gx::fifo::kDrawBatchSize));
   EXPECT_FALSE(g_gxState.bpRegValid.test(0x41));
 
   aurora::gx::fifo::drain();
@@ -256,6 +259,53 @@ TEST_F(GXFifoTest, SetDrawDoneInDisplayListDispatchesWhenCalled) {
   GXCallDisplayList(displayList.data(), size);
   ASSERT_TRUE(wait_for(sDrawDoneCallbackCalled, true));
   EXPECT_TRUE(sDrawDoneCallbackSawProcessedCommand.load(std::memory_order_relaxed));
+
+  GXSetDrawDoneCallback(nullptr);
+  aurora::gx::fifo::drain();
+  aurora::gx::fifo::end_frame();
+}
+
+TEST_F(GXFifoTest, DisplayListWithoutSyncPointBatchesUntilDrain) {
+  std::array<u8, 64> displayList{};
+  aurora::gx::fifo::init();
+  aurora::gx::fifo::begin_frame();
+  GXClearVtxDesc();
+  GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+  GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_U8, 0);
+  aurora::gfx::g_testProcessedDrawCount.store(0, std::memory_order_relaxed);
+
+  GXBeginDisplayList(displayList.data(), static_cast<u32>(displayList.size()));
+  GXBegin(GX_TRIANGLES, GX_VTXFMT0, 3);
+  GXPosition3u8(0, 1, 2);
+  GXPosition3u8(3, 4, 5);
+  GXPosition3u8(6, 7, 8);
+  GXEnd();
+  const u32 size = GXEndDisplayList();
+
+  GXCallDisplayList(displayList.data(), size);
+  std::this_thread::sleep_for(std::chrono::milliseconds{20});
+  EXPECT_EQ(aurora::gfx::g_testProcessedDrawCount.load(std::memory_order_acquire), 0u);
+  aurora::gx::fifo::drain();
+  EXPECT_EQ(aurora::gfx::g_testProcessedDrawCount.load(std::memory_order_acquire), 1u);
+  aurora::gx::fifo::end_frame();
+}
+
+TEST_F(GXFifoTest, MaskedDrawDoneInDisplayListDispatchesWithoutDrain) {
+  std::array<u8, 32> displayList{};
+  // 0x60 aliases GX_LOAD_BP_REG (0x61) under GX_OPCODE_MASK (0xF8); reg 0x45 is draw-done.
+  displayList[0] = 0x60;
+  displayList[1] = 0x45;
+  displayList[2] = 0x00;
+  displayList[3] = 0x00;
+  displayList[4] = 0x02;
+
+  sDrawDoneCallbackCalled.store(false, std::memory_order_relaxed);
+  aurora::gx::fifo::init();
+  aurora::gx::fifo::begin_frame();
+  GXSetDrawDoneCallback(draw_done_callback);
+
+  GXCallDisplayList(displayList.data(), static_cast<u32>(displayList.size()));
+  ASSERT_TRUE(wait_for(sDrawDoneCallbackCalled, true));
 
   GXSetDrawDoneCallback(nullptr);
   aurora::gx::fifo::drain();
