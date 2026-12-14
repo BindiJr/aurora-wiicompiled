@@ -223,6 +223,8 @@ constexpr std::array<AuroraBackend, 0> PreferredBackendOrder{};
 #endif
 
 bool g_initialFrame = false;
+// Graphics setup can fail before the renderer exists; shutdown must not tear down what never started.
+bool g_gxInitialized = false;
 
 constexpr const char* backend_name(AuroraBackend backend) noexcept {
   switch (backend) {
@@ -367,7 +369,14 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   }
 
   if (!windowCreated) {
-    if (firstGraphicsError.empty()) {
+    if (const auto cpuAdapter = webgpu::ignored_cpu_adapter(); !cpuAdapter.empty()) {
+      // Only a software renderer (llvmpipe inside a Flatpak without the host's GPU driver) was found.
+      firstGraphicsError = fmt::format(
+          "No graphics card driver is available; only the software renderer {} was found. Install or update "
+          "your GPU driver. When running inside Flatpak, also install the Flatpak GL driver extension that "
+          "matches your host driver.",
+          cpuAdapter);
+    } else if (firstGraphicsError.empty()) {
       firstGraphicsError = "No supported graphics backend is available";
     }
     SDL_SetError("%s", firstGraphicsError.c_str());
@@ -425,6 +434,9 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   rmlui::initialize(size);
 #endif
 
+#ifdef AURORA_ENABLE_GX
+  g_gxInitialized = true;
+#endif
   // Shown once the graphics, the pipeline cache (which merges the shipped shader list on a first
   // run) and ImGui are set up: a visible window that doesn't answer Windows' messages for 5 s is
   // marked "not responding", and none of that work pumps them.
@@ -453,22 +465,25 @@ void shutdown() noexcept {
   video::shutdown();
   audio::shutdown();
 #ifdef AURORA_ENABLE_GX
-  gx::fifo::shutdown();
-  gfx::render_worker::synchronize();
-  mirror::shutdown();
+  if (g_gxInitialized) {
+    g_gxInitialized = false;
+    gx::fifo::shutdown();
+    gfx::render_worker::synchronize();
+    mirror::shutdown();
 #ifdef AURORA_ENABLE_RMLUI
-  rmlui::shutdown();
+    rmlui::shutdown();
 #endif
-  g_metalfxSlots = {};
-  g_metalfxPendingOutput = nullptr;
-  g_metalfxNextSlot = 0;
-  g_metalfxFailed = false;
-  g_metalfxRequested.store(false);
-  g_metalfxSupported.store(false);
-  g_metalfxStatus.store(AURORA_METALFX_DISABLED);
-  imgui::shutdown();
-  gfx::shutdown();
-  webgpu::shutdown();
+    g_metalfxSlots = {};
+    g_metalfxPendingOutput = nullptr;
+    g_metalfxNextSlot = 0;
+    g_metalfxFailed = false;
+    g_metalfxRequested.store(false);
+    g_metalfxSupported.store(false);
+    g_metalfxStatus.store(AURORA_METALFX_DISABLED);
+    imgui::shutdown();
+    gfx::shutdown();
+    webgpu::shutdown();
+  }
 #endif
   aurora_pad_cache_stop();
   gamepad::shutdown();
@@ -1128,7 +1143,8 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         {
           window::SurfaceLock surfaceLock;
 
-          if (window::is_presentable()) {
+          // Another thread may have released the surface since it was checked above.
+          if (window::is_presentable() && g_surface) {
             presentCallNanos = gfx::presentation::now_nanos();
             rprof::Scope profile{rprof::RwPresent};
             status = g_surface.Present();
@@ -1173,7 +1189,8 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           break;
         case wgpu::SurfaceGetCurrentTextureStatus::Error:
           Log.warn("Surface texture is {}, dropping surface", magic_enum::enum_name(surfaceStatus));
-          g_surface = {};
+          // Other threads read and reconfigure the surface under the surface lock.
+          webgpu::drop_surface();
           break;
         default:
           if (!window::is_presentable()) {

@@ -1489,6 +1489,32 @@ bool uniform_space_available(size_t length, size_t count, size_t reserve) noexce
   return false;
 }
 
+namespace {
+// Whether `length` bytes fit after padding the region to `alignment`. A mapped staging region cannot grow,
+// so filling it past capacity would abort the process.
+bool region_fits(const ByteBuffer& region, size_t length, size_t alignment) noexcept {
+  if (region.owned()) {
+    return true;
+  }
+  const size_t begin = alignment != 0 ? AURORA_ALIGN(region.size(), alignment) : region.size();
+  return begin <= region.capacity() && length <= region.capacity() - begin;
+}
+} // namespace
+
+bool draw_space_available(size_t vertBytes, size_t indexBytes, size_t storageBytes, size_t storageAllocations,
+                          size_t uniformBytes) noexcept {
+  if (!g_recorder.active()) {
+    // The push helpers reject the draw themselves outside a recording.
+    return true;
+  }
+  const auto& frame = current_frame_packet();
+  const auto& limits = resources().limits;
+  const size_t storageAlignment = limits.minStorageBufferOffsetAlignment;
+  return region_fits(frame.verts, vertBytes, 4) && region_fits(frame.indices, indexBytes, 4) &&
+         region_fits(frame.storage, storageBytes + storageAllocations * storageAlignment, storageAlignment) &&
+         region_fits(frame.uniforms, uniformBytes, limits.minUniformBufferOffsetAlignment);
+}
+
 Range push_storage(const uint8_t* data, size_t length) {
   ZoneScoped;
   if (!check_recording("push_storage")) {

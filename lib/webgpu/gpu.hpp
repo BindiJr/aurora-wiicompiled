@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cstdint>
+#include <string_view>
 
 struct SDL_Window;
 
@@ -78,6 +79,10 @@ extern bool g_dualSourceBlendingSupported;
 bool initialize(AuroraBackend backend, bool allowCpu);
 void shutdown();
 void release_surface() noexcept;
+// Forgets a surface that reported an error, without unconfiguring it, under the surface lock.
+void drop_surface() noexcept;
+// Name of a software adapter that initialize() skipped, or empty.
+std::string_view ignored_cpu_adapter() noexcept;
 bool refresh_surface(bool recreate = true);
 void resize_swapchain(uint32_t width, uint32_t height, uint32_t nativeWidth, uint32_t nativeHeight, bool force = false);
 TextureWithSampler create_render_texture(uint32_t width, uint32_t height, bool multisampled);

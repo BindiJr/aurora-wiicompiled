@@ -543,6 +543,40 @@ gfx::Range push_fog_range_lut(const FogRangeLutKey& key) {
   return gfx::push_storage(reinterpret_cast<const u8*>(lut.data()), lut.size() * sizeof(f32));
 }
 
+// Room for a fog range LUT (one float per pixel column) pushed alongside a draw.
+constexpr size_t FogRangeLutReserve = 16384 * sizeof(f32);
+
+// Upper bound on the u16 indices a draw of `vtxCount` vertices generates, plus the indices a merge
+// generates for the `mergedVtxCount` vertices of the draw it extends.
+size_t draw_index_bytes(u32 vtxCount, u32 mergedVtxCount) noexcept {
+  return (std::max<size_t>(6, size_t{3} * vtxCount) + mergedVtxCount) * sizeof(u16);
+}
+
+// The staging buffers have a fixed size per frame. A frame that would overflow them skips its remaining
+// large draws and renders incomplete, instead of aborting the process.
+bool draw_fits_staging(size_t vertBytes, size_t indexBytes) noexcept {
+  size_t storageBytes = FogRangeLutReserve;
+  size_t storageAllocations = 1;
+  const auto& state = g_gxState;
+  for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
+    if (state.vtxDesc[i] != GX_INDEX8 && state.vtxDesc[i] != GX_INDEX16) {
+      continue;
+    }
+    if (const auto& array = state.arrays[i]; array.cachedRange.size == 0) {
+      storageBytes += array.size;
+      ++storageAllocations;
+    }
+  }
+  if (gfx::draw_space_available(vertBytes, indexBytes, storageBytes, storageAllocations, MaxUniformSize)) {
+    return true;
+  }
+  static u64 sSkippedDraws = 0;
+  if (sSkippedDraws++ % 1000 == 0) {
+    Log.warn("The frame's staging buffers are full; skipping draws ({} skipped so far)", sSkippedDraws);
+  }
+  return false;
+}
+
 u8 line_mode_for_prim(GXPrimitive prim) noexcept {
   switch (prim) {
   case GX_LINES:
@@ -1451,6 +1485,11 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1 &&
                         u32(lastDraw->vtxCount) + vtxCount <= 0xffff;
 
+  if (!draw_fits_staging(totalVtxBytes, draw_index_bytes(vtxCount, canMerge ? lastDraw->vtxCount : 0))) {
+    reader.skip(totalVtxBytes);
+    return;
+  }
+
   // Push raw vertex data to buffer. Merged draws must remain contiguous with the previous range.
   const auto vertexData = reader.take(totalVtxBytes);
   gfx::Range vertRange;
@@ -2048,9 +2087,6 @@ void handle_aurora(ByteReader& reader) noexcept {
     AURORA_ASSERT(prim == GX_TRIANGLES, "GX_AURORA_DRAW_INDEXED: primitive must be GX_TRIANGLES, got {}",
                   static_cast<u32>(prim));
     const size_t idxBytes = static_cast<size_t>(indexCount) * sizeof(u16);
-    // Index data is always host-endian; push it to the GPU buffer as-is
-    const auto indexData = reader.take(idxBytes);
-    const gfx::Range idxRange = gfx::push_indices(indexData.data(), indexData.size(), 4);
     u32 vtxSize;
     if (g_gxState.lastVtxFmt == fmt) {
       vtxSize = g_gxState.lastVtxSize;
@@ -2058,6 +2094,14 @@ void handle_aurora(ByteReader& reader) noexcept {
       vtxSize = calc_vtx_size(fmt);
     }
     const u32 totalVtxBytes = vtxCount * vtxSize;
+    if (!draw_fits_staging(totalVtxBytes, idxBytes)) {
+      reader.skip(idxBytes);
+      reader.skip(totalVtxBytes);
+      return;
+    }
+    // Index data is always host-endian; push it to the GPU buffer as-is
+    const auto indexData = reader.take(idxBytes);
+    const gfx::Range idxRange = gfx::push_indices(indexData.data(), indexData.size(), 4);
     const auto vertexData = reader.take(totalVtxBytes);
     const gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
     if (indexCount != 0) {

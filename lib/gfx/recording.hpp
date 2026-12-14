@@ -107,6 +107,10 @@ template <typename T>
 Range push_uniform(const T& data) {
   return push_uniform(reinterpret_cast<const uint8_t*>(&data), sizeof(T));
 }
+// Whether a draw needing up to these many bytes fits in the rest of this frame's staging buffers.
+// `storageAllocations` separate storage pushes each pay the storage alignment.
+bool draw_space_available(size_t vertBytes, size_t indexBytes, size_t storageBytes, size_t storageAllocations,
+                          size_t uniformBytes) noexcept;
 Range push_storage(const uint8_t* data, size_t length);
 template <typename T>
 Range push_storage(ArrayRef<T> data) {
