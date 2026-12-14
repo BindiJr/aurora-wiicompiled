@@ -81,7 +81,7 @@ void shutdown();
 void release_surface() noexcept;
 // Forgets a surface that reported an error, without unconfiguring it, under the surface lock.
 void drop_surface() noexcept;
-// Name of a software adapter that initialize() skipped, or empty.
+// Name of a software adapter that initialize() skipped, or empty when a hardware adapter was found.
 std::string_view ignored_cpu_adapter() noexcept;
 bool refresh_surface(bool recreate = true);
 void resize_swapchain(uint32_t width, uint32_t height, uint32_t nativeWidth, uint32_t nativeHeight, bool force = false);

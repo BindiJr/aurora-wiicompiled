@@ -196,6 +196,10 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {}
 namespace aurora::gfx {
 Range push_verts(const uint8_t* data, size_t length, size_t alignment) { return {}; }
 Range push_indices(const uint8_t* data, size_t length, size_t alignment) { return {}; }
+bool draw_space_available(size_t vertBytes, size_t indexBytes, size_t storageBytes, size_t storageAllocations,
+                          size_t uniformBytes) noexcept {
+  return true;
+}
 namespace testing {
 std::vector<uint8_t> uniformData;
 std::vector<uint8_t> storageData;

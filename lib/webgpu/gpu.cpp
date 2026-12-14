@@ -81,6 +81,8 @@ static std::atomic_bool g_initialized = false;
 static std::atomic_bool g_deviceLostDuringInit = false;
 static std::atomic_bool g_vsyncEnabled = true;
 static std::string g_ignoredCpuAdapter;
+// A hardware adapter was found on some backend, so a failure there is not a missing driver.
+static bool g_foundHardwareAdapter = false;
 
 namespace {
 
@@ -1107,6 +1109,9 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
     g_adapter = {};
     return false;
   }
+  if (g_adapterInfo.adapterType != wgpu::AdapterType::CPU) {
+    g_foundHardwareAdapter = true;
+  }
   auto description = g_adapterInfo.description;
   if (description.IsUndefined()) {
     description = wgpu::StringView("Unknown");
@@ -1379,7 +1384,9 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   return true;
 }
 
-std::string_view ignored_cpu_adapter() noexcept { return g_ignoredCpuAdapter; }
+std::string_view ignored_cpu_adapter() noexcept {
+  return g_foundHardwareAdapter ? std::string_view{} : std::string_view{g_ignoredCpuAdapter};
+}
 
 void shutdown() {
   g_initialized = false;
