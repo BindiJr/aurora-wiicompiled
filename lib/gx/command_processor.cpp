@@ -567,7 +567,8 @@ bool draw_fits_staging(size_t vertBytes, size_t indexBytes) noexcept {
       ++storageAllocations;
     }
   }
-  if (gfx::draw_space_available(vertBytes, indexBytes, storageBytes, storageAllocations, MaxUniformSize)) {
+  // gfx::finish() appends one more uniform block of zeroes after the frame's last draw.
+  if (gfx::draw_space_available(vertBytes, indexBytes, storageBytes, storageAllocations, 2 * MaxUniformSize)) {
     return true;
   }
   static u64 sSkippedDraws = 0;
