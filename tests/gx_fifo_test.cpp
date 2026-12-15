@@ -4237,3 +4237,23 @@ TEST_F(GXFifoTest, PeekZ_OutOfRangeFallsBackToZero) {
   decode_fifo(bytes);
   EXPECT_TRUE(aurora::gfx::depth_peek::testing::snapshot_requested());
 }
+
+TEST_F(GXFifoTest, SuTexRegs_SkipOutOfRangeTexMap) {
+  GXSetNumTevStages(2);
+  GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR0A0);
+  GXSetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD1, GX_MAX_TEXMAP, GX_COLOR0A0);
+  // Game code can store any 32-bit map ID through the translated GXSetTevOrder.
+  __gx->texmapId[0] = 0xFFFFFFFFu;
+  const u32 suTs0 = __gx->suTs0[0];
+  const u32 suTs1 = __gx->suTs0[1];
+  capture_fifo();
+
+  __GXSetSUTexRegs();
+
+  EXPECT_EQ(__gx->suTs0[0], suTs0);
+  EXPECT_EQ(__gx->suTs0[1], suTs1);
+  const auto bytes = capture_fifo();
+  for (u8 reg = 0x30; reg <= 0x3F; ++reg) {
+    EXPECT_FALSE(has_bp_write(bytes, reg)) << "SU register 0x" << std::hex << int(reg);
+  }
+}
