@@ -946,7 +946,6 @@ bool create_window(AuroraBackend backend) {
       SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, SDL_GetError());
   TRY(SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN, backend != BACKEND_NULL),
       "Failed to set {}: {}", SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN, SDL_GetError());
-  g_windowShown.store(false, std::memory_order_release);
   g_window = SDL_CreateWindowWithProperties(props);
   if (g_window == nullptr) {
     Log.error("Failed to create window: {}", SDL_GetError());
@@ -993,7 +992,6 @@ void destroy_window() {
     SDL_DestroyWindow(g_window);
     g_window = nullptr;
   }
-  g_windowShown.store(false, std::memory_order_release);
 }
 
 void show_window() {
