@@ -342,6 +342,16 @@ TEST(FrameInterpolationTransform, IndexedTurnIsFoundThroughAScaleChange) {
   EXPECT_NEAR(output.m0.x(), -20.f, 1e-5f);
 }
 
+TEST(FrameInterpolationTransform, FlattenedBoneTurnIsStillFound) {
+  // 120 degrees about the diagonal, with one axis squashed to 1%.
+  const Mat3x4<float> previous{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 0.01f, 0.f}};
+  const Mat3x4<float> current{{0.f, 0.f, 0.01f, 0.f}, {1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}};
+  Mat3x4<float> output{};
+  ASSERT_TRUE(interpolate_indexed_transform(previous, current, 0.5f, output));
+  EXPECT_NEAR(output.m1.x(), 1.f, 1e-6f);
+  EXPECT_NEAR(output.m0.x(), 0.f, 1e-6f);
+}
+
 TEST(FrameInterpolationTransform, IndexedTurnIsMeasuredByAngleNotByColumn) {
   // 100 degrees about the (1,1,1) diagonal keeps every basis column within 90 degrees.
   const float angle = 100.f * 3.14159265f / 180.f;

@@ -696,13 +696,14 @@ PreparedAffinePair prepare_indexed_pair(const Mat3x4<float>& previous,
   size_t usableColumns = 0;
   bool columnReversed = false;
   for (size_t column = 0; column < 3; ++column) {
-    if (beforeLength[column] < beforeUsable || afterLength[column] < afterUsable) {
+    if (beforeLength[column] < kMinimumScale || afterLength[column] < kMinimumScale) {
       continue;
     }
     const float cosine = dot3(before[column], after[column]) / (beforeLength[column] * afterLength[column]);
     cosineSum += cosine;
-    columnReversed = columnReversed || cosine < 0.0f;
     ++usableColumns;
+    columnReversed = columnReversed || (cosine < 0.0f && beforeLength[column] >= beforeUsable &&
+                                        afterLength[column] >= afterUsable);
   }
   const auto orthogonal = [](const std::array<std::array<float, 3>, 3>& basis,
                              const std::array<float, 3>& lengths) noexcept {
