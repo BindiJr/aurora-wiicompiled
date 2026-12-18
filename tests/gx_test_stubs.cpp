@@ -273,11 +273,6 @@ gx::DrawData* get_last_draw_command() {
 }
 } // namespace aurora::gfx
 
-// --- Guest write tracking: untracked, so staged arrays are never reused across draws ---
-namespace aurora::gfx::presentation {
-uint64_t guest_write_generation(const void*, size_t) noexcept { return AURORA_GUEST_WRITE_UNTRACKED; }
-} // namespace aurora::gfx::presentation
-
 // --- TextureBind::get_descriptor ---
 namespace aurora::gfx {
 wgpu::SamplerDescriptor TextureBind::get_descriptor() const noexcept { return wgpu::SamplerDescriptor{}; }

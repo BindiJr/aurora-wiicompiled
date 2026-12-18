@@ -79,7 +79,6 @@ AuroraWindowSize g_windowSize;
 std::vector<AuroraEvent> g_events;
 std::deque<std::string> g_eventStrings;
 std::atomic_bool g_backgrounded = false;
-std::atomic_bool g_windowShown = false;
 std::atomic_bool g_nativeResizePending = false;
 // Render-target changes requested by window events, applied by the GX producer at frame begin.
 std::mutex g_pendingSurfaceMutex;
@@ -997,7 +996,6 @@ void destroy_window() {
 void show_window() {
   if (g_window != nullptr) {
     TRY_WARN(SDL_ShowWindow(g_window), "Failed to show window: {}", SDL_GetError());
-    g_windowShown.store(true, std::memory_order_release);
   }
 }
 
@@ -1088,8 +1086,6 @@ bool is_paused() noexcept {
   }
   return g_config.pauseOnFocusLost && ((flags & SDL_WINDOW_INPUT_FOCUS) == 0u || (flags & SDL_WINDOW_MINIMIZED) != 0u);
 }
-
-bool is_headless() noexcept { return g_config.startHidden && !g_windowShown.load(std::memory_order_acquire); }
 
 bool is_presentable() noexcept {
   return g_window != nullptr && !g_backgrounded.load(std::memory_order_acquire) &&

@@ -7,7 +7,6 @@
 
 #include "../gfx/frame.hpp"
 #include "../gfx/pipeline_cache.hpp"
-#include "../gfx/presentation.hpp"
 #include "../gfx/recording.hpp"
 #include "../internal.hpp"
 #include "dolphin/gd/GDGeometry.h"
@@ -21,7 +20,6 @@
 #include "texture.hpp"
 
 #include <bit>
-#include <absl/container/flat_hash_map.h>
 #include <tracy/Tracy.hpp>
 #include <cstdio>
 #include <cstdlib>
@@ -267,42 +265,6 @@ int geometry_reuse_mode() noexcept {
     return 1;
   }();
   return sMode;
-}
-
-// Indexed arrays staged this frame, keyed by source pointer, so switching back to an array does not
-// stage it again. Cleared with the draw cache at frame end and when the vertex cache is invalidated.
-struct StagedArray {
-  u32 size = 0;
-  uint64_t generation = AURORA_GUEST_WRITE_UNTRACKED;
-  gfx::Range range{};
-};
-absl::flat_hash_map<const void*, StagedArray> sStagedArrays;
-
-// Reuses this frame's staged copy of `array` when the guest has not written to it since. The
-// generation sums granule counters, so it is compared over the exact staged span.
-void resolve_staged_array(AttrArray& array) noexcept {
-  if (array.cachedRange.size != 0 || sStagedArrays.empty()) {
-    return;
-  }
-  const auto it = sStagedArrays.find(array.data);
-  if (it == sStagedArrays.end() || array.size > it->second.size) {
-    return;
-  }
-  const uint64_t generation = gfx::presentation::guest_write_generation(array.data, it->second.size);
-  if (generation == AURORA_GUEST_WRITE_UNTRACKED || generation != it->second.generation) {
-    sStagedArrays.erase(it);
-    return;
-  }
-  array.cachedRange = it->second.range;
-}
-
-void stage_array(AttrArray& array) noexcept {
-  // Read the generation before copying, so a write racing the copy restages next time.
-  const uint64_t generation = gfx::presentation::guest_write_generation(array.data, array.size);
-  array.cachedRange = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
-  if (generation != AURORA_GUEST_WRITE_UNTRACKED && array.cachedRange.size != 0) {
-    sStagedArrays.insert_or_assign(array.data, StagedArray{array.size, generation, array.cachedRange});
-  }
 }
 // Uniform block of the draw being recorded for interpolation, in memory it can read back.
 ByteBuffer sInterpolationUniform;
@@ -595,15 +557,12 @@ size_t draw_index_bytes(u32 vtxCount, u32 mergedVtxCount) noexcept {
 bool draw_fits_staging(size_t vertBytes, size_t indexBytes) noexcept {
   size_t storageBytes = FogRangeLutReserve;
   size_t storageAllocations = 1;
-  auto& state = g_gxState;
+  const auto& state = g_gxState;
   for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
     if (state.vtxDesc[i] != GX_INDEX8 && state.vtxDesc[i] != GX_INDEX16) {
       continue;
     }
-    // Arrays already staged this frame need no new storage.
-    auto& array = state.arrays[i];
-    resolve_staged_array(array);
-    if (array.cachedRange.size == 0) {
+    if (const auto& array = state.arrays[i]; array.cachedRange.size == 0) {
       storageBytes += array.size;
       ++storageAllocations;
     }
@@ -735,7 +694,6 @@ ProcessResult process(const u8* data, u32 size) noexcept {
       for (auto& array : g_gxState.arrays) {
         array.cachedRange = {};
       }
-      sStagedArrays.clear();
       g_gxState.dirty |= DirtyImmediates;
       break;
     }
@@ -971,10 +929,9 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       continue;
     }
     auto& array = state.arrays[i];
-    resolve_staged_array(array);
     if (array.cachedRange.size == 0) {
       rprof::Scope profile{rprof::ArrayUpload};
-      stage_array(array);
+      array.cachedRange = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
       rprof::count(rprof::ArrayPushes);
       rprof::count(rprof::ArrayBytes, array.size);
       if (rprof::mode() >= 2) {
@@ -2249,8 +2206,6 @@ void clear_draw_cache() noexcept {
   sDrawCache.uniformRange = {};
   sDrawCache.fogRange = {};
   sDrawCache.hasFogRange = false;
-  // Staged ranges point into this frame's staging buffers.
-  sStagedArrays.clear();
 }
 
 } // namespace aurora::gx::fifo

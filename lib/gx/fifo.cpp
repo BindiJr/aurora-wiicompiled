@@ -7,9 +7,6 @@
 #include "../thread.hpp"
 #include "command_processor.hpp"
 #include "../gfx/recording.hpp"
-#include "dolphin/gd/GDGeometry.h"
-#include "dolphin/gx/GXAurora.h"
-#include "dolphin/gx/GXCommandList.h"
 
 #include <algorithm>
 #include <atomic>
@@ -35,16 +32,12 @@ uint32_t sDlWritePos = 0;
 namespace {
 constexpr Module Log{"aurora::gx::fifo"};
 constexpr auto kProcessingMode = ProcessingMode::Thread;
-// Completed draws and display lists are handed to the processor in batches of kDrawBatchSize.
-// Sync points, frame buffer transitions and drain() still publish at once.
-constexpr uint32_t kPublishBytes = 8 * 1024;
+constexpr uint32_t kDrawBatchSize = 1;
 
 bool sFrameActive = false;
 uint32_t sPendingDraws = 0;
 std::atomic<uint64_t> sPublished{0};
 std::atomic<uint64_t> sProcessed{0};
-// Threads blocked in drain(); the processor only notifies sProcessed while this is non-zero.
-std::atomic<uint32_t> sDrainWaiters{0};
 uint64_t sStreamBase = 0;
 std::mutex sBufferMutex;
 std::atomic<uint32_t> sWorkerWake{0};
@@ -69,11 +62,10 @@ void dispatch_draw_done() noexcept {
 
 void wake_worker() noexcept {
   sWorkerWake.fetch_add(1, std::memory_order_release);
-  // The FIFO processor is the only waiter.
-  sWorkerWake.notify_one();
+  sWorkerWake.notify_all();
 }
 
-void process_to(uint64_t target) noexcept {
+void process_to(uint64_t target, std::memory_order order) noexcept {
   uint64_t processed = sProcessed.load(std::memory_order_relaxed);
   while (processed < target) {
     ProcessResult result{};
@@ -100,42 +92,8 @@ void process_to(uint64_t target) noexcept {
       dispatch_draw_done();
     }
     processed += result.bytesProcessed;
-    // Pairs with drain(): it registers as a waiter before reading sProcessed, so either it sees
-    // this store or this load sees the waiter.
-    sProcessed.store(processed, std::memory_order_seq_cst);
-    if (sDrainWaiters.load(std::memory_order_seq_cst) != 0) {
-      sProcessed.notify_all();
-    }
-  }
-}
-
-// Conservative byte scan for commands that must reach the processor without batching: draw sync
-// tokens, draw done, EFB copies and offscreen transitions. Vertex bytes that look like one of these
-// only cost an early publish.
-bool needs_prompt_publish(const uint8_t* data, uint32_t size) noexcept {
-  constexpr uint8_t kBpOpcode = GX_LOAD_BP_REG & GX_OPCODE_MASK;
-  constexpr uint8_t kAuroraOpcode = GX_AURORA & GX_OPCODE_MASK;
-  for (uint32_t i = 0; i + 1 < size; ++i) {
-    const uint8_t opcode = data[i] & GX_OPCODE_MASK;
-    if (opcode == kBpOpcode) {
-      const uint8_t reg = data[i + 1];
-      if (reg == GX_BP_REG_DRAWDONE || reg == 0x47 || reg == 0x48 || reg == 0x52) {
-        return true;
-      }
-    } else if (opcode == kAuroraOpcode) {
-      if (i + 2 < size && data[i + 1] == 0 &&
-          (data[i + 2] == GX_AURORA_BEGIN_OFFSCREEN || data[i + 2] == GX_AURORA_END_OFFSCREEN)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-void finish_command() noexcept {
-  if (++sPendingDraws >= kDrawBatchSize ||
-      sStreamBase + detail::sBufferSize - sPublished.load(std::memory_order_relaxed) >= kPublishBytes) {
-    publish();
+    sProcessed.store(processed, order);
+    sProcessed.notify_all();
   }
 }
 
@@ -149,7 +107,7 @@ void worker_main(std::stop_token token) noexcept {
     if (published != processed) {
       rprof::Scope profile{rprof::Decode};
       if (!rprof::frame_times()) {
-        process_to(published);
+        process_to(published, std::memory_order_release);
         continue;
       }
       // AURORA_RENDER_PROFILE: this thread's busy time per frame.
@@ -158,7 +116,7 @@ void worker_main(std::stop_token token) noexcept {
       static uint32_t sFrame = gfx::current_frame();
       static auto sWindowStart = std::chrono::steady_clock::now();
       const uint64_t start = rprof::ticks();
-      process_to(published);
+      process_to(published, std::memory_order_release);
       sBusy += rprof::ticks() - start;
       if (const uint32_t frame = gfx::current_frame(); frame != sFrame) {
         sFrame = frame;
@@ -281,7 +239,7 @@ void publish() noexcept {
     if (kProcessingMode == ProcessingMode::Thread) {
       wake_worker();
     } else {
-      process_to(target);
+      process_to(target, std::memory_order_relaxed);
     }
   }
 }
@@ -302,17 +260,8 @@ void finish_draw() noexcept {
   if (!sFrameActive || kProcessingMode == ProcessingMode::Drain || detail::sInDisplayList) {
     return;
   }
-  finish_command();
-}
-
-void finish_display_list(const void* data, uint32_t size) noexcept {
-  if (!sFrameActive || kProcessingMode == ProcessingMode::Drain || detail::sInDisplayList) {
-    return;
-  }
-  if (needs_prompt_publish(static_cast<const uint8_t*>(data), size)) {
+  if (++sPendingDraws >= kDrawBatchSize) {
     publish();
-  } else {
-    finish_command();
   }
 }
 
@@ -360,7 +309,7 @@ void drain() {
   case ProcessingMode::Drain:
   case ProcessingMode::Inline:
     sPublished.store(target, std::memory_order_relaxed);
-    process_to(target);
+    process_to(target, std::memory_order_relaxed);
     break;
   case ProcessingMode::Thread: {
     sPublished.store(target, std::memory_order_release);
@@ -368,13 +317,10 @@ void drain() {
 
     uint64_t processed = sProcessed.load(std::memory_order_acquire);
     if (processed < target) {
-      sDrainWaiters.fetch_add(1, std::memory_order_seq_cst);
-      processed = sProcessed.load(std::memory_order_seq_cst);
-      while (processed < target) {
+      do {
         sProcessed.wait(processed, std::memory_order_acquire);
         processed = sProcessed.load(std::memory_order_acquire);
-      }
-      sDrainWaiters.fetch_sub(1, std::memory_order_relaxed);
+      } while (processed < target);
     }
     break;
   }

@@ -105,46 +105,12 @@ u16 wgpu_aniso(GXAnisotropy aniso) {
 }
 } // namespace
 
-// Unmipped GX_TF_I8 detiles straight into upload staging, skipping the intermediate buffer. Returns false, having
-// queued nothing, when the regular path must handle the upload.
-static bool upload_i8_direct(const TextureRef& ref, ArrayRef<uint8_t> data) noexcept {
-  if constexpr (!UseTextureBuffer) {
-    return false;
-  }
-  if (ref.gxFormat != GX_TF_I8 || ref.mipCount != 1 || ref.size.depthOrArrayLayers != 1 ||
-      (ref.format != wgpu::TextureFormat::R8Unorm && ref.format != wgpu::TextureFormat::RGBA8Unorm)) {
-    return false;
-  }
-  if (data.size() < i8_tiled_size(ref.size.width, ref.size.height)) {
-    return false;
-  }
-  const bool rgba = ref.format == wgpu::TextureFormat::RGBA8Unorm;
-  const uint32_t bytesPerRow = ref.size.width * (rgba ? 4 : 1);
-  Range range;
-  uint8_t* dst = map_texture_upload(bytesPerRow, ref.size.height, range);
-  if (dst == nullptr) {
-    return false;
-  }
-  decode_i8_level(rgba, ref.size.width, ref.size.height, data.data(), dst, AURORA_ALIGN(bytesPerRow, 256));
-  const wgpu::TexelCopyBufferLayout layout{
-      .offset = range.offset,
-      .bytesPerRow = bytesPerRow,
-      .rowsPerImage = ref.size.height,
-  };
-  queue_texture_upload(TextureUpload{layout, wgpu::TexelCopyTextureInfo{.texture = ref.texture}, ref.size});
-  return true;
-}
-
 TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mips, u32 format, ArrayRef<uint8_t> data,
                                     bool tlut, const char* label) noexcept {
   ZoneScoped;
 
   auto handle = new_dynamic_texture_2d(width, height, mips, format, label);
   auto& ref = *handle;
-
-  if (!tlut && upload_i8_direct(ref, data)) {
-    return handle;
-  }
 
   ConvertedTexture converted;
   if (ref.gxFormat != InvalidTextureFormat) {
@@ -302,11 +268,6 @@ TextureHandle new_conv_texture(uint32_t width, uint32_t height, u32 gxFormat, co
 
 void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept {
   ZoneScoped;
-
-  if (upload_i8_direct(ref, data)) {
-    ref.hasArbitraryMips = false;
-    return;
-  }
 
   ConvertedTexture converted;
   if (ref.gxFormat != InvalidTextureFormat) {
