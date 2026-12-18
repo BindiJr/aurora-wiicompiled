@@ -589,6 +589,7 @@ struct Readback {
   uint32_t height = 0;
   uint32_t rowBytes = 0;
   bool bgra = false;
+  bool alphaToo = false; // also <name>-alpha.bmp: the alpha as grey (an overlay layer, to composite as shown)
 };
 
 // Records the copy; false if the format can't be written (logged).
@@ -622,6 +623,9 @@ bool record(const wgpu::CommandEncoder& encoder, const webgpu::TextureWithSample
   return true;
 }
 
+void write_bmp(const std::string& path, uint32_t width, uint32_t height, const uint8_t* data, uint32_t rowBytes,
+               bool bgra, bool alpha);
+
 // After the encoder with the copy was submitted: waits for it and writes the file.
 void write(Readback& item) {
   const uint64_t size = static_cast<uint64_t>(item.rowBytes) * item.height;
@@ -635,6 +639,22 @@ void write(Readback& item) {
     return;
   }
   const auto* data = static_cast<const uint8_t*>(item.buffer.GetConstMappedRange(0, size));
+  write_bmp(item.path, item.width, item.height, data, item.rowBytes, item.bgra, false);
+  if (item.alphaToo) {
+    const auto dot = item.path.rfind('.');
+    write_bmp(dot == std::string::npos ? item.path + "-alpha" : item.path.substr(0, dot) + "-alpha" + item.path.substr(dot),
+              item.width, item.height, data, item.rowBytes, item.bgra, true);
+  }
+  item.buffer.Unmap();
+}
+
+void write_bmp(const std::string& path, uint32_t width, uint32_t height, const uint8_t* data, uint32_t rowBytes,
+               bool bgra, bool alpha) {
+  struct {
+    uint32_t width, height, rowBytes;
+    bool bgra;
+    const std::string& path;
+  } item{width, height, rowBytes, bgra, path};
   const uint32_t bmpRow = (item.width * 3u + 3u) & ~3u;
   const uint32_t imageBytes = bmpRow * item.height;
   std::vector<uint8_t> file(54 + imageBytes, 0);
@@ -657,12 +677,15 @@ void write(Readback& item) {
     const uint8_t* in = data + static_cast<size_t>(item.rowBytes) * y;
     uint8_t* out = file.data() + 54 + static_cast<size_t>(bmpRow) * (item.height - 1u - y);
     for (uint32_t x = 0; x < item.width; ++x, in += 4, out += 3) {
+      if (alpha) {
+        out[0] = out[1] = out[2] = in[3];
+        continue;
+      }
       out[0] = item.bgra ? in[0] : in[2]; // B
       out[1] = in[1];
       out[2] = item.bgra ? in[2] : in[0]; // R
     }
   }
-  item.buffer.Unmap();
   if (FILE* f = std::fopen(item.path.c_str(), "wb")) {
     std::fwrite(file.data(), 1, file.size(), f);
     std::fclose(f);
@@ -1122,6 +1145,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
                                              dot == std::string::npos ? path + "-rml"
                                                                       : path.substr(0, dot) + "-rml" + path.substr(dot),
                                              rmlCapture);
+        rmlCapture.alphaToo = true;
       }
 #endif
       brightness_probe::Slot* const probe = canPresent ? brightness_probe::record(encoder, presentSource) : nullptr;
