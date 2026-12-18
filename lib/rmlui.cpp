@@ -21,6 +21,7 @@
 
 namespace aurora::rmlui {
 Rml::Context* g_context = nullptr;
+Rml::FontEngineInterface* s_fontEngine = nullptr; // set_font_engine
 FileInterface_SDL* g_fileInterface = nullptr;
 
 namespace {
@@ -429,6 +430,9 @@ void initialize(const AuroraWindowSize& size) noexcept {
   renderInterface->SetRenderTargetFormat(webgpu::g_graphicsConfig.surfaceConfiguration.format);
   renderInterface->CreateDeviceObjects();
 
+  if (s_fontEngine != nullptr) {
+    Rml::SetFontEngineInterface(s_fontEngine);
+  }
   Rml::Initialise();
   register_image_effects();
 
@@ -447,6 +451,8 @@ void initialize(const AuroraWindowSize& size) noexcept {
 }
 
 Rml::Context* get_context() noexcept { return g_context; }
+
+void set_font_engine(Rml::FontEngineInterface* engine) noexcept { s_fontEngine = engine; }
 
 const webgpu::TextureWithSampler& render_target() noexcept { return s_renderTarget; }
 

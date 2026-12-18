@@ -5,6 +5,7 @@
 #include <aurora/input.hpp>
 
 #include <RmlUi/Core/Context.h>
+#include <RmlUi/Core/FontEngineInterface.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -27,6 +28,9 @@ inline constexpr const char* TouchEndEvent = "touchend";
 inline constexpr const char* TouchCancelEvent = "touchcancel";
 
 Rml::Context* get_context() noexcept;
+// A font engine of the application's, in place of RmlUi's FreeType one. Call before aurora starts RmlUi (it is set
+// just before Rml::Initialise); the engine must outlive RmlUi. Null keeps RmlUi's own.
+void set_font_engine(Rml::FontEngineInterface* engine) noexcept;
 bool is_initialized() noexcept;
 void set_input_type(InputType type) noexcept;
 void set_ui_scale(float scale) noexcept;
