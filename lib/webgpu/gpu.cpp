@@ -900,18 +900,21 @@ static bool release_surface_locked() noexcept {
 }
 
 // A retired swapchain is freed only after a later submission completes and the device ticks.
-static void wait_surface_retired() noexcept {
+// Returns false if the queue did not go idle in time.
+static bool wait_surface_retired() noexcept {
   if (!g_instance || !g_device || !g_queue) {
-    return;
+    return true;
   }
   const auto commands = g_device.CreateCommandEncoder().Finish();
   g_queue.Submit(1, &commands);
   const auto future =
       g_queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
-  if (const auto status = g_instance.WaitAny(future, 1000000000); status != wgpu::WaitStatus::Success) {
+  const auto status = g_instance.WaitAny(future, 1000000000);
+  if (status != wgpu::WaitStatus::Success) {
     Log.warn("Timed out waiting for queue idle on surface release: {}", magic_enum::enum_name(status));
   }
   g_device.Tick();
+  return status == wgpu::WaitStatus::Success;
 }
 
 static bool create_surface() {
@@ -925,8 +928,10 @@ static bool create_surface() {
     window::SurfaceLock surfaceLock;
     released = release_surface_locked();
   }
-  if (released) {
-    wait_surface_retired();
+  // Some Vulkan drivers fail to create a swapchain while the window's previous one is still alive,
+  // so a new surface waits for it; the caller retries on a later frame.
+  if (released && !wait_surface_retired() && g_backendType == wgpu::BackendType::Vulkan) {
+    return false;
   }
   window::SurfaceLock surfaceLock;
   g_surface = create_window_surface(g_instance, window, "Surface");
@@ -1480,15 +1485,20 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
   }
   auto surfaceConfiguration = g_graphicsConfig.surfaceConfiguration;
   surfaceConfiguration.device = g_device;
+  if (g_backendType == wgpu::BackendType::Vulkan) {
+    bool configured = false;
+    {
+      window::SurfaceLock surfaceLock;
+      configured = g_surfaceConfigured;
+    }
+    // Dawn hands an unconfigured surface's last swapchain to the next one as its old swapchain, so
+    // only a new surface gets a swapchain created after the previous one is gone.
+    if (configured && !create_surface()) {
+      return;
+    }
+  }
   {
     window::SurfaceLock surfaceLock;
-    if (g_backendType == wgpu::BackendType::Vulkan && g_surfaceConfigured) {
-      // Some Vulkan drivers fail to create a swapchain while the window's previous one is still
-      // alive, so the old one is retired first.
-      g_surface.Unconfigure();
-      g_surfaceConfigured = false;
-      wait_surface_retired();
-    }
     g_surface.Configure(&surfaceConfiguration);
     g_surfaceConfigured = true;
   }
