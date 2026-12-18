@@ -885,12 +885,16 @@ static wgpu::BackendType to_wgpu_backend(AuroraBackend backend) {
 
 static uint32_t g_maxTextureDimension2D = 0;
 
+// Whether g_surface has a swapchain. Guarded by the surface lock.
+static bool g_surfaceConfigured = false;
+
 static bool release_surface_locked() noexcept {
   if (!g_surface) {
     return false;
   }
   g_surface.Unconfigure();
   g_surface = {};
+  g_surfaceConfigured = false;
   gfx::presentation::reset_vblank_pacing();
   return true;
 }
@@ -926,6 +930,7 @@ static bool create_surface() {
   }
   window::SurfaceLock surfaceLock;
   g_surface = create_window_surface(g_instance, window, "Surface");
+  g_surfaceConfigured = false;
   if (!g_surface) {
     Log.error("Failed to create surface");
     return false;
@@ -1368,6 +1373,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
     {
       window::SurfaceLock surfaceLock;
       g_surface = {};
+      g_surfaceConfigured = false;
     }
     g_frameBuffer = {};
     g_frameBufferResolved = {};
@@ -1439,6 +1445,7 @@ void drop_surface() noexcept {
   window::SurfaceLock surfaceLock;
   if (g_surface) {
     g_surface = {};
+    g_surfaceConfigured = false;
     gfx::presentation::reset_vblank_pacing();
   }
 }
@@ -1475,7 +1482,15 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
   surfaceConfiguration.device = g_device;
   {
     window::SurfaceLock surfaceLock;
+    if (g_backendType == wgpu::BackendType::Vulkan && g_surfaceConfigured) {
+      // Some Vulkan drivers fail to create a swapchain while the window's previous one is still
+      // alive, so the old one is retired first.
+      g_surface.Unconfigure();
+      g_surfaceConfigured = false;
+      wait_surface_retired();
+    }
     g_surface.Configure(&surfaceConfiguration);
+    g_surfaceConfigured = true;
   }
   gfx::presentation::reset_vblank_pacing();
   g_frameBuffer = create_render_texture(width, height, true);

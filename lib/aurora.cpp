@@ -992,9 +992,15 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           acquireStartNanos = acquireStart;
           surfaceStatus = surfaceTexture.status;
 
-          if (surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal) {
+          // A suboptimal texture can still be presented; the swapchain is rebuilt afterwards.
+          if (surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal ||
+              surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal) {
             currentTexture = std::move(surfaceTexture.texture);
             currentView = currentTexture.CreateView();
+          }
+          if (surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal) {
+            Log.info("Surface texture is SuccessSuboptimal, reconfiguring swapchain");
+            window::push_custom_event(window::CustomEvent::RefreshSurface);
           }
         }
       }
@@ -1178,7 +1184,6 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         case wgpu::SurfaceGetCurrentTextureStatus::Timeout:
           Log.warn("Surface texture acquisition timed out");
           break;
-        case wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal:
         case wgpu::SurfaceGetCurrentTextureStatus::Outdated:
           Log.info("Surface texture is {}, reconfiguring swapchain", magic_enum::enum_name(surfaceStatus));
           window::push_custom_event(window::CustomEvent::RefreshSurface);
