@@ -191,6 +191,27 @@ if (AURORA_ENABLE_GX)
   aurora_copy_runtime_dlls(gx_texture_cache_tests)
   gtest_discover_tests(gx_texture_cache_tests)
 
+  add_executable(gx_frame_interpolation_tests
+    gx_frame_interpolation_test.cpp
+    ../lib/gx/frame_interpolation.cpp
+  )
+  target_include_directories(gx_frame_interpolation_tests PRIVATE
+    ../include
+    ../lib
+  )
+  target_compile_definitions(gx_frame_interpolation_tests PRIVATE AURORA TARGET_PC=1)
+  target_link_libraries(gx_frame_interpolation_tests PRIVATE
+    gtest
+    gtest_main
+    fmt::fmt
+    xxHash::xxhash
+    absl::flat_hash_map
+    dawn::dawncpp_headers
+    Tracy::TracyClient
+    ${AURORA_SDL3_TARGET}
+  )
+  gtest_discover_tests(gx_frame_interpolation_tests)
+
   add_executable(gfx_texture_convert_tests
     gfx_texture_convert_test.cpp
     ../lib/gfx/texture_convert.cpp

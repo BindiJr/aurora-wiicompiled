@@ -1306,17 +1306,11 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
 
       const HashType drawShape = static_cast<HashType>(vtxCount) | (static_cast<HashType>(prim) << 16) |
                                  (static_cast<HashType>(fmt) << 24);
-      const HashType pipelineSignature = xxh3_hash(cache.pipelineRef, drawShape);
-      const HashType textureSignature = xxh3_hash(cache.bindGroups.textureBindGroup);
-      const HashType material =
-          xxh3_hash(usage.topologySignature, xxh3_hash(cache.bindGroups.textureBindGroup, pipelineSignature));
       const auto ranges = record_interpolation_draw(
-          FrameInterpolationDrawIdentity{
-              .combined = xxh3_hash(draw_geometry_signature(vertices, vtxCount, vtxStride), material),
-              .pipeline = pipelineSignature,
-              .texture = textureSignature,
-              .matrixTopology = usage.topologySignature,
-          },
+          make_interpolation_draw_identity(draw_geometry_signature(vertices, vtxCount, vtxStride),
+                                           xxh3_hash(cache.pipelineRef, drawShape),
+                                           xxh3_hash(cache.bindGroups.textureBindGroup),
+                                           usage.topologySignature),
           projection, usage.mask,
           InterpolatedUniformLayout{
               .sourceUniformData = uniformData,

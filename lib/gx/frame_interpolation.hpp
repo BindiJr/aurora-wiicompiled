@@ -11,8 +11,9 @@
 namespace aurora::gx {
 constexpr uint32_t MaxInterpolatedFrames = 5;
 
-// Identifies a draw across frames. `combined` includes the geometry signature and is exact, while
-// `pipeline`/`texture` is the material-only fallback for meshes whose vertex data changes.
+// Identifies a draw across frames. `combined` includes the geometry signature and is exact but
+// leaves the texture out, so a texture animation keeps it; `pipeline`/`texture` is the
+// material-only fallback for meshes whose vertex data changes.
 struct FrameInterpolationDrawIdentity {
   HashType combined = 0;
   HashType pipeline = 0;
@@ -21,6 +22,10 @@ struct FrameInterpolationDrawIdentity {
   // absolute palette slot each vertex reads, so it must match across a pair.
   HashType matrixTopology = 0;
 };
+
+FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType geometry, HashType pipeline,
+                                                                HashType texture,
+                                                                HashType matrixTopology) noexcept;
 
 // Where the transforms live inside a draw's staged uniform block. Offsets are
 // relative to the start of the mapped range.
@@ -96,7 +101,8 @@ bool interpolate_transform(const Mat3x4<float>& previous, const Mat3x4<float>& c
 bool interpolate_transform_midpoint(const Mat3x4<float>& previous, const Mat3x4<float>& current,
                                     Mat3x4<float>& output) noexcept;
 // Matrix palettes are already-composed skinning transforms, so interpolating their coefficients
-// keeps shared boundaries intact. Ordinary one-matrix draws keep the rigid TRS path above.
+// keeps shared boundaries intact. A matrix turned past 90 degrees keeps its current basis and
+// only blends its translation. Ordinary one-matrix draws keep the rigid TRS path above.
 bool interpolate_indexed_transform(const Mat3x4<float>& previous,
                                    const Mat3x4<float>& current, float weight,
                                    Mat3x4<float>& output) noexcept;

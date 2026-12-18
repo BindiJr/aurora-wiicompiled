@@ -149,6 +149,10 @@ namespace detail {
 std::atomic_uint32_t g_frameInterpolationFps{0};
 std::atomic_bool g_frameInterpolationRecording{false};
 }
+FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType, HashType, HashType,
+                                                                HashType) noexcept {
+  return {};
+}
 std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
     const FrameInterpolationDrawIdentity&, const Mat4x4<float>&, uint16_t,
     const InterpolatedUniformLayout&) noexcept { return {}; }

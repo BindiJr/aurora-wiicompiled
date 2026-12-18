@@ -22,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -541,6 +542,9 @@ struct PreparedAffinePair {
   std::array<float, 3> residual{};
   bool arc = false;
   bool linear = false;
+  // A linear pair whose basis turned past 90 degrees, or whose mesh has such a bone: blending
+  // would fold the mesh, so only the translation is blended and the basis is the current one.
+  bool turned = false;
   bool identical = false;
   bool valid = false;
   // Why an invalid pair was rejected (diagnostics only).
@@ -581,7 +585,10 @@ PreparedAffinePair prepare_affine_pair(const Mat3x4<float>& previous,
     // decomposition. Blend their coefficients like palette matrices instead of freezing them, but
     // let a matrix collapsed to a point (hidden) snap rather than shrink and drift across slots.
     if (blendable_degenerate(previous) && blendable_degenerate(current)) {
-      return prepare_indexed_pair(previous, current);
+      auto linearPair = prepare_indexed_pair(previous, current);
+      // Only skinned bones keep their current basis when turned.
+      linearPair.turned = false;
+      return linearPair;
     }
     pair.reject = PreparedAffinePair::Reject::Malformed;
     return pair;
@@ -664,6 +671,48 @@ PreparedAffinePair prepare_indexed_pair(const Mat3x4<float>& previous,
     pair.reject = PreparedAffinePair::Reject::Moved;
     return pair;
   }
+  // Same 90 degree bound as the rigid quaternion gate. For an orthogonal basis the cosines
+  // between matching unit columns sum to 1 + 2cos(angle); a sheared or flattened basis only
+  // counts as turned when a column reverses.
+  std::array<std::array<float, 3>, 3> before{};
+  std::array<std::array<float, 3>, 3> after{};
+  std::array<float, 3> beforeLength{};
+  std::array<float, 3> afterLength{};
+  float longest = 0.0f;
+  for (size_t column = 0; column < 3; ++column) {
+    before[column] = {previous.m0[column], previous.m1[column], previous.m2[column]};
+    after[column] = {current.m0[column], current.m1[column], current.m2[column]};
+    beforeLength[column] = std::sqrt(dot3(before[column], before[column]));
+    afterLength[column] = std::sqrt(dot3(after[column], after[column]));
+    longest = std::max({longest, beforeLength[column], afterLength[column]});
+  }
+  // A column much shorter than the rest can swing through zero without the basis turning.
+  const float usableLength = std::max(kMinimumScale, longest * 0.1f);
+  float cosineSum = 0.0f;
+  size_t usableColumns = 0;
+  bool columnReversed = false;
+  for (size_t column = 0; column < 3; ++column) {
+    if (beforeLength[column] < usableLength || afterLength[column] < usableLength) {
+      continue;
+    }
+    const float cosine = dot3(before[column], after[column]) / (beforeLength[column] * afterLength[column]);
+    cosineSum += cosine;
+    columnReversed = columnReversed || cosine < 0.0f;
+    ++usableColumns;
+  }
+  const auto orthogonal = [](const std::array<std::array<float, 3>, 3>& basis,
+                             const std::array<float, 3>& lengths) noexcept {
+    constexpr float kMaximumCosine = 0.05f;
+    for (size_t first = 0; first < 3; ++first) {
+      const size_t second = (first + 1) % 3;
+      if (std::abs(dot3(basis[first], basis[second])) > kMaximumCosine * lengths[first] * lengths[second]) {
+        return false;
+      }
+    }
+    return true;
+  };
+  pair.turned = columnReversed || (usableColumns == 3 && cosineSum < 1.0f &&
+                                   orthogonal(before, beforeLength) && orthogonal(after, afterLength));
   pair.valid = true;
   return pair;
 }
@@ -684,8 +733,9 @@ bool evaluate_affine_pair(const PreparedAffinePair& pair, float weight,
     for (size_t row = 0; row < 3; ++row) {
       for (size_t column = 0; column < 4; ++column) {
         const float before = (*previousRows[row])[column];
+        const float after = (*currentRows[row])[column];
         (*outputRows[row])[column] =
-            before + ((*currentRows[row])[column] - before) * weight;
+            pair.turned && column < 3 ? after : before + (after - before) * weight;
       }
     }
     return true;
@@ -892,6 +942,19 @@ float snapshot_match_distance_squared(const FrameTransformEntry& previousEntry,
   return static_cast<float>(distance / static_cast<double>(matchedMatrices));
 }
 
+FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType geometry, HashType pipeline,
+                                                                HashType texture,
+                                                                HashType matrixTopology) noexcept {
+  // A texture animation must not move a draw's history onto a look-alike that showed that
+  // frame last time, so the texture only breaks ties (see finalize_frame_interpolation).
+  return {
+      .combined = xxh3_hash(geometry, xxh3_hash(matrixTopology, pipeline)),
+      .pipeline = pipeline,
+      .texture = texture,
+      .matrixTopology = matrixTopology,
+  };
+}
+
 namespace {
 void apply_frame_interpolation_rates() noexcept {
   const uint32_t configured = s_configuredInterpolationFps.load(std::memory_order_acquire);
@@ -1051,6 +1114,7 @@ void finalize_frame_interpolation() noexcept {
 
   struct MatchEdge {
     float distance = std::numeric_limits<float>::infinity();
+    bool sameTexture = false;
     size_t previous = SIZE_MAX;
     size_t current = SIZE_MAX;
   };
@@ -1142,6 +1206,8 @@ void finalize_frame_interpolation() noexcept {
         if (std::isfinite(distance)) {
           edges.push_back({
               .distance = distance,
+              .sameTexture = previousEntry.identity.texture ==
+                             s_currentFrameTransforms[currentIndex].identity.texture,
               .previous = previousIndex,
               .current = currentIndex,
           });
@@ -1260,16 +1326,67 @@ void finalize_frame_interpolation() noexcept {
         }
       }
 
+      // Co-located layers tie on distance; keep each on the texture it had.
       std::sort(edges.begin(), edges.end(), [](const MatchEdge& lhs, const MatchEdge& rhs) {
-        return lhs.distance < rhs.distance;
-      });
-      for (const auto& edge : edges) {
-        if (previousMatched[edge.previous] || currentMatched[edge.current]) {
-          continue;
+        if (lhs.distance != rhs.distance) {
+          return lhs.distance < rhs.distance;
         }
-        currentToPrevious[edge.current] = edge.previous;
-        previousMatched[edge.previous] = 1;
-        currentMatched[edge.current] = 1;
+        return lhs.sameTexture && !rhs.sameTexture;
+      });
+      const auto assign = [&](bool sameTextureFirst, double& cost) {
+        size_t pairs = 0;
+        cost = 0.0;
+        for (int pass = sameTextureFirst ? 0 : 1; pass < 2; ++pass) {
+          const bool sameTextureOnly = pass == 0;
+          for (const auto& edge : edges) {
+            if ((sameTextureOnly && !edge.sameTexture) || previousMatched[edge.previous] ||
+                currentMatched[edge.current]) {
+              continue;
+            }
+            currentToPrevious[edge.current] = edge.previous;
+            previousMatched[edge.previous] = 1;
+            currentMatched[edge.current] = 1;
+            cost += edge.distance;
+            ++pairs;
+          }
+        }
+        return pairs;
+      };
+      const auto unassign = [&] {
+        for (const size_t currentIndex : groupCurrentIndices) {
+          if (currentMatched[currentIndex]) {
+            previousMatched[currentToPrevious[currentIndex]] = 0;
+            currentMatched[currentIndex] = 0;
+            currentToPrevious[currentIndex] = SIZE_MAX;
+          }
+        }
+      };
+      double nearestCost = 0.0;
+      const size_t nearestPairs = assign(false, nearestCost);
+      // Nearest-first lets a flashing look-alike keep its own history, but look-alikes that keep
+      // their textures are told apart better by texture when that explains the motion with less.
+      // Draws left over after the texture pass must pair as nearest-first paired them.
+      if (std::any_of(edges.begin(), edges.end(), [](const MatchEdge& edge) { return !edge.sameTexture; })) {
+        static std::vector<size_t> nearestPrevious;
+        nearestPrevious.clear();
+        for (const size_t currentIndex : groupCurrentIndices) {
+          nearestPrevious.push_back(currentToPrevious[currentIndex]);
+        }
+        unassign();
+        double sameTextureCost = 0.0;
+        const size_t sameTexturePairs = assign(true, sameTextureCost);
+        bool leftoversAgree = true;
+        for (size_t i = 0; i < groupCurrentIndices.size() && leftoversAgree; ++i) {
+          const size_t currentIndex = groupCurrentIndices[i];
+          const size_t previousIndex = currentToPrevious[currentIndex];
+          leftoversAgree = !currentMatched[currentIndex] || previousIndex == nearestPrevious[i] ||
+                           s_previousFrameTransforms[previousIndex].identity.texture ==
+                               s_currentFrameTransforms[currentIndex].identity.texture;
+        }
+        if (!leftoversAgree || sameTexturePairs < nearestPairs || sameTextureCost >= nearestCost) {
+          unassign();
+          assign(false, nearestCost);
+        }
       }
     }
   };
@@ -1360,6 +1477,10 @@ void finalize_frame_interpolation() noexcept {
       arcPairs += positionPair.valid && positionPair.arc ? 1u : 0u;
       preparedPairs.push_back(indexed ? prepare_indexed_pair(previousNormal, currentNormal)
                                       : prepare_affine_pair(previousNormal, currentNormal));
+      if (indexed) {
+        // Lighting follows whichever way the mesh itself is drawn.
+        preparedPairs.back().turned = preparedPairs[pairOffset].turned;
+      }
       return pairOffset;
     };
 
@@ -1513,6 +1634,108 @@ void finalize_frame_interpolation() noexcept {
         prepared.previousProjectionEntry = previousTransformIndex;
         prepared.nonIndexedPairOffset = appendPreparedPair(
             previous.position, current.position, previous.normal, current.normal, false);
+      }
+    }
+    // Bones turned past 90 degrees, tallied once per bone and viewport: a few are spinning parts,
+    // but most of them turning at once is the view flipping (the rear-view camera).
+    struct ViewTurn {
+      HashType viewport = 0;
+      uint32_t judgedBones = 0;
+      uint32_t turnedBones = 0;
+    };
+    static std::vector<ViewTurn> viewTurns;
+    static std::vector<uint8_t> resetPalettes;
+    viewTurns.clear();
+    resetPalettes.assign(paletteDraws.size(), 0);
+    const auto preparedPalette = [&](uint32_t palette) -> PreparedTransformInterpolation& {
+      return preparedTransforms[paletteDraws[palette]];
+    };
+    const auto viewTurnOf = [&](uint32_t palette) {
+      const HashType viewport = s_currentFrameTransforms[paletteDraws[palette]].transform.viewportIdentity;
+      auto viewTurn = std::find_if(viewTurns.begin(), viewTurns.end(),
+                                   [&](const ViewTurn& turn) { return turn.viewport == viewport; });
+      if (viewTurn == viewTurns.end()) {
+        viewTurn = viewTurns.insert(viewTurns.end(), ViewTurn{.viewport = viewport});
+      }
+      return viewTurn;
+    };
+    // A bone is one run of equal slot hashes, shared by every chunk that uses it.
+    const auto forEachBone = [&](const auto& visit) {
+      for (size_t runStart = 0; runStart < paletteSlotKeys.size();) {
+        size_t runEnd = runStart + 1;
+        while (runEnd < paletteSlotKeys.size() && paletteSlotKeys[runEnd].hash == paletteSlotKeys[runStart].hash) {
+          ++runEnd;
+        }
+        visit(std::span{paletteSlotKeys.data() + runStart, runEnd - runStart});
+        runStart = runEnd;
+      }
+    };
+    forEachBone([&](std::span<const PaletteSlotKey> bone) {
+      const auto judged = std::find_if(bone.begin(), bone.end(), [&](const PaletteSlotKey& key) {
+        return preparedPalette(key.palette).indexedValid;
+      });
+      if (judged == bone.end()) {
+        return;
+      }
+      const auto& resolved = resolvedSlots[static_cast<size_t>(judged->palette) * MaxPnMtx + judged->slot];
+      const auto& current = s_currentFrameTransforms[paletteDraws[judged->palette]].transform;
+      // Bones hidden by zero scale have no orientation to judge.
+      if (!blendable_degenerate(*resolved.position) ||
+          !blendable_degenerate(current.indexedMatrices->position[judged->slot])) {
+        return;
+      }
+      const auto viewTurn = viewTurnOf(judged->palette);
+      ++viewTurn->judgedBones;
+      if (!preparedPairs[preparedPalette(judged->palette).indexedPairOffsets[judged->slot]].turned) {
+        return;
+      }
+      ++viewTurn->turnedBones;
+      for (const auto& key : bone) {
+        if (preparedPalette(key.palette).indexedValid) {
+          resetPalettes[key.palette] = 1;
+        }
+      }
+    });
+    // A flipped view repeats every turned palette's end pose, as rigid draws past the quaternion
+    // gate do. Otherwise a bone jumping past 90 degrees is an animation reset, which moves the
+    // rest of its mesh too, so every bone of every chunk joined to it keeps its current basis.
+    for (uint32_t palette = 0; palette < paletteDraws.size(); ++palette) {
+      const auto viewTurn = resetPalettes[palette] != 0 ? viewTurnOf(palette) : viewTurns.end();
+      if (viewTurn != viewTurns.end() && viewTurn->turnedBones * 4 > viewTurn->judgedBones * 3) {
+        preparedPalette(palette).indexedValid = false;
+        resetPalettes[palette] = 0;
+        ++frozenPairs;
+        ++frozenTurned;
+      }
+    }
+    for (bool spread = true; spread;) {
+      spread = false;
+      forEachBone([&](std::span<const PaletteSlotKey> bone) {
+        // Hidden bones are all alike, so they do not join meshes.
+        const auto& front = bone.front();
+        if (!blendable_degenerate(
+                s_currentFrameTransforms[paletteDraws[front.palette]].transform.indexedMatrices->position[front.slot]) ||
+            std::none_of(bone.begin(), bone.end(),
+                         [&](const PaletteSlotKey& key) { return resetPalettes[key.palette] != 0; })) {
+          return;
+        }
+        for (const auto& key : bone) {
+          if (resetPalettes[key.palette] == 0 && preparedPalette(key.palette).indexedValid) {
+            resetPalettes[key.palette] = 1;
+            spread = true;
+          }
+        }
+      });
+    }
+    for (uint32_t palette = 0; palette < paletteDraws.size(); ++palette) {
+      if (resetPalettes[palette] == 0) {
+        continue;
+      }
+      for (const size_t pairOffset : preparedPalette(palette).indexedPairOffsets) {
+        if (pairOffset != kNoPreparedPair) {
+          preparedPairs[pairOffset].turned = true;
+          preparedPairs[pairOffset + 1].turned = true;
+        }
       }
     }
     s_diagFrozen.store(frozenPairs, std::memory_order_relaxed);
