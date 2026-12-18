@@ -448,6 +448,8 @@ void initialize(const AuroraWindowSize& size) noexcept {
 
 Rml::Context* get_context() noexcept { return g_context; }
 
+const webgpu::TextureWithSampler& render_target() noexcept { return s_renderTarget; }
+
 bool is_initialized() noexcept { return g_context != nullptr; }
 
 void set_ui_scale(float scale) noexcept { s_uiScale = scale > 0.0f ? std::clamp(scale, 0.25f, 4.0f) : 0.0f; }
@@ -530,7 +532,8 @@ InputResult process_input(const input::InputEvent& event) noexcept {
 }
 
 RecordedFrame record_frame(const webgpu::Viewport& presentViewport) noexcept {
-  if (g_context == nullptr) {
+  // No document open (nothing loaded, or every one closed): no render target, no pass, nothing drawn.
+  if (g_context == nullptr || g_context->GetNumDocuments() == 0) {
     return {};
   }
 

@@ -1112,6 +1112,18 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
                                 sCapturePresented ? webgpu::resample_present_source(encoder, viewport, presentSource)
                                                   : presentSource,
                                 thisCapturePath, capture);
+#if AURORA_ENABLE_RMLUI
+      frame_capture::Readback rmlCapture;
+      bool rmlCapturing = false;
+      if (capturing && rmlBindGroup) {
+        const std::string& path = thisCapturePath;
+        const auto dot = path.rfind('.');
+        rmlCapturing = frame_capture::record(encoder, rmlui::render_target(),
+                                             dot == std::string::npos ? path + "-rml"
+                                                                      : path.substr(0, dot) + "-rml" + path.substr(dot),
+                                             rmlCapture);
+      }
+#endif
       brightness_probe::Slot* const probe = canPresent ? brightness_probe::record(encoder, presentSource) : nullptr;
       const wgpu::CommandBufferDescriptor cmdBufDescriptor{.label = "Redraw command buffer"};
       wgpu::CommandBuffer buffer;
@@ -1124,6 +1136,11 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       if (capturing) {
         frame_capture::write(capture);
       }
+#if AURORA_ENABLE_RMLUI
+      if (rmlCapturing) {
+        frame_capture::write(rmlCapture);
+      }
+#endif
       brightness_probe::after_submit(probe);
 
       if (g_metalfxPendingOutput) {
