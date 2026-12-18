@@ -292,6 +292,24 @@ TEST_F(FrameInterpolationTest, PaletteTurningAsAWholeRepeatsTheCurrentPose) {
   EXPECT_NEAR(staged_position(staged[0], 1).m0.x(), -1.f, 1e-5f);
 }
 
+TEST_F(FrameInterpolationTest, ViewFlipFreezesChunksJoinedToTheFlippedMesh) {
+  // The second chunk only shares the one bone that did not turn.
+  std::vector<Mat3x4<float>> before;
+  std::vector<Mat3x4<float>> after;
+  for (int bone = 0; bone < 4; ++bone) {
+    before.push_back(rotation_z(0.f, 300.f + 40.f * bone, 0.f, -500.f));
+    after.push_back(rotation_z(180.f, -300.f - 40.f * bone, 0.f, -500.f));
+  }
+  before.push_back(translation(50.f, 0.f, -500.f));
+  after.push_back(translation(70.f, 0.f, -500.f));
+  run_frame({{.geometry = 1, .slots = before}, {.geometry = 2, .slots = {before.back()}, .palette = true}});
+  const auto staged = run_frame({{.geometry = 1, .slots = after}, {.geometry = 2, .slots = {after.back()}, .palette = true}});
+  ASSERT_NE(staged[0], nullptr);
+  ASSERT_NE(staged[1], nullptr);
+  EXPECT_NEAR(staged_position(staged[0], 4).m0.w(), 70.f, 1e-4f);
+  EXPECT_NEAR(staged_position(staged[1], 0).m0.w(), 70.f, 1e-4f);
+}
+
 TEST_F(FrameInterpolationTest, HiddenBoneDoesNotHideAViewFlip) {
   const Mat3x4<float> hidden{};
   run_frame({{.slots = {rotation_z(0.f, 300.f, 0.f, -500.f), hidden, rotation_z(0.f, 340.f, 0.f, -500.f)}}});
@@ -314,6 +332,14 @@ TEST(FrameInterpolationTransform, IndexedSlotTurnedPastNinetyDegreesKeepsCurrent
   const auto gentle = rotation_z(60.f, 40.f, 0.f, 0.f);
   ASSERT_TRUE(interpolate_indexed_transform(previous, gentle, 0.5f, output));
   EXPECT_NEAR(output.m0.x(), (1.f + gentle.m0.x()) * 0.5f, 1e-6f);
+}
+
+TEST(FrameInterpolationTransform, IndexedTurnIsFoundThroughAScaleChange) {
+  const Mat3x4<float> previous{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}};
+  const Mat3x4<float> current{{-20.f, 0.f, 0.f, 0.f}, {0.f, -20.f, 0.f, 0.f}, {0.f, 0.f, 20.f, 0.f}};
+  Mat3x4<float> output{};
+  ASSERT_TRUE(interpolate_indexed_transform(previous, current, 0.5f, output));
+  EXPECT_NEAR(output.m0.x(), -20.f, 1e-5f);
 }
 
 TEST(FrameInterpolationTransform, IndexedTurnIsMeasuredByAngleNotByColumn) {

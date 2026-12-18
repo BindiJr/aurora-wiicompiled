@@ -678,21 +678,25 @@ PreparedAffinePair prepare_indexed_pair(const Mat3x4<float>& previous,
   std::array<std::array<float, 3>, 3> after{};
   std::array<float, 3> beforeLength{};
   std::array<float, 3> afterLength{};
-  float longest = 0.0f;
+  float beforeLongest = 0.0f;
+  float afterLongest = 0.0f;
   for (size_t column = 0; column < 3; ++column) {
     before[column] = {previous.m0[column], previous.m1[column], previous.m2[column]};
     after[column] = {current.m0[column], current.m1[column], current.m2[column]};
     beforeLength[column] = std::sqrt(dot3(before[column], before[column]));
     afterLength[column] = std::sqrt(dot3(after[column], after[column]));
-    longest = std::max({longest, beforeLength[column], afterLength[column]});
+    beforeLongest = std::max(beforeLongest, beforeLength[column]);
+    afterLongest = std::max(afterLongest, afterLength[column]);
   }
-  // A column much shorter than the rest can swing through zero without the basis turning.
-  const float usableLength = std::max(kMinimumScale, longest * 0.1f);
+  // A column much shorter than the rest of its basis can swing through zero without the basis
+  // turning.
+  const float beforeUsable = std::max(kMinimumScale, beforeLongest * 0.1f);
+  const float afterUsable = std::max(kMinimumScale, afterLongest * 0.1f);
   float cosineSum = 0.0f;
   size_t usableColumns = 0;
   bool columnReversed = false;
   for (size_t column = 0; column < 3; ++column) {
-    if (beforeLength[column] < usableLength || afterLength[column] < usableLength) {
+    if (beforeLength[column] < beforeUsable || afterLength[column] < afterUsable) {
       continue;
     }
     const float cosine = dot3(before[column], after[column]) / (beforeLength[column] * afterLength[column]);
@@ -1696,37 +1700,49 @@ void finalize_frame_interpolation() noexcept {
         }
       }
     });
-    // A flipped view repeats every turned palette's end pose, as rigid draws past the quaternion
+    // Spreads a flag to every chunk joined to a flagged one through a visible bone.
+    const auto spreadThroughBones = [&](std::vector<uint8_t>& flags) {
+      for (bool spread = true; spread;) {
+        spread = false;
+        forEachBone([&](std::span<const PaletteSlotKey> bone) {
+          // Hidden bones are all alike, so they do not join meshes.
+          const auto& front = bone.front();
+          if (!blendable_degenerate(
+                  s_currentFrameTransforms[paletteDraws[front.palette]].transform.indexedMatrices->position[front.slot]) ||
+              std::none_of(bone.begin(), bone.end(), [&](const PaletteSlotKey& key) { return flags[key.palette] != 0; })) {
+            return;
+          }
+          for (const auto& key : bone) {
+            if (flags[key.palette] == 0 && preparedPalette(key.palette).indexedValid) {
+              flags[key.palette] = 1;
+              spread = true;
+            }
+          }
+        });
+      }
+    };
+    // A flipped view repeats the end pose of every turned mesh, as rigid draws past the quaternion
     // gate do. Otherwise a bone jumping past 90 degrees is an animation reset, which moves the
     // rest of its mesh too, so every bone of every chunk joined to it keeps its current basis.
+    static std::vector<uint8_t> frozenPalettes;
+    frozenPalettes.assign(paletteDraws.size(), 0);
     for (uint32_t palette = 0; palette < paletteDraws.size(); ++palette) {
       const auto viewTurn = resetPalettes[palette] != 0 ? viewTurnOf(palette) : viewTurns.end();
       if (viewTurn != viewTurns.end() && viewTurn->turnedBones * 4 > viewTurn->judgedBones * 3) {
+        frozenPalettes[palette] = 1;
+        resetPalettes[palette] = 0;
+      }
+    }
+    spreadThroughBones(frozenPalettes);
+    for (uint32_t palette = 0; palette < paletteDraws.size(); ++palette) {
+      if (frozenPalettes[palette] != 0) {
         preparedPalette(palette).indexedValid = false;
         resetPalettes[palette] = 0;
         ++frozenPairs;
         ++frozenTurned;
       }
     }
-    for (bool spread = true; spread;) {
-      spread = false;
-      forEachBone([&](std::span<const PaletteSlotKey> bone) {
-        // Hidden bones are all alike, so they do not join meshes.
-        const auto& front = bone.front();
-        if (!blendable_degenerate(
-                s_currentFrameTransforms[paletteDraws[front.palette]].transform.indexedMatrices->position[front.slot]) ||
-            std::none_of(bone.begin(), bone.end(),
-                         [&](const PaletteSlotKey& key) { return resetPalettes[key.palette] != 0; })) {
-          return;
-        }
-        for (const auto& key : bone) {
-          if (resetPalettes[key.palette] == 0 && preparedPalette(key.palette).indexedValid) {
-            resetPalettes[key.palette] = 1;
-            spread = true;
-          }
-        }
-      });
-    }
+    spreadThroughBones(resetPalettes);
     for (uint32_t palette = 0; palette < paletteDraws.size(); ++palette) {
       if (resetPalettes[palette] == 0) {
         continue;
