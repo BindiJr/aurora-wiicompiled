@@ -1,5 +1,8 @@
 #pragma once
 #include <array>
+#include <span>
+#include <string>
+#include <string_view>
 #include <memory>
 #include <vector>
 
@@ -114,6 +117,10 @@ public:
     Count,
   };
 
+  // A texture a runtime texture provider made (by its source), given new texels of the same size (RGBA8,
+  // premultiplied): uploaded on its next use. False if no such texture is loaded or the size differs.
+  bool UpdateRuntimeTexture(std::string_view source, std::span<const std::byte> rgba8, uint32_t width, uint32_t height);
+
 private:
   struct RenderTarget {
     wgpu::Texture texture;
@@ -133,6 +140,7 @@ private:
   gfx::Viewport m_viewport{};
 
   Rml::TextureHandle m_nullTexture = 0;
+  std::vector<std::pair<std::string, Rml::TextureHandle>> m_runtimeTextures; // provider textures by source
   Rml::CompiledGeometryHandle m_clipResetGeometry = 0;
   Rml::Vector2i m_clipResetGeometrySize{};
   std::vector<RenderTarget> m_layers;

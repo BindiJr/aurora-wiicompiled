@@ -547,7 +547,11 @@ Rml::TextureHandle WebGPURenderInterface::LoadTexture(Rml::Vector2i& dimensions,
 
     dimensions.x = static_cast<int>(runtimeTexture->width);
     dimensions.y = static_cast<int>(runtimeTexture->height);
-    return GenerateTexture({texels, size}, dimensions, mipmapLevels);
+    const Rml::TextureHandle handle = GenerateTexture({texels, size}, dimensions, mipmapLevels);
+    if (mipmapLevels == 1) {
+      m_runtimeTextures.emplace_back(source, handle);
+    }
+    return handle;
   }
 
   // load texels from image source
@@ -595,7 +599,29 @@ Rml::TextureHandle WebGPURenderInterface::GenerateTexture(Rml::Span<const Rml::b
 }
 
 void WebGPURenderInterface::ReleaseTexture(Rml::TextureHandle texture) {
+  std::erase_if(m_runtimeTextures, [texture](const auto& entry) { return entry.second == texture; });
   delete reinterpret_cast<ShaderTextureData*>(texture);
+}
+
+bool WebGPURenderInterface::UpdateRuntimeTexture(std::string_view source, std::span<const std::byte> rgba8,
+                                                 uint32_t width, uint32_t height) {
+  bool updated = false;
+  for (const auto& [key, handle] : m_runtimeTextures) {
+    // (RmlUi may hand the source over joined to the document's path: match the end.)
+    if (key.size() < source.size() || key.compare(key.size() - source.size(), source.size(), source) != 0) {
+      continue;
+    }
+    auto* texData = reinterpret_cast<ShaderTextureData*>(handle);
+    if (texData->m_size.width != width || texData->m_size.height != height || texData->m_mipLevels != 1 ||
+        rgba8.size() < static_cast<size_t>(width) * height * rmlBytesPerPixel) {
+      continue;
+    }
+    const auto* texels = reinterpret_cast<const Rml::byte*>(rgba8.data());
+    texData->m_pendingUpload.assign(texels, texels + static_cast<size_t>(width) * height * rmlBytesPerPixel);
+    texData->m_uploaded = false;
+    updated = true;
+  }
+  return updated;
 }
 
 void WebGPURenderInterface::EnableScissorRegion(bool enable) {

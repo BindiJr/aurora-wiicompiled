@@ -458,6 +458,12 @@ const webgpu::TextureWithSampler& render_target() noexcept { return s_renderTarg
 
 bool is_initialized() noexcept { return g_context != nullptr; }
 
+bool update_runtime_texture(std::string_view source, const RuntimeTexture& texture) noexcept {
+  auto* renderInterface = get_render_interface();
+  return renderInterface != nullptr && g_context != nullptr &&
+         renderInterface->UpdateRuntimeTexture(source, texture.rgba8, texture.width, texture.height);
+}
+
 void set_ui_scale(float scale) noexcept { s_uiScale = scale > 0.0f ? std::clamp(scale, 0.25f, 4.0f) : 0.0f; }
 
 float get_ui_scale() noexcept { return s_uiScale; }

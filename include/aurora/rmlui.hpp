@@ -54,6 +54,9 @@ struct RuntimeTexture {
 using TextureProvider = std::function<std::optional<RuntimeTexture>(std::string_view)>;
 
 void register_texture_provider(std::string scheme, TextureProvider provider);
+// New texels for a texture a provider made (the same source and size; RGBA8, premultiplied), e.g. a movie's next
+// frame: uploaded when it is next drawn. False if it isn't loaded (yet) or the size differs. On the RmlUi thread.
+bool update_runtime_texture(std::string_view source, const RuntimeTexture& texture) noexcept;
 void unregister_texture_provider(std::string_view scheme) noexcept;
 
 } // namespace aurora::rmlui
