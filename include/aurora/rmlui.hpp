@@ -57,6 +57,10 @@ void register_texture_provider(std::string scheme, TextureProvider provider);
 // New texels for a texture a provider made (the same source and size; RGBA8, premultiplied), e.g. a movie's next
 // frame: uploaded when it is next drawn. False if it isn't loaded (yet) or the size differs. On the RmlUi thread.
 bool update_runtime_texture(std::string_view source, const RuntimeTexture& texture) noexcept;
+// An image source that shows an EFB copy (the destination GXCopyTex was given): each draw binds whatever copy was
+// last made there, as the game's own draws of that texture do (transparent until one is). The size is the image's
+// for layout. Register before a document asks for the source.
+void register_copy_texture(std::string source, const void* dest, uint32_t width, uint32_t height) noexcept;
 void unregister_texture_provider(std::string_view scheme) noexcept;
 
 } // namespace aurora::rmlui

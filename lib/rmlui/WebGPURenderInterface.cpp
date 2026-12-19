@@ -20,6 +20,7 @@
 
 #include "../gfx/recording.hpp"
 #include "../gfx/texture.hpp"
+#include "../gx/gx.hpp"
 #include "../logging.hpp"
 #include "../webgpu/gpu.hpp"
 
@@ -59,6 +60,7 @@ struct ShaderTextureData {
   uint32_t m_mipLevels;
   uint32_t m_bytesPerPixel;
   bool m_uploaded = false;
+  const void* m_copyDest = nullptr; // register_copy_texture's: the EFB copy made there, bound at each draw
 };
 
 struct CompiledShaderData {
@@ -428,6 +430,15 @@ void WebGPURenderInterface::DrawGeometry(Rml::CompiledGeometryHandle geometry, R
     return;
   }
   queue_texture_upload_if_needed(*textureData);
+  wgpu::TextureView view = textureData->m_textureView;
+  if (textureData->m_copyDest != nullptr) {
+    // (Recorded after the GX frame is processed: the copies are this frame's.)
+    const auto it = gx::g_gxState.copyTextures.find(textureData->m_copyDest);
+    if (it == gx::g_gxState.copyTextures.end() || !it->second) {
+      return;
+    }
+    view = it->second.handle->sampleTextureView;
+  }
 
   const auto uniformRange = SetupRenderState(translation);
   const auto vertexRange =
@@ -440,7 +451,7 @@ void WebGPURenderInterface::DrawGeometry(Rml::CompiledGeometryHandle geometry, R
       .vertexRange = vertexRange,
       .indexRange = indexRange,
       .uniformRange = uniformRange,
-      .bindGroup1 = texture_bind_group_ref(textureData->m_textureView),
+      .bindGroup1 = texture_bind_group_ref(view),
       .bindGroup2 = effectUniform.size != 0 ? uniform_bind_group_ref() : 0,
       .bindGroup2DynamicOffset = effectUniform.offset,
       .dynamicBindGroupMask = effectUniform.size != 0 ? (1u << 2u) : 0u,
@@ -514,6 +525,17 @@ static std::vector<Rml::byte> generate_mips(std::span<Rml::byte const> source, u
 }
 
 Rml::TextureHandle WebGPURenderInterface::LoadTexture(Rml::Vector2i& dimensions, const Rml::String& source) {
+  if (const auto copy = find_copy_texture(source)) {
+    auto* texData = new ShaderTextureData();
+    texData->m_size = {copy->width, copy->height, 1};
+    texData->m_mipLevels = 1;
+    texData->m_bytesPerPixel = rmlBytesPerPixel;
+    texData->m_uploaded = true;
+    texData->m_copyDest = copy->dest;
+    dimensions.x = static_cast<int>(copy->width);
+    dimensions.y = static_cast<int>(copy->height);
+    return reinterpret_cast<Rml::TextureHandle>(texData);
+  }
   if (const auto runtimeTexture = load_runtime_texture(source)) {
     constexpr size_t texelSize = 4;
     size_t size = static_cast<size_t>(runtimeTexture->width) * static_cast<size_t>(runtimeTexture->height) * texelSize;

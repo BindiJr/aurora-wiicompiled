@@ -11,6 +11,7 @@ namespace {
 struct ProviderRegistry {
   std::mutex mutex;
   std::unordered_map<std::string, TextureProvider> providers;
+  std::unordered_map<std::string, CopyTextureSource> copies;
 };
 
 ProviderRegistry& registry() {
@@ -53,6 +54,23 @@ void unregister_texture_provider(std::string_view scheme) noexcept {
   auto& providers = registry();
   const std::lock_guard lock(providers.mutex);
   providers.providers.erase(std::string(scheme));
+}
+
+void register_copy_texture(std::string source, const void* dest, uint32_t width, uint32_t height) noexcept {
+  auto& providers = registry();
+  const std::lock_guard lock(providers.mutex);
+  providers.copies[std::move(source)] = CopyTextureSource{dest, width, height};
+}
+
+std::optional<CopyTextureSource> find_copy_texture(std::string_view source) {
+  auto& providers = registry();
+  const std::lock_guard lock(providers.mutex);
+  for (const auto& [key, copy] : providers.copies) {
+    if (source.size() >= key.size() && source.compare(source.size() - key.size(), key.size(), key) == 0) {
+      return copy;
+    }
+  }
+  return std::nullopt;
 }
 
 std::optional<RuntimeTexture> load_runtime_texture(std::string_view source) {
