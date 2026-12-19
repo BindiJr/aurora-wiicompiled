@@ -18,6 +18,12 @@ if (NOT TARGET gtest)
   FetchContent_MakeAvailable(googletest)
 endif ()
 
+if(WIN32 AND TARGET usb-1.0)
+  add_executable(windows_device_filter_tests windows_device_filter_test.cpp)
+  target_link_libraries(windows_device_filter_tests PRIVATE gtest_main)
+  gtest_discover_tests(windows_device_filter_tests)
+endif()
+
 add_executable(wpad_tests
   wpad_test.cpp
   wpad_header_test.c
