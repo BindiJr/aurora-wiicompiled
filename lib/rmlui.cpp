@@ -12,6 +12,7 @@
 
 #include "window.hpp"
 #include "internal.hpp"
+#include "mirror.hpp"
 #include "rmlui/FileInterface_SDL.h"
 #include "rmlui/GlassFilter.hpp"
 #include "rmlui/ImageEffects.hpp"
@@ -462,6 +463,8 @@ void initialize(const AuroraWindowSize& size) noexcept {
 Rml::Context* get_context() noexcept { return g_context; }
 
 Rml::Context* get_second_context() noexcept { return g_secondContext; }
+
+bool second_context_shown() noexcept { return g_secondContext != nullptr && mirror::active(); }
 
 void set_font_engine(Rml::FontEngineInterface* engine) noexcept { s_fontEngine = engine; }
 

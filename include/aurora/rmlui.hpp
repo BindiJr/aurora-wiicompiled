@@ -32,6 +32,9 @@ Rml::Context* get_context() noexcept;
 // documents are drawn over that window's picture while the mirror is shown, laid out at the main context's size and
 // scale. It gets no input. Null before RmlUi starts.
 Rml::Context* get_second_context() noexcept;
+// Whether the second display's window is shown now (its context's documents are drawn), so a page can give each
+// window its own content; false with no second window (one display shows the main context only).
+bool second_context_shown() noexcept;
 // A font engine of the application's, in place of RmlUi's FreeType one. Call before aurora starts RmlUi (it is set
 // just before Rml::Initialise); the engine must outlive RmlUi. Null keeps RmlUi's own.
 void set_font_engine(Rml::FontEngineInterface* engine) noexcept;
