@@ -274,6 +274,11 @@ void encode_pass(const wgpu::CommandEncoder& encoder, const wgpu::TextureView& t
                                     frame.source.size.height);
     pass.SetViewport(viewport.left, viewport.top, viewport.width, viewport.height, 0.f, 1.f);
     pass.Draw(3);
+    if (frame.overlay && sPipelines.premultiplied) {
+      pass.SetPipeline(sPipelines.premultiplied);
+      pass.SetBindGroup(0, frame.overlay, 0, nullptr);
+      pass.Draw(3);
+    }
   }
   pass.End();
 }
@@ -345,7 +350,9 @@ void initialize(bool startHidden) noexcept {
       Log.warn("Mirror: the mirror surface has no 8-bit SDR format; mirror off");
     } else if (presentMode != wgpu::PresentMode::Undefined) {
       if (format == webgpu::g_graphicsConfig.surfaceConfiguration.format) {
-        sPipelines = {.opaque = webgpu::g_CopyPipeline, .dimmed = webgpu::g_CopyDimmedPipeline};
+        sPipelines = {.opaque = webgpu::g_CopyPipeline,
+                      .dimmed = webgpu::g_CopyDimmedPipeline,
+                      .premultiplied = webgpu::g_CopyPremultipliedAlphaPipeline};
       } else {
         sPipelines = webgpu::create_copy_pipelines(format);
       }

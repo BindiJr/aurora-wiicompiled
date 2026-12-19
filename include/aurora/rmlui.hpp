@@ -28,6 +28,10 @@ inline constexpr const char* TouchEndEvent = "touchend";
 inline constexpr const char* TouchCancelEvent = "touchcancel";
 
 Rml::Context* get_context() noexcept;
+// A second context, for the second display's window (the mirror window, doc 86 / dual display, doc 91): its
+// documents are drawn over that window's picture while the mirror is shown, laid out at the main context's size and
+// scale. It gets no input. Null before RmlUi starts.
+Rml::Context* get_second_context() noexcept;
 // A font engine of the application's, in place of RmlUi's FreeType one. Call before aurora starts RmlUi (it is set
 // just before Rml::Initialise); the engine must outlive RmlUi. Null keeps RmlUi's own.
 void set_font_engine(Rml::FontEngineInterface* engine) noexcept;

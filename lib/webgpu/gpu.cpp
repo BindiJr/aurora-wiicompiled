@@ -542,6 +542,21 @@ static wgpu::RenderPipeline make_copy_pipeline_for(wgpu::TextureFormat format, c
   return g_device.CreateRenderPipeline(&pipelineDescriptor);
 }
 
+// An RmlUi layer over the copy (its colours premultiplied by alpha).
+static constexpr wgpu::BlendState kPremultipliedAlphaBlend{
+    .color =
+        {
+            .operation = wgpu::BlendOperation::Add,
+            .srcFactor = wgpu::BlendFactor::One,
+            .dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha,
+        },
+    .alpha =
+        {
+            .operation = wgpu::BlendOperation::Add,
+            .srcFactor = wgpu::BlendFactor::One,
+            .dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha,
+        },
+};
 // Brightness below 1: the copy is scaled by the blend constant (pass.SetBlendConstant).
 static constexpr wgpu::BlendState kDimmingBlend{
     .color =
@@ -565,6 +580,8 @@ CopyPipelines create_copy_pipelines(wgpu::TextureFormat format) {
   return {
       .opaque = make_copy_pipeline_for(format, "Output Copy Pipeline", "fs_opaque", nullptr),
       .dimmed = make_copy_pipeline_for(format, "Output Dimmed Copy Pipeline", "fs_opaque", &kDimmingBlend),
+      .premultiplied = make_copy_pipeline_for(format, "Output Premultiplied Alpha Copy Pipeline", "fs_premultiplied_alpha",
+                                              &kPremultipliedAlphaBlend),
   };
 }
 

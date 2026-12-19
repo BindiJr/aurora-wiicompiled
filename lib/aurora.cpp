@@ -957,13 +957,20 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
     rmlOverlay = rmlFrame.overlay;
   }
 #endif
+  // The second RmlUi context's page over the mirror window's picture (nothing while it has no document).
+  wgpu::BindGroup rmlMirrorBindGroup;
+#if AURORA_ENABLE_RMLUI
+  if (rmlui::is_initialized() && mirror::active()) {
+    rmlMirrorBindGroup = rmlui::record_second_frame(viewport).bindGroup;
+  }
+#endif
 
   const auto schedule = gfx::presentation::present_schedule();
   const bool black = video::is_black();
   const float brightness = video::brightness();
   const bool metalfxEnabled = g_metalfxRequested.load();
   const float mirrorAspect = hasPresentAspect ? presentAspect : 0.f;
-  gfx::end_frame([black, brightness, metalfxEnabled, mirrorAspect, splitSource, rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport, presentSource,
+  gfx::end_frame([black, brightness, metalfxEnabled, mirrorAspect, splitSource, rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, rmlMirrorBindGroup = std::move(rmlMirrorBindGroup), viewport, presentSource,
                   displayCopy = std::move(displayCopy), schedule, capturePath = std::move(capturePath),
                   imguiDrawData = std::move(imguiDrawData)](
                      wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> afterSubmitCallbacks,
@@ -1378,6 +1385,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
               .brightness = brightness,
               .aspect = mirrorAspect,
               .rightHalf = splitSource,
+              .overlay = rmlMirrorBindGroup,
           },
           mirrorCapturePath.empty()
               ? std::function<void(const wgpu::CommandEncoder&, const webgpu::TextureWithSampler&)>{}

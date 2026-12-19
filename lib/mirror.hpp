@@ -36,6 +36,9 @@ struct Frame {
   float brightness = 1.f;
   float aspect = 0.f; // 0: the source's own aspect
   bool rightHalf = false; // dual display (doc 91): show only the right half of a double-wide source
+  // An RmlUi page drawn over the image, in its viewport (premultiplied alpha; rmlui::record_second_frame): the
+  // second context's documents, e.g. the runtime's own front end page for the second TV. Empty: nothing.
+  wgpu::BindGroup overlay;
 };
 // Render worker, after the native present. `capture` (may be empty) is given an offscreen copy of the mirror
 // image in the mirror's encoder before it is submitted, for test captures.

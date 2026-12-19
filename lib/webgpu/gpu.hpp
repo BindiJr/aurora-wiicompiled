@@ -93,6 +93,7 @@ wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source);
 struct CopyPipelines {
   wgpu::RenderPipeline opaque;
   wgpu::RenderPipeline dimmed;
+  wgpu::RenderPipeline premultiplied; // an RmlUi layer (premultiplied alpha) blended over the copy
 };
 CopyPipelines create_copy_pipelines(wgpu::TextureFormat format);
 // Capabilities of a surface other than the primary one, on the selected adapter.

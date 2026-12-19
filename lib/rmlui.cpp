@@ -21,6 +21,7 @@
 
 namespace aurora::rmlui {
 Rml::Context* g_context = nullptr;
+Rml::Context* g_secondContext = nullptr; // get_second_context: the second display's window (record_second_frame)
 Rml::FontEngineInterface* s_fontEngine = nullptr; // set_font_engine
 FileInterface_SDL* g_fileInterface = nullptr;
 
@@ -42,6 +43,8 @@ std::array<TrackedTouch, MaxTrackedTouches> s_trackedTouches{};
 float s_uiScale = 0.0f;
 webgpu::TextureWithSampler s_renderTarget;
 wgpu::BindGroup s_renderTargetCopyBindGroup;
+webgpu::TextureWithSampler s_secondTarget;
+wgpu::BindGroup s_secondTargetCopyBindGroup;
 
 WebGPURenderInterface* get_render_interface() noexcept {
   return static_cast<WebGPURenderInterface*>(Backend::GetRenderInterface()); // NOLINT(*-pro-type-static-cast-downcast)
@@ -60,30 +63,35 @@ Rml::Vector2i presentation_dimensions_from_window_size(const AuroraWindowSize& s
   return dimensions_from_viewport(viewport);
 }
 
-void sync_context_metrics(Rml::Vector2i dimensions) noexcept {
-  if (g_context == nullptr || dimensions.x <= 0 || dimensions.y <= 0) {
+void sync_context_metrics(Rml::Context* context, Rml::Vector2i dimensions) noexcept {
+  if (context == nullptr || dimensions.x <= 0 || dimensions.y <= 0) {
     return;
   }
-  if (g_context->GetDimensions() != dimensions) {
-    g_context->SetDimensions(dimensions);
+  if (context->GetDimensions() != dimensions) {
+    context->SetDimensions(dimensions);
   }
   const float ratio = s_uiScale > 0.0f ? s_uiScale : window::get_window_size().scale;
-  if (g_context->GetDensityIndependentPixelRatio() != ratio) {
-    g_context->SetDensityIndependentPixelRatio(ratio);
+  if (context->GetDensityIndependentPixelRatio() != ratio) {
+    context->SetDensityIndependentPixelRatio(ratio);
   }
 }
+void sync_context_metrics(Rml::Vector2i dimensions) noexcept { sync_context_metrics(g_context, dimensions); }
 
-void ensure_render_target(Rml::Vector2i dimensions) noexcept {
+void ensure_render_target(webgpu::TextureWithSampler& target, wgpu::BindGroup& copyBindGroup,
+                          Rml::Vector2i dimensions) noexcept {
   if (dimensions.x <= 0 || dimensions.y <= 0) {
     return;
   }
   const auto width = static_cast<uint32_t>(dimensions.x);
   const auto height = static_cast<uint32_t>(dimensions.y);
-  if (s_renderTarget.view && s_renderTarget.size.width == width && s_renderTarget.size.height == height) {
+  if (target.view && target.size.width == width && target.size.height == height) {
     return;
   }
-  s_renderTarget = webgpu::create_render_texture(width, height, false);
-  s_renderTargetCopyBindGroup = webgpu::create_copy_bind_group(s_renderTarget);
+  target = webgpu::create_render_texture(width, height, false);
+  copyBindGroup = webgpu::create_copy_bind_group(target);
+}
+void ensure_render_target(Rml::Vector2i dimensions) noexcept {
+  ensure_render_target(s_renderTarget, s_renderTargetCopyBindGroup, dimensions);
 }
 
 bool element_has_visible_backdrop_filter(const Rml::Element* element) noexcept {
@@ -443,6 +451,7 @@ void initialize(const AuroraWindowSize& size) noexcept {
 
   if (g_context) {
     sync_context_metrics(dim);
+    g_secondContext = Rml::CreateContext("second", dim);
   } else {
     Log.error("Failed to initialize RmlUI Context!");
     Rml::Shutdown();
@@ -451,6 +460,8 @@ void initialize(const AuroraWindowSize& size) noexcept {
 }
 
 Rml::Context* get_context() noexcept { return g_context; }
+
+Rml::Context* get_second_context() noexcept { return g_secondContext; }
 
 void set_font_engine(Rml::FontEngineInterface* engine) noexcept { s_fontEngine = engine; }
 
@@ -579,6 +590,39 @@ RecordedFrame record_frame(const webgpu::Viewport& presentViewport) noexcept {
   };
 }
 
+RecordedFrame record_second_frame(const webgpu::Viewport& presentViewport) noexcept {
+  if (g_secondContext == nullptr || g_secondContext->GetNumDocuments() == 0) {
+    return {};
+  }
+
+  ZoneScoped;
+  // The main context's size: the renderer's per-size targets (layers, stencil) then serve both contexts.
+  const Rml::Vector2i dim = g_context != nullptr ? g_context->GetDimensions() : dimensions_from_viewport(presentViewport);
+  ensure_render_target(s_secondTarget, s_secondTargetCopyBindGroup, dim);
+  if (!s_secondTarget.view) {
+    return {};
+  }
+
+  sync_context_metrics(g_secondContext, dim);
+  g_secondContext->Update();
+
+  auto* renderInterface = get_render_interface();
+  renderInterface->SetWindowSize(g_secondContext->GetDimensions());
+  renderInterface->BeginFrame(s_secondTarget, webgpu::present_source(), BaseLayerContent::Transparent);
+
+  Backend::BeginFrame();
+  g_secondContext->Render();
+  Backend::PresentFrame();
+
+  if (!renderInterface->EndFrame()) {
+    return {};
+  }
+  return {
+      .bindGroup = s_secondTargetCopyBindGroup,
+      .overlay = true,
+  };
+}
+
 void shutdown() noexcept {
   if (g_context == nullptr) {
     return;
@@ -588,7 +632,10 @@ void shutdown() noexcept {
   Rml::Shutdown();
   Backend::Shutdown();
   g_context = nullptr;
+  g_secondContext = nullptr;
   s_renderTarget = {};
   s_renderTargetCopyBindGroup = {};
+  s_secondTarget = {};
+  s_secondTargetCopyBindGroup = {};
 }
 } // namespace aurora::rmlui
