@@ -68,8 +68,7 @@ SDL_Renderer* g_renderer;
 std::atomic<float> g_frameBufferScale{0.f};
 std::atomic_bool g_forceAspect169{false};
 std::atomic_bool g_presentSurfaceFill = false;
-std::atomic_int g_presentAspectWidth{0};
-std::atomic_int g_presentAspectHeight{0};
+std::atomic<float> g_presentAspect{0.f};
 // Display copy source size in logical pixels, packed width << 32 | height (0 until the first copy).
 std::atomic_uint64_t g_displayCopySource{0};
 // Dual display (doc 91, L5): while on, the game renders a double-wide image (two window-shaped halves side
@@ -1268,22 +1267,16 @@ void lock_present_aspect_ratio(int width, int height) {
     unlock_present_aspect_ratio();
     return;
   }
-  if (g_presentAspectWidth.load(std::memory_order_acquire) == width &&
-      g_presentAspectHeight.load(std::memory_order_acquire) == height) {
-    return;
+  const float aspect = static_cast<float>(width) / static_cast<float>(height);
+  if (g_presentAspect.exchange(aspect, std::memory_order_acq_rel) != aspect) {
+    request_frame_buffer_resize();
   }
-  g_presentAspectWidth.store(width, std::memory_order_release);
-  g_presentAspectHeight.store(height, std::memory_order_release);
-  request_frame_buffer_resize();
 }
 
 void unlock_present_aspect_ratio() {
-  if (g_presentAspectWidth.exchange(0, std::memory_order_acq_rel) == 0 &&
-      g_presentAspectHeight.load(std::memory_order_acquire) == 0) {
-    return;
+  if (g_presentAspect.exchange(0.f, std::memory_order_acq_rel) != 0.f) {
+    request_frame_buffer_resize();
   }
-  g_presentAspectHeight.store(0, std::memory_order_release);
-  request_frame_buffer_resize();
 }
 
 void set_dual_canvas(bool on) noexcept {
@@ -1385,13 +1378,12 @@ bool get_single_present_aspect_ratio(float& aspect) noexcept {
       return true;
     }
   }
-  const int lockW = g_presentAspectWidth.load(std::memory_order_acquire);
-  const int lockH = g_presentAspectHeight.load(std::memory_order_acquire);
-  if (lockW <= 0 || lockH <= 0) {
+  const float lockedAspect = g_presentAspect.load(std::memory_order_acquire);
+  if (lockedAspect <= 0.f) {
     aspect = 0.f;
     return false;
   }
-  aspect = (static_cast<float>(lockW) / static_cast<float>(lockH)) * vi::present_aspect_correction();
+  aspect = lockedAspect * vi::present_aspect_correction();
   return aspect > 0.f;
 }
 
