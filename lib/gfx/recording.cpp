@@ -592,15 +592,16 @@ void enqueue_op(FramePacket& frame, uint32_t opIndex) {
   if (opIndex >= frame.ops.size() || g_recorder.suppressRenderWorker) {
     return;
   }
-  auto op = frame.ops[opIndex];
-  render_worker::enqueue_encode_pass(frame.frameId, opIndex, [packet = &frame, op = std::move(op)] {
+  // Appending to the deque preserves pointers. The sealed op lives through the final replay.
+  const auto* op = &frame.ops[opIndex];
+  render_worker::enqueue_encode_pass(frame.frameId, opIndex, [packet = &frame, op] {
     rprof::Scope profile{rprof::RwEncode};
     rprof::count(rprof::EncodeItems);
-    if (op.renderPass == nullptr && op.textureCopy == nullptr && op.encoderTask == nullptr &&
-        op.readbackTask == nullptr) {
+    if (op->renderPass == nullptr && op->textureCopy == nullptr && op->encoderTask == nullptr &&
+        op->readbackTask == nullptr) {
       return;
     }
-    encode_op(packet->encoder, *packet, op);
+    encode_op(packet->encoder, *packet, *op);
   });
 }
 
@@ -1520,7 +1521,10 @@ Range push_storage(const uint8_t* data, size_t length) {
   if (!check_recording("push_storage")) {
     return {};
   }
-  return push(current_frame_packet().storage, data, length, resources().limits.minStorageBufferOffsetAlignment);
+  auto& frame = current_frame_packet();
+  auto range = push(frame.storage, data, length, resources().limits.minStorageBufferOffsetAlignment);
+  range.offset += frame.storageBase;
+  return range;
 }
 
 Range push_texture_data(const uint8_t* data, u32 bytesPerRow, u32 rowsPerImage) {

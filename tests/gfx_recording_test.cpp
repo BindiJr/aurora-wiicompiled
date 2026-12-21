@@ -77,6 +77,27 @@ protected:
   bool recordingActive = true;
 };
 
+TEST(GfxStorage, WrapReservesAFullFrame) {
+  constexpr uint32_t lastBase = DeviceStorageSize - StorageBufferSize;
+  EXPECT_EQ(detail::next_storage_base(0, 257, 256), 512u);
+  EXPECT_EQ(detail::next_storage_base(lastBase - 256, 1, 256), lastBase);
+  EXPECT_EQ(detail::next_storage_base(lastBase, 0, 256), lastBase);
+  EXPECT_EQ(detail::next_storage_base(lastBase, 1, 256), 0u);
+}
+
+TEST_F(GfxRecordingTest, StorageOffsetsAreAbsoluteAndCopySizesStayLocal) {
+  frame.storageBase = 4096;
+  const uint32_t value = 42;
+  EXPECT_EQ(push_storage(value).offset, 4096u);
+  EXPECT_EQ(push_storage(value).offset, 4352u);
+  finish();
+  ASSERT_FALSE(frame.ops.empty());
+  EXPECT_EQ(frame.ops.back().highWater.storage, 260u);
+  detail::end_recording();
+  recordingActive = false;
+  EXPECT_EQ(frame.stats.lastStorageSize, 260u);
+}
+
 TEST_F(GfxRecordingTest, CreateRestoreReturnsToEfb) {
   seed(320, 180);
   begin_offscreen(320, 180);

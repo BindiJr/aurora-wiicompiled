@@ -1,5 +1,6 @@
 #include "../render_profile.hpp"
 #include <condition_variable>
+#include "../gx/command_processor.hpp"
 #include "../gx/frame_interpolation.hpp"
 #include "encoding.hpp"
 #include "frame.hpp"
@@ -100,6 +101,7 @@ uint64_t staging_buffer_size() noexcept {
   return UniformStagingOffset + g_uniformBufferSize.load(std::memory_order_acquire);
 }
 uint32_t g_frameIndex = UINT32_MAX;
+uint32_t g_nextStorageBase = 0;
 
 std::array<FramePacket, FrameSlotCount> g_framePackets;
 uint64_t g_nextFrameId = 1;
@@ -727,6 +729,8 @@ void unregister_encoder_task_type(EncoderTaskId type) noexcept {
 
 void initialize() {
   g_frameIndex = 0;
+  g_nextStorageBase = 0;
+  gx::fifo::clear_staged_arrays();
   g_processEventsQueued.store(false, std::memory_order_release);
   g_lastPresentNs.store(0, std::memory_order_release);
   g_presentPeriodNs.store(0, std::memory_order_release);
@@ -774,9 +778,11 @@ void initialize() {
   createBuffer(g_resources.vertexBuffer,
                wgpu::BufferUsage::Storage | wgpu::BufferUsage::Vertex | wgpu::BufferUsage::CopyDst, VertexBufferSize,
                "Shared Vertex Buffer");
-  createBuffer(g_resources.indexBuffer, wgpu::BufferUsage::Index | wgpu::BufferUsage::CopyDst, IndexBufferSize,
-               "Shared Index Buffer");
-  createBuffer(g_resources.storageBuffer, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst, StorageBufferSize,
+  const auto patterns = gx::fifo::static_indices();
+  createBuffer(g_resources.indexBuffer, wgpu::BufferUsage::Index | wgpu::BufferUsage::CopyDst,
+               IndexBufferSize + patterns.size_bytes(), "Shared Index Buffer");
+  g_queue.WriteBuffer(g_resources.indexBuffer, IndexBufferSize, patterns.data(), patterns.size_bytes());
+  createBuffer(g_resources.storageBuffer, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst, DeviceStorageSize,
                "Shared Storage Buffer");
 
   for (size_t i = 0; i < g_stagingBuffers.size(); ++i) {
@@ -914,6 +920,7 @@ void shutdown() {
   g_resources.vertexBuffer = {};
   g_resources.uniformBuffer = {};
   g_resources.indexBuffer = {};
+  gx::fifo::clear_staged_arrays();
   g_resources.storageBuffer = {};
   g_stagingBuffers.fill({});
 
@@ -1048,7 +1055,7 @@ bool begin_frame() {
   }
 
   auto& frame = g_framePackets[frameSlot];
-  frame = {};
+  frame.storageBase = g_nextStorageBase;
   frame.frameId = g_nextFrameId++;
   frame.frameIndex = g_frameIndex;
   frame.stagingBuffer = *stagingSlot;
@@ -1098,6 +1105,14 @@ void end_frame(EndFrameCallback callback) {
   auto& frame = *recorded.packet;
   const size_t frameSlot = recorded.frameSlot;
   const uint64_t frameId = frame.frameId;
+  // Frames submit in order, including their replays. Only wrap between frames, leaving
+  // room for the entire next staging region before accepting any cached array offsets.
+  g_nextStorageBase = callback ? next_storage_base(frame.storageBase, static_cast<uint32_t>(frame.storage.size()),
+                                                   g_resources.limits.minStorageBufferOffsetAlignment)
+                               : 0;
+  if (g_nextStorageBase == 0) {
+    gx::fifo::clear_staged_arrays();
+  }
   end_pipeline_frame();
   ++g_frameIndex;
   // Interpolated copies are written into the mapped staging buffer, so this precedes the unmap.

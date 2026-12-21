@@ -7,7 +7,9 @@
 
 #include "../gfx/frame.hpp"
 #include "../gfx/pipeline_cache.hpp"
+#include "../gfx/presentation.hpp"
 #include "../gfx/recording.hpp"
+#include "../gfx/resources.hpp"
 #include "../internal.hpp"
 #include "dolphin/gd/GDGeometry.h"
 #include "dolphin/gx/GXAurora.h"
@@ -20,6 +22,7 @@
 #include "texture.hpp"
 
 #include <bit>
+#include <aurora/dl.hpp>
 #include <tracy/Tracy.hpp>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +31,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 #include <span>
 #include <vector>
 
@@ -35,77 +39,77 @@ namespace aurora::gx::fifo {
 namespace {
 constexpr Module Log{"aurora::gx::fifo"};
 
+// Each primitive uses a prefix of one immutable index sequence. Keep the CPU copy
+// for merged draws, whose later vertices need rebased indices.
+struct IndexPatterns {
+  std::vector<u16> indices;
+  u32 quads, fan, strip, lines;
+
+  IndexPatterns() {
+    indices.reserve(8 * (size_t{1} << 16));
+    const auto append = [this](u16 a, u16 b, u16 c) { indices.insert(indices.end(), {a, b, c}); };
+    const auto begin = [this] {
+      if (indices.size() % 2 != 0) {
+        indices.push_back(0);
+      }
+      return static_cast<u32>(indices.size());
+    };
+    quads = begin();
+    dl::expand_triangles(GX_QUADS, 65532, append);
+    append(65532, 65533, 65534);
+    fan = begin();
+    dl::expand_triangles(GX_TRIANGLEFAN, UINT16_MAX, append);
+    strip = begin();
+    dl::expand_triangles(GX_TRIANGLESTRIP, UINT16_MAX, append);
+    lines = begin();
+    indices.insert(indices.end(), {0, 1, 3, 3, 2, 0});
+  }
+
+  std::span<const u16> pattern(GXPrimitive prim, u16 vertices) const {
+    switch (prim) {
+    case GX_QUADS:
+      return {indices.data() + quads, size_t(vertices / 4) * 6 + (vertices % 4 == 3 ? 3 : 0)};
+    case GX_TRIANGLEFAN:
+    case GX_TRIANGLESTRIP:
+      return {indices.data() + (prim == GX_TRIANGLEFAN ? fan : strip), (size_t(vertices) - 2) * 3};
+    case GX_LINES:
+    case GX_LINESTRIP:
+    case GX_POINTS:
+      return {indices.data() + lines, 6};
+    default:
+      FATAL("unsupported primitive type {}", static_cast<u32>(prim));
+    }
+  }
+};
+
+const IndexPatterns& index_patterns() {
+  static const IndexPatterns patterns;
+  return patterns;
+}
+
+// AURORA_STATIC_INDICES (upstream 840f204, on): a draw of one primitive points at the fixed index patterns behind
+// the frame's own indices in the index buffer instead of staging a copy; 0 stages it as before.
+bool static_indices_enabled() noexcept {
+  static const bool sEnabled = [] {
+    const char* v = std::getenv("AURORA_STATIC_INDICES");
+    return v == nullptr || std::strcmp(v, "0") != 0;
+  }();
+  return sEnabled;
+}
+
 u32 prepare_idx_buffer(ByteBuffer& buf, GXPrimitive prim, u16 vtxStart, u16 vtxCount) noexcept {
-	if (prim == GX_LINES || prim == GX_LINESTRIP || prim == GX_POINTS) {
-		constexpr std::array<u16, 6> indices{0, 1, 3, 3, 2, 0};
-		buf.append(indices);
-		return indices.size();
-	}
-
-	struct Pattern {
-		std::vector<u16> indices;
-		u32 vertices = 0;
-	};
-	static std::array<Pattern, 4> patterns;
-	size_t slot;
-	u32 count;
-	if (prim == GX_QUADS) {
-		slot = 0;
-		count = (u32(vtxCount) / 4) * 6 + (vtxCount % 4 == 3 ? 3 : 0);
-	} else if (prim == GX_TRIANGLES) {
-		slot = 1;
-		count = vtxCount - vtxCount % 3;
-	} else if (prim == GX_TRIANGLEFAN) {
-		slot = 2;
-		count = vtxCount;
-		if (vtxCount > 3) {
-			count = (u32(vtxCount) - 2) * 3;
-		}
-	} else if (prim == GX_TRIANGLESTRIP) {
-		slot = 3;
-		count = vtxCount;
-		if (vtxCount > 3) {
-			count = (u32(vtxCount) - 2) * 3;
-		}
-	} else {
-		FATAL("unsupported primitive type {}", static_cast<u32>(prim));
-	}
-
-	if (count == 0) {
-		return 0;
-	}
-
-	auto& pattern = patterns[slot];
-	if (pattern.vertices < vtxCount) {
-		pattern.indices.reserve(count);
-		for (u32 v = pattern.vertices; v < vtxCount; ++v) {
-			if (prim == GX_QUADS) {
-				pattern.indices.insert(pattern.indices.end(), {u16(v), u16(v + 1), u16(v + 2),
-					u16(v + 2), u16(v + 3), u16(v)});
-				v += 3;
-				pattern.vertices = v + 1;
-			} else if (prim == GX_TRIANGLES || v < 3) {
-				pattern.indices.push_back(static_cast<u16>(v));
-			} else if (prim == GX_TRIANGLEFAN) {
-				pattern.indices.insert(pattern.indices.end(), {0, u16(v - 1), u16(v)});
-			} else if ((v & 1) == 0) {
-				pattern.indices.insert(pattern.indices.end(), {u16(v - 2), u16(v - 1), u16(v)});
-			} else {
-				pattern.indices.insert(pattern.indices.end(), {u16(v - 1), u16(v - 2), u16(v)});
-			}
-		}
-		pattern.vertices = std::max(pattern.vertices, u32(vtxCount));
-	}
-
-	const size_t offset = buf.size();
-	buf.append(pattern.indices.data(), count * sizeof(u16));
-	if (vtxStart != 0) {
-		auto* indices = reinterpret_cast<u16*>(buf.data() + offset);
-		for (u32 i = 0; i < count; ++i) {
-			indices[i] = static_cast<u16>(indices[i] + vtxStart);
-		}
-	}
-	return count;
+  const size_t offset = buf.size();
+  if (prim == GX_TRIANGLES) {
+    buf.append_uninitialized(vtxCount * sizeof(u16));
+    auto* out = reinterpret_cast<u16*>(buf.data() + offset);
+    std::iota(out, out + vtxCount, vtxStart);
+    return vtxCount;
+  }
+  const auto pattern = index_patterns().pattern(prim, vtxCount);
+  buf.append_uninitialized(pattern.size_bytes());
+  auto* out = reinterpret_cast<u16*>(buf.data() + offset);
+  std::transform(pattern.begin(), pattern.end(), out, [vtxStart](u16 i) { return u16(i + vtxStart); });
+  return static_cast<u32>(pattern.size());
 }
 
 // GX FIFO opcodes - use CP_ prefix to avoid clashing with GXCommandList.h macros
@@ -168,6 +172,27 @@ struct DrawCache {
 };
 DrawCache sDrawCache;
 
+// AURORA_STAGED_ARRAYS (upstream 840f204): 1 reuses an array's staged copy, across frames too; 0 stages it once a
+// frame; check reuses it and compares the bytes with the ones staged (mismatches logged and counted).
+int staged_arrays_mode() noexcept {
+  static const int sMode = [] {
+    const char* v = std::getenv("AURORA_STAGED_ARRAYS");
+    if (v != nullptr && std::strcmp(v, "0") == 0) return 0;
+    if (v != nullptr && std::strcmp(v, "check") == 0) return 2;
+    return 1;
+  }();
+  return sMode;
+}
+
+// Device offsets remain valid until the storage buffer wraps or the vertex cache is invalidated.
+struct StagedArray {
+  u32 size = 0;
+  uint64_t generation = AURORA_GUEST_WRITE_UNTRACKED;
+  gfx::Range range{};
+  uint64_t checkHash = 0; // check mode only
+};
+absl::flat_hash_map<const void*, StagedArray> sStagedArrays;
+
 // AURORA_INDEX_ONCE (off by default; docs/8-player/58-render-side-profile.md, option 2): a primitive that
 // merges into the open draw no longer builds and stages its indices on the spot. It is noted as a segment
 // (primitive type, first vertex, vertex count), and the draw's indices are built and staged in one piece
@@ -194,6 +219,48 @@ struct PendingIndices {
   ByteBuffer expected; // check mode: what the per-primitive path staged
 };
 PendingIndices sPendingIdx;
+
+// Reuses the staged copy of `array` when the guest has not written to it since. The
+// generation sums granule counters, so it is compared over the exact staged span.
+void resolve_staged_array(AttrArray& array) noexcept {
+  if (array.cachedRange.size != 0 || sStagedArrays.empty()) {
+    return;
+  }
+  const auto it = sStagedArrays.find(array.data);
+  if (it == sStagedArrays.end() || array.size > it->second.size) {
+    return;
+  }
+  const uint64_t generation = gfx::presentation::guest_write_generation(array.data, it->second.size);
+  if (generation == AURORA_GUEST_WRITE_UNTRACKED || generation != it->second.generation) {
+    sStagedArrays.erase(it);
+    return;
+  }
+  if (staged_arrays_mode() == 2) {
+    static uint64_t sChecks = 0, sMismatches = 0;
+    ++sChecks;
+    if (XXH3_64bits(array.data, it->second.size) != it->second.checkHash && ++sMismatches <= 20) {
+      Log.warn("staged arrays check: MISMATCH ({} bytes at {})", it->second.size, array.data);
+    }
+    if (sChecks % 200000 == 0) {
+      Log.info("staged arrays check: {} reuses checked, {} mismatches", sChecks, sMismatches);
+    }
+  }
+  array.cachedRange = it->second.range;
+}
+
+void stage_array(AttrArray& array) noexcept {
+  if (staged_arrays_mode() == 0) {
+    array.cachedRange = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
+    return;
+  }
+  // Read the generation before copying, so a write racing the copy restages next time.
+  const uint64_t generation = gfx::presentation::guest_write_generation(array.data, array.size);
+  array.cachedRange = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
+  if (generation != AURORA_GUEST_WRITE_UNTRACKED && array.cachedRange.size != 0) {
+    const uint64_t hash = staged_arrays_mode() == 2 ? XXH3_64bits(array.data, array.size) : 0;
+    sStagedArrays.insert_or_assign(array.data, StagedArray{array.size, generation, array.cachedRange, hash});
+  }
+}
 
 int geometry_reuse_mode() noexcept;
 
@@ -546,23 +613,20 @@ gfx::Range push_fog_range_lut(const FogRangeLutKey& key) {
 // Room for a fog range LUT (one float per pixel column) pushed alongside a draw.
 constexpr size_t FogRangeLutReserve = 16384 * sizeof(f32);
 
-// Upper bound on the u16 indices a draw of `vtxCount` vertices generates, plus the indices a merge
-// generates for the `mergedVtxCount` vertices of the draw it extends.
-size_t draw_index_bytes(u32 vtxCount, u32 mergedVtxCount) noexcept {
-  return (std::max<size_t>(6, size_t{3} * vtxCount) + mergedVtxCount) * sizeof(u16);
-}
-
 // The staging buffers have a fixed size per frame. A frame that would overflow them skips its remaining
 // large draws and renders incomplete, instead of aborting the process.
 bool draw_fits_staging(size_t vertBytes, size_t indexBytes) noexcept {
   size_t storageBytes = FogRangeLutReserve;
   size_t storageAllocations = 1;
-  const auto& state = g_gxState;
+  auto& state = g_gxState;
   for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
     if (state.vtxDesc[i] != GX_INDEX8 && state.vtxDesc[i] != GX_INDEX16) {
       continue;
     }
-    if (const auto& array = state.arrays[i]; array.cachedRange.size == 0) {
+    // Arrays already staged need no new storage.
+    auto& array = state.arrays[i];
+    resolve_staged_array(array);
+    if (array.cachedRange.size == 0) {
       storageBytes += array.size;
       ++storageAllocations;
     }
@@ -691,9 +755,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
 
     case CP_CMD_INVAL_VTX: {
       flush_pending_indices();
-      for (auto& array : g_gxState.arrays) {
-        array.cachedRange = {};
-      }
+      clear_staged_arrays();
       g_gxState.dirty |= DirtyImmediates;
       break;
     }
@@ -929,9 +991,10 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       continue;
     }
     auto& array = state.arrays[i];
+    resolve_staged_array(array);
     if (array.cachedRange.size == 0) {
       rprof::Scope profile{rprof::ArrayUpload};
-      array.cachedRange = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
+      stage_array(array);
       rprof::count(rprof::ArrayPushes);
       rprof::count(rprof::ArrayBytes, array.size);
       if (rprof::mode() >= 2) {
@@ -1375,11 +1438,20 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, c
   if (prim != GX_TRIANGLES) {
     ZoneScopedN("build idx buffer");
     rprof::Scope profile{rprof::IndexBuild};
-    static ByteBuffer idxBuf;
-    numIndices = prepare_idx_buffer(idxBuf, prim, 0, vtxCount);
-    idxRange = gfx::push_indices(idxBuf.data(), idxBuf.size(), 4);
-    rprof::count(rprof::IndexBytes, idxBuf.size());
-    idxBuf.clear();
+    if (static_indices_enabled()) {
+      const auto& patterns = index_patterns();
+      const auto indices = patterns.pattern(prim, vtxCount);
+      numIndices = static_cast<u32>(indices.size());
+      idxRange.offset =
+          static_cast<u32>(gfx::IndexBufferSize + (indices.data() - patterns.indices.data()) * sizeof(u16));
+      idxRange.size = static_cast<u32>(indices.size_bytes());
+    } else {
+      static ByteBuffer idxBuf;
+      numIndices = prepare_idx_buffer(idxBuf, prim, 0, vtxCount);
+      idxRange = gfx::push_indices(idxBuf.data(), idxBuf.size(), 4);
+      rprof::count(rprof::IndexBytes, idxBuf.size());
+      idxBuf.clear();
+    }
   }
 
   push_gx_draw(prim, fmt, vtxCount, vertexData, vertRange, idxRange, numIndices);
@@ -1480,7 +1552,16 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1 &&
                         u32(lastDraw->vtxCount) + vtxCount <= 0xffff;
 
-  if (!draw_fits_staging(totalVtxBytes, draw_index_bytes(vtxCount, canMerge ? lastDraw->vtxCount : 0))) {
+  const bool staticIndices = canMerge && lastDraw->idxRange.offset >= gfx::IndexBufferSize;
+  // Upper bound of the indices still to stage: this primitive's, and all of a merged draw's (its pending
+  // segments are staged later in one piece, a static range is copied out).
+  size_t indexBytes = 0;
+  if (canMerge) {
+    indexBytes = size_t{3} * (u32(vtxCount) + lastDraw->vtxCount) * sizeof(u16);
+  } else if (!static_indices_enabled()) {
+    indexBytes = std::max<size_t>(6, size_t{3} * vtxCount) * sizeof(u16);
+  }
+  if (!draw_fits_staging(totalVtxBytes, indexBytes)) {
     reader.skip(totalVtxBytes);
     return;
   }
@@ -1508,11 +1589,24 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   if (canMerge && indexOnce != 0) {
     // The per-primitive path below, with the index bytes noted instead of built: the counts are the same
     // arithmetic prepare_idx_buffer does.
-    // Room for this primitive's two possible segments; a full array is flushed (the staged bytes stay
+    // Room for this primitive's possible segments (three at most); a full array is flushed (the staged bytes stay
     // contiguous: nothing else stages indices in between).
-    if (sPendingIdx.draw != lastDraw || sPendingIdx.segmentCount + 2 > PendingIndices::kMaxSegments) {
+    if (sPendingIdx.draw != lastDraw || sPendingIdx.segmentCount + 3 > PendingIndices::kMaxSegments) {
       flush_pending_indices();
       sPendingIdx.draw = lastDraw;
+    }
+    if (staticIndices) {
+      // The open draw is one primitive on a fixed pattern: its indices are built with the merged ones.
+      const auto& patterns = index_patterns();
+      const u32 first = (lastDraw->idxRange.offset - gfx::IndexBufferSize) / sizeof(u16);
+      const GXPrimitive openPrim = first == patterns.quads ? GX_QUADS
+                                   : first == patterns.fan ? GX_TRIANGLEFAN
+                                                           : GX_TRIANGLESTRIP;
+      sPendingIdx.segments[sPendingIdx.segmentCount++] = {static_cast<u8>(openPrim), 0,
+                                                          static_cast<u16>(lastDraw->vtxCount)};
+      if (indexOnce == 1) {
+        lastDraw->idxRange = {};
+      }
     }
     if (lastDraw->indexCount == 0 && prim != GX_TRIANGLES) {
       const u32 prefix = index_count_for(GX_TRIANGLES, lastDraw->vtxCount);
@@ -1557,6 +1651,11 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     u32 numIndices = 0;
     gfx::Range idxRange;
     static ByteBuffer idxBuf;
+    if (staticIndices) {
+      const auto first = (lastDraw->idxRange.offset - gfx::IndexBufferSize) / sizeof(u16);
+      idxBuf.append(index_patterns().indices.data() + first, lastDraw->idxRange.size);
+      lastDraw->idxRange = {};
+    }
     const bool hadIndexRange = lastDraw->idxRange.size != 0;
     if (lastDraw->indexCount == 0 && prim != GX_TRIANGLES) {
       // Generate triangle index buffer for previous draw
@@ -2195,11 +2294,20 @@ void aurora::rprof::stream_extend(const uint8_t* data, size_t size) noexcept {
 }
 
 namespace aurora::gx::fifo {
+std::span<const u16> static_indices() noexcept { return index_patterns().indices; }
+
 void clear_draw_cache() noexcept {
   sDrawCache.bindGeneration = 0;
   sDrawCache.uniformRange = {};
   sDrawCache.fogRange = {};
   sDrawCache.hasFogRange = false;
+}
+
+void clear_staged_arrays() noexcept {
+  for (auto& array : g_gxState.arrays) {
+    array.cachedRange = {};
+  }
+  sStagedArrays.clear();
 }
 
 } // namespace aurora::gx::fifo

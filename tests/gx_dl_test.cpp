@@ -3,6 +3,8 @@
 #include "aurora/dl.hpp"
 #include "dolphin/gx/GXAurora.h"
 #include "gx/pipeline.hpp"
+#include "gfx/resources.hpp"
+#include <aurora/gfx.h>
 
 #include <cstring>
 
@@ -11,6 +13,13 @@ using namespace aurora::gx::dl;
 namespace aurora::gfx {
 extern gx::DrawData g_testLastDraw;
 extern uint32_t g_testDrawCount;
+namespace testing {
+extern std::vector<uint8_t> storageData;
+extern std::vector<uint8_t> mergedIndices;
+extern bool mergeDraws;
+extern uint64_t guestGeneration;
+extern size_t generationSpan;
+} // namespace testing
 } // namespace aurora::gfx
 
 namespace {
@@ -302,6 +311,71 @@ TEST_F(GXFifoTest, DrawIndexed_RoundTripThroughProcessor) {
   EXPECT_EQ(aurora::gfx::g_testLastDraw.vtxCount, 8u);
   EXPECT_EQ(aurora::gfx::g_testLastDraw.indexCount, 12u);
   EXPECT_EQ(aurora::gfx::g_testLastDraw.instanceCount, 1u);
+}
+
+TEST_F(GXFifoTest, TrackedArraysSurviveFrameBoundariesUntilWriteOrWrap) {
+  namespace stub = aurora::gfx::testing;
+  namespace fifo = aurora::gx::fifo;
+  fifo::clear_staged_arrays();
+  stub::storageData.clear();
+  stub::guestGeneration = 0;
+  std::array<u8, 24> pos{};
+  gxState().vtxDesc[GX_VA_POS] = GX_INDEX8;
+  auto& array = gxState().arrays[GX_VA_POS];
+  array = {.data = pos.data(), .size = 24, .stride = 3};
+  const std::vector<u8> draw{op(GX_TRIANGLES, GX_VTXFMT0), 0, 3, 0, 1, 2};
+  const auto nextFrame = [&] {
+    fifo::clear_draw_cache();
+    array.cachedRange = {};
+    decode_fifo(draw);
+  };
+  nextFrame();
+  EXPECT_EQ(stub::storageData.size(), 24u);
+  array.size = 12;
+  nextFrame();
+  EXPECT_EQ(stub::generationSpan, 24u);
+  EXPECT_EQ(stub::storageData.size(), 24u);
+  ++stub::guestGeneration;
+  pos[0] = 42;
+  nextFrame();
+  EXPECT_EQ(stub::storageData.size(), 36u);
+  EXPECT_EQ(array.cachedRange.offset, 24u);
+  fifo::clear_staged_arrays();
+  nextFrame();
+  EXPECT_EQ(stub::storageData.size(), 48u);
+  stub::guestGeneration = AURORA_GUEST_WRITE_UNTRACKED;
+  nextFrame();
+  nextFrame();
+  EXPECT_EQ(stub::storageData.size(), 72u);
+  fifo::clear_staged_arrays();
+  stub::storageData.clear();
+}
+
+TEST_F(GXFifoTest, StaticIndicesMaterializeOnceWhenDrawsMerge) {
+  namespace stub = aurora::gfx::testing;
+  gxState().vtxDesc[GX_VA_POS] = GX_INDEX8;
+  std::vector<u8> draw;
+  draw_cmd(draw, op(GX_TRIANGLESTRIP, GX_VTXFMT0), 4, {0, 1, 2, 3});
+  decode_fifo(draw);
+  const auto& last = aurora::gfx::g_testLastDraw;
+  ASSERT_GE(last.idxRange.offset, aurora::gfx::IndexBufferSize);
+  const auto indices = aurora::gx::fifo::static_indices();
+  const size_t first = (last.idxRange.offset - aurora::gfx::IndexBufferSize) / sizeof(u16);
+  ASSERT_LE(first + 6, indices.size());
+  EXPECT_EQ(indices[first + 3], 2u);
+  stub::mergedIndices.clear();
+  stub::mergeDraws = true;
+  draw.clear();
+  draw_cmd(draw, op(GX_TRIANGLEFAN, GX_VTXFMT0), 4, {4, 5, 6, 7});
+  draw_cmd(draw, op(GX_TRIANGLES, GX_VTXFMT0), 3, {8, 9, 10});
+  decode_fifo(draw);
+  stub::mergeDraws = false;
+  const std::array<u16, 15> expected{0, 1, 2, 2, 1, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10};
+  EXPECT_EQ(last.indexCount, expected.size());
+  EXPECT_EQ(last.idxRange.offset, 0u);
+  EXPECT_EQ(last.idxRange.size, sizeof(expected));
+  ASSERT_EQ(stub::mergedIndices.size(), sizeof(expected));
+  EXPECT_EQ(std::memcmp(stub::mergedIndices.data(), expected.data(), sizeof(expected)), 0);
 }
 
 TEST_F(GXFifoTest, BeginIndexed_RoundTripsThroughProcessor) {

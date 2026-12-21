@@ -199,7 +199,6 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {}
 // --- Buffer push stubs ---
 namespace aurora::gfx {
 Range push_verts(const uint8_t* data, size_t length, size_t alignment) { return {}; }
-Range push_indices(const uint8_t* data, size_t length, size_t alignment) { return {}; }
 bool draw_space_available(size_t vertBytes, size_t indexBytes, size_t storageBytes, size_t storageAllocations,
                           size_t uniformBytes) noexcept {
   return true;
@@ -207,6 +206,10 @@ bool draw_space_available(size_t vertBytes, size_t indexBytes, size_t storageByt
 namespace testing {
 std::vector<uint8_t> uniformData;
 std::vector<uint8_t> storageData;
+std::vector<uint8_t> mergedIndices;
+bool mergeDraws = false;
+uint64_t guestGeneration = AURORA_GUEST_WRITE_UNTRACKED;
+size_t generationSpan = 0;
 } // namespace testing
 static Range push_test_data(std::vector<uint8_t>& target, const uint8_t* data, size_t length) {
   const auto offset = static_cast<uint32_t>(target.size());
@@ -217,6 +220,9 @@ static Range push_test_data(std::vector<uint8_t>& target, const uint8_t* data, s
 }
 Range push_uniform(const uint8_t* data, size_t length) { return push_test_data(testing::uniformData, data, length); }
 Range push_storage(const uint8_t* data, size_t length) { return push_test_data(testing::storageData, data, length); }
+Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
+  return testing::mergeDraws ? push_test_data(testing::mergedIndices, data, length) : Range{};
+}
 
 Vec2<uint32_t> get_render_target_size() noexcept { return {640, 480}; }
 void set_viewport(const Viewport& viewport) noexcept {}
@@ -273,9 +279,17 @@ void push_draw_command<gx::DrawData>(gx::DrawData data) {
 }
 template <>
 gx::DrawData* get_last_draw_command() {
-  return nullptr;
+  return testing::mergeDraws ? &g_testLastDraw : nullptr;
 }
 } // namespace aurora::gfx
+
+// --- Guest write tracking ---
+namespace aurora::gfx::presentation {
+uint64_t guest_write_generation(const void*, size_t size) noexcept {
+  testing::generationSpan = size;
+  return testing::guestGeneration;
+}
+} // namespace aurora::gfx::presentation
 
 // --- TextureBind::get_descriptor ---
 namespace aurora::gfx {

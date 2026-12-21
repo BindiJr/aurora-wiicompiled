@@ -13,9 +13,15 @@ inline constexpr uint64_t MaxUniformBufferSize = 167772160;     // 160 MiB
 inline constexpr uint64_t VertexBufferSize = 16777216;  // 16 MiB (8-view mode; upstream 5 MiB)
 inline constexpr uint64_t IndexBufferSize = 8388608;    // 8 MiB (8-view mode; upstream 2 MiB)
 inline constexpr uint64_t StorageBufferSize = 16777216; // 16 MiB (8-view mode; upstream 8 MiB)
+inline constexpr uint64_t DeviceStorageSize = 3 * StorageBufferSize;
 inline constexpr uint64_t TextureUploadSize = 25165824; // 24 MiB
 
 namespace detail {
+constexpr uint32_t next_storage_base(uint32_t base, uint32_t staged, uint32_t alignment) noexcept {
+  const uint32_t next = AURORA_ALIGN(base + staged, alignment);
+  return next + StorageBufferSize <= DeviceStorageSize ? next : 0;
+}
+
 struct Resources {
   wgpu::Buffer vertexBuffer;
   wgpu::Buffer uniformBuffer;
