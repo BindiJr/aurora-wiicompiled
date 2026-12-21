@@ -51,6 +51,7 @@ struct SourceStamp {
   XXH128_hash_t digest{};
   uint64_t generation = AURORA_GUEST_WRITE_UNTRACKED;
   bool valid = false;
+  bool generationOnly = false;
 };
 
 // What source_unchanged learned when it had to hash, so a miss can reuse the digest.
@@ -134,7 +135,8 @@ struct StreamingSource {
   uint32_t changeStreak = 0;
   uint64_t lastUsedFrame = 0;
   gfx::TextureHandle handle;
-  XXH128_hash_t handleDigest{};
+  std::optional<XXH128_hash_t> handleDigest;
+  uint64_t handleGeneration = AURORA_GUEST_WRITE_UNTRACKED;
 };
 
 constexpr size_t SourceKeyCacheMaxEntries = 16384;
@@ -261,6 +263,9 @@ bool source_unchanged(const void* data, size_t size, SourceStamp& stamp, SourceP
   const uint64_t generation = source_generation(data, size);
   if (generation != AURORA_GUEST_WRITE_UNTRACKED && generation == stamp.generation) {
     return true;
+  }
+  if (stamp.generationOnly) {
+    return false;
   }
   const XXH128_hash_t digest = XXH3_128bits(data, size);
   s_stats.hashedBytes += size;
@@ -650,19 +655,51 @@ gfx::TextureHandle new_static_source_texture(const GXTexObj_& obj, const Texture
   return handle;
 }
 
-// Content for a non-palette, non-replaced static source that missed the object cache. Draws recorded earlier in
-// this frame see an in-place rewrite (its upload is encoded ahead of their pass), so a streaming texture already
-// sampled this frame is replaced by a fresh one instead; earlier frames' draws are unaffected.
-gfx::TextureHandle resolve_streaming_source(const GXTexObj_& obj, const TextureKeys& keys) {
-  const TextureContentKey& contentKey = keys.contentKey;
-  const XXH128_hash_t& digest = contentKey.textureHash;
-  auto [it, inserted] = s_streamingSources.try_emplace(StreamingSourceKey{
+StreamingSourceKey streaming_key(const GXTexObj_& obj) {
+  return {
       .data = obj.data,
       .width = obj.width(),
       .height = obj.height(),
       .format = obj.format(),
       .mipCount = obj.mip_count(),
-  });
+  };
+}
+
+void rewrite_stream(StreamingSource& source, const GXTexObj_& obj, uint64_t generation,
+                    std::optional<XXH128_hash_t> digest) {
+  const size_t sourceBytes = texture::texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count());
+  gfx::write_texture(*source.handle, {static_cast<const uint8_t*>(obj.data), sourceBytes});
+  ++source.handle->contentVersion;
+  source.handleDigest = digest;
+  source.handleGeneration = generation;
+  ++s_stats.streamingUpdates;
+  s_stats.uploadBytes += texture_handle_size(source.handle);
+}
+
+gfx::TextureHandle resolve_tracked_stream(const GXTexObj_& obj, uint64_t generation) {
+  const auto it = s_streamingSources.find(streaming_key(obj));
+  if (it == s_streamingSources.end() || !it->second.handle) {
+    return {};
+  }
+  auto& source = it->second;
+  if (source.handleGeneration == generation) {
+    ++s_stats.streamingHits;
+  } else if (source.handle->lastSampledFrame != s_frameCount) {
+    rewrite_stream(source, obj, generation, std::nullopt);
+  } else {
+    return {};
+  }
+  source.lastUsedFrame = s_frameCount;
+  return source.handle;
+}
+
+// Content for a non-palette, non-replaced static source that missed the object cache. Draws recorded earlier in
+// this frame see an in-place rewrite (its upload is encoded ahead of their pass), so a streaming texture already
+// sampled this frame is replaced by a fresh one instead; earlier frames' draws are unaffected.
+gfx::TextureHandle resolve_streaming_source(const GXTexObj_& obj, const TextureKeys& keys, uint64_t generation) {
+  const TextureContentKey& contentKey = keys.contentKey;
+  const XXH128_hash_t& digest = contentKey.textureHash;
+  auto [it, inserted] = s_streamingSources.try_emplace(streaming_key(obj));
   auto& source = it->second;
   source.lastUsedFrame = s_frameCount;
   if (inserted) {
@@ -675,7 +712,8 @@ gfx::TextureHandle resolve_streaming_source(const GXTexObj_& obj, const TextureK
     source.digest = digest;
   }
 
-  if (source.handle && XXH128_isEqual(source.handleDigest, digest)) {
+  if (source.handle && source.handleDigest && XXH128_isEqual(*source.handleDigest, digest)) {
+    source.handleGeneration = generation;
     ++s_stats.streamingHits;
     return source.handle;
   }
@@ -683,17 +721,13 @@ gfx::TextureHandle resolve_streaming_source(const GXTexObj_& obj, const TextureK
     return handle;
   }
   if (source.handle && source.handle->lastSampledFrame != s_frameCount) {
-    const size_t sourceBytes = texture::texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count());
-    gfx::write_texture(*source.handle, {static_cast<const uint8_t*>(obj.data), sourceBytes});
-    ++source.handle->contentVersion;
-    source.handleDigest = digest;
-    ++s_stats.streamingUpdates;
-    s_stats.uploadBytes += texture_handle_size(source.handle);
+    rewrite_stream(source, obj, generation, digest);
     return source.handle;
   }
   if (source.handle || source.changeStreak >= 2) {
     source.handle = new_static_source_texture(obj, keys);
     source.handleDigest = digest;
+    source.handleGeneration = generation;
     return source.handle;
   }
   auto handle = new_static_source_texture(obj, keys);
@@ -844,11 +878,19 @@ gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {
   gfx::TextureHandle handle;
   uint64_t replacementId = 0;
   std::optional<TextureKeys> keys;
+  bool trackedI8 = false;
   if (!use_replacement(gfx::texture_replacement::find_pointer_replacement(obj), handle, replacementId)) {
-    const bool buildSourceKey = gfx::texture_replacement::should_build_source_key() || BuildSourceKeyForDebug;
-    keys = hash_texture_source(obj, nullptr, buildSourceKey, probe);
-    if (keys->sourceKey.has_value()) {
-      use_replacement(gfx::texture_replacement::find_source_replacement(obj, *keys->sourceKey), handle, replacementId);
+    const bool needsSourceKey = gfx::texture_replacement::should_build_source_key();
+    trackedI8 = !needsSourceKey && obj.format() == GX_TF_I8 && obj.mip_count() == 1 &&
+                textureGeneration != AURORA_GUEST_WRITE_UNTRACKED;
+    if (trackedI8) {
+      handle = resolve_tracked_stream(obj, textureGeneration);
+    }
+    if (!handle) {
+      keys = hash_texture_source(obj, nullptr, needsSourceKey || BuildSourceKeyForDebug, probe);
+      if (keys->sourceKey.has_value()) {
+        use_replacement(gfx::texture_replacement::find_source_replacement(obj, *keys->sourceKey), handle, replacementId);
+      }
     }
   }
   if (!handle) {
@@ -857,7 +899,7 @@ gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {
     }
     // A pending replacement keeps the shared vanilla texture; only unreplaced sources may stream.
     if (replacementId == 0) {
-      handle = resolve_streaming_source(obj, *keys);
+      handle = resolve_streaming_source(obj, *keys, textureGeneration);
     } else {
       handle = find_content_texture(keys->contentKey);
       if (!handle) {
@@ -867,8 +909,14 @@ gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {
     }
   }
   if (!obj.no_cache()) {
-    const SourceStamp textureStamp =
+    SourceStamp textureStamp =
         keys.has_value() ? make_stamp(keys->contentKey.textureHash, textureGeneration) : SourceStamp{};
+    if (trackedI8 && !keys) {
+      textureStamp = {.generation = textureGeneration, .valid = true, .generationOnly = true};
+    } else if (trackedI8) {
+      const auto it = s_streamingSources.find(streaming_key(obj));
+      textureStamp.generationOnly = it != s_streamingSources.end() && it->second.handle == handle;
+    }
     store_cached_texture(obj, handle, 0, 0, replacementId, textureStamp);
   }
   return handle;

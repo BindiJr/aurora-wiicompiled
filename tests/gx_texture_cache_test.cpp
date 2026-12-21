@@ -2,6 +2,7 @@
 #include "gfx/lru_cache.hpp"
 
 #include <aurora/texture.hpp>
+#include <aurora/gfx.h>
 #include <gtest/gtest.h>
 #include <xxhash.h>
 
@@ -715,6 +716,82 @@ TEST_F(GxTextureCacheTest, RepeatedlyChangingSourceIsPromotedAndUpdatedInPlace) 
   for (const auto& handle : beforePromotion) {
     EXPECT_FALSE(was_written(handle));
   }
+}
+
+class StreamingI8Test : public GxTextureCacheTest {
+protected:
+  std::array<uint8_t, 32> pixels{};
+  GXTexObj_ obj = make_texture(pixels.data(), 1, GX_TF_I8, 8, 4);
+  gfx::TextureHandle stream;
+
+  void update(uint8_t value) {
+    pixels[0] = value;
+    testing::set_guest_write_generation(value);
+    texture::invalidate_sources();
+  }
+
+  void SetUp() override {
+    GxTextureCacheTest::SetUp();
+    for (uint8_t value : {1, 2, 3}) {
+      update(value);
+      stream = texture::resolve_static_texture(obj);
+      texture::end_frame();
+    }
+    update(4);
+  }
+};
+
+TEST_F(StreamingI8Test, TrackedUpdatesSkipHashAndRespectEarlierDraws) {
+  g_gxState.loadedTextures[0] = obj;
+  ShaderInfo info{};
+  info.sampledTextures.set(0);
+  resolve_sampled_textures(info);
+  EXPECT_EQ(g_gxState.textures[0].ref, stream);
+  const auto content = XXH64(pixels.data(), pixels.size(), 0);
+  EXPECT_EQ(testing::uploaded_content(stream), content);
+  ++obj.texObjId;
+  EXPECT_EQ(texture::resolve_static_texture(obj), stream);
+  EXPECT_EQ(texture_stats().hashedBytes, 0u);
+  EXPECT_EQ(testing::texture_writes(), 1u);
+
+  update(5);
+  resolve_sampled_textures(info);
+  EXPECT_NE(g_gxState.textures[0].ref, stream);
+  EXPECT_EQ(testing::uploaded_content(stream), content);
+  EXPECT_EQ(testing::uploaded_content(g_gxState.textures[0].ref), XXH64(pixels.data(), pixels.size(), 0));
+}
+
+TEST_F(StreamingI8Test, SourceReplacementAndDumpRequireKeys) {
+  g_config.allowTextureDumps = true;
+  EXPECT_EQ(texture::resolve_static_texture(obj), stream);
+  EXPECT_EQ(texture_stats().hashedBytes, pixels.size());
+  g_config.allowTextureDumps = false;
+  texture::end_frame();
+  update(5);
+  const auto replacement = testing::make_texture_handle(16, 8);
+  testing::set_source_replacement({.textureHash = XXH64(pixels.data(), pixels.size(), 0),
+                                   .width = 8, .height = 4, .format = GX_TF_I8, .hasTlut = false},
+                                  replacement);
+  EXPECT_EQ(texture::resolve_static_texture(obj), replacement);
+  EXPECT_EQ(texture_stats().hashedBytes, pixels.size());
+}
+
+TEST_F(StreamingI8Test, PendingPointerReplacementKeepsPrivateStreamUntouched) {
+  testing::set_replacement({}, 5);
+  EXPECT_NE(texture::resolve_static_texture(obj), stream);
+  EXPECT_EQ(testing::texture_writes(), 0u);
+  EXPECT_EQ(texture_stats().hashedBytes, pixels.size());
+}
+
+TEST_F(StreamingI8Test, FallingBackToDigestCannotReuseOldPixels) {
+  EXPECT_EQ(texture::resolve_static_texture(obj), stream);
+  texture::end_frame();
+  pixels[0] = 3;
+  testing::set_guest_write_generation(AURORA_GUEST_WRITE_UNTRACKED);
+  texture::invalidate_sources();
+  const auto handle = texture::resolve_static_texture(obj);
+  EXPECT_EQ(testing::uploaded_content(handle), XXH64(pixels.data(), pixels.size(), 0));
+  EXPECT_EQ(texture_stats().hashedBytes, pixels.size());
 }
 
 TEST_F(GxTextureCacheTest, InfrequentChangesAreNotPromoted) {

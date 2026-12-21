@@ -56,6 +56,7 @@ gfx::TextureHandle make_texture_handle(uint32_t width, uint32_t height, u32 form
 }
 
 void reset_texture_stubs() {
+  g_config.allowTextureDumps = false;
   s_textureAllocations = 0;
   s_textureWrites = 0;
   s_writtenTextures.clear();
@@ -164,7 +165,7 @@ std::optional<ReplacementResult> find_pointer_replacement(const GXTexObj_& obj) 
                               : std::nullopt;
 }
 
-bool should_build_source_key() noexcept { return s_sourceKey.has_value(); }
+bool should_build_source_key() noexcept { return s_sourceKey.has_value() || g_config.allowTextureDumps; }
 
 std::optional<ReplacementResult> find_source_replacement(const GXTexObj_& obj,
                                                          const aurora::texture::TextureSourceKey& sourceKey) noexcept {

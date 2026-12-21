@@ -108,6 +108,26 @@ constexpr Case kCases[] = {
     {24, 12, 3}, {13, 21, 4}, {5, 64, 7},    {64, 5, 3},
 };
 
+TEST(GfxTextureConvert, DirectI8PreservesPaddingAndPartialTiles) {
+  for (uint32_t width : {1u, 15u, 16u, 17u, 24u, 33u, 672u}) {
+    constexpr uint32_t height = 7;
+    const auto source = random_bytes(i8_source_size(width, height, 1) + 1, width);
+    const auto rgba = reference_i8_rgba8(width, height, 1, source.data() + 1);
+    for (size_t channels : {1u, 4u}) {
+      const size_t pitch = width * channels + 19;
+      std::vector<uint8_t> dst(pitch * height + 2, 0xa5);
+      auto expected = dst;
+      for (size_t y = 0; y < height; ++y) {
+        for (size_t x = 0; x < width; ++x) {
+          std::fill_n(expected.data() + 1 + y * pitch + x * channels, channels, rgba[(y * width + x) * 4]);
+        }
+      }
+      decode_i8_level(channels == 4, width, height, source.data() + 1, dst.data() + 1, pitch);
+      EXPECT_EQ(dst, expected) << width << " x " << channels;
+    }
+  }
+}
+
 TEST(GfxTextureConvert, I8Rgba8MatchesGenericDecoder) {
   uint32_t seed = 1;
   for (const auto& c : kCases) {
