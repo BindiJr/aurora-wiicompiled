@@ -37,7 +37,14 @@ std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
                                   static_cast<uint32_t>(length)}};
 }
 bool uniform_space_available(size_t, size_t, size_t) noexcept { return true; }
+// Ours (the interpolated frames' own uniform ring); the tests map both from the same place.
+std::pair<std::span<uint8_t>, Range> map_interpolation_uniform(size_t length) { return map_uniform(length); }
 } // namespace aurora::gfx
+
+namespace aurora::window {
+// Ours (the display's refresh period, for the interpolation log line); no display in the tests.
+uint64_t refresh_period_nanos() noexcept { return 0; }
+} // namespace aurora::window
 
 namespace aurora::gx {
 namespace {
