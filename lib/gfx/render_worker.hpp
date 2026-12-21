@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <chrono>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -51,11 +50,12 @@ public:
   [[nodiscard]] size_t size() const;
 
 private:
-  size_t m_capacity = 0;
   mutable std::mutex m_mutex;
   std::condition_variable m_notEmpty;
   std::condition_variable m_notFull;
-  std::deque<QueueItem> m_items;
+  std::vector<QueueItem> m_items;
+  size_t m_head = 0;
+  size_t m_size = 0;
   bool m_closed = false;
 };
 

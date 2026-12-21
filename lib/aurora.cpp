@@ -1099,7 +1099,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           pass.End();
         }
 
-        {
+        if (imguiDrawData) {
           const std::array attachments{
               wgpu::RenderPassColorAttachment{
                   .view = currentView,
@@ -1455,7 +1455,8 @@ bool aurora_begin_frame_gx() { return aurora::begin_frame_gx(); }
 
 AuroraImguiFrame* aurora_end_frame_window() {
 #ifdef AURORA_ENABLE_GX
-  return new AuroraImguiFrame{aurora::imgui::freeze()};
+  auto drawData = aurora::imgui::freeze();
+  return drawData ? new AuroraImguiFrame{std::move(drawData)} : nullptr;
 #else
   return nullptr;
 #endif

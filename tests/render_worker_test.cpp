@@ -41,6 +41,30 @@ TEST(RenderWorkerQueue, PreservesOrdering) {
   EXPECT_FALSE(closed);
 }
 
+TEST(RenderWorkerQueue, WrapsDrainsAndResets) {
+  BoundedQueue queue{3};
+  bool closed = false;
+  for (uint64_t id = 0; id < 12; ++id) {
+    ASSERT_TRUE(queue.push({.frameId = id}));
+    if (id >= 2) {
+      auto item = queue.pop_for(0ms, closed);
+      ASSERT_TRUE(item);
+      EXPECT_EQ(item->frameId, id - 2);
+    }
+  }
+  queue.close();
+  EXPECT_FALSE(queue.push({}));
+  EXPECT_EQ(queue.size(), 2u);
+  ASSERT_TRUE(queue.pop_for(0ms, closed));
+  EXPECT_FALSE(closed);
+  queue.reset();
+  EXPECT_EQ(queue.size(), 0u);
+  ASSERT_TRUE(queue.push({.frameId = 99}));
+  const auto item = queue.pop_for(0ms, closed);
+  ASSERT_TRUE(item);
+  EXPECT_EQ(item->frameId, 99u);
+}
+
 TEST(RenderWorkerQueue, PushBlocksWhenFull) {
   BoundedQueue queue{1};
   ASSERT_TRUE(queue.push(QueueItem{.type = ItemType::BeginFrame}));

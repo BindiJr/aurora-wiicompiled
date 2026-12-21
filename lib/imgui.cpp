@@ -254,6 +254,9 @@ DrawData freeze() noexcept {
   ImGui::Render();
 
   auto* data = ImGui::GetDrawData();
+  if (!data || data->CmdListsCount == 0) {
+    return {};
+  }
   data->FramebufferScale = ImGui::GetIO().DisplayFramebufferScale;
   auto frozen = std::make_shared<DrawData::Impl>();
   frozen->drawData = *data;

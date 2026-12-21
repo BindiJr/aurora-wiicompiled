@@ -104,16 +104,17 @@ void enqueue(QueueItem item) {
 }
 } // namespace
 
-BoundedQueue::BoundedQueue(size_t capacity) : m_capacity(capacity) {}
+BoundedQueue::BoundedQueue(size_t capacity) : m_items(capacity) {}
 
 bool BoundedQueue::push(QueueItem item) {
   ZoneScoped;
   std::unique_lock lock{m_mutex};
-  wait_servicing(m_notFull, lock, [&] { return m_closed || m_items.size() < m_capacity; });
+  wait_servicing(m_notFull, lock, [&] { return m_closed || m_size < m_items.size(); });
   if (m_closed) {
     return false;
   }
-  m_items.emplace_back(std::move(item));
+  m_items[(m_head + m_size) % m_items.size()] = std::move(item);
+  ++m_size;
   lock.unlock();
   m_notEmpty.notify_one();
   return true;
@@ -121,13 +122,14 @@ bool BoundedQueue::push(QueueItem item) {
 
 std::optional<QueueItem> BoundedQueue::pop_for(std::chrono::milliseconds timeout, bool& closed) {
   std::unique_lock lock{m_mutex};
-  thread::wait_for(m_notEmpty, lock, timeout, [&] { return m_closed || !m_items.empty(); });
-  closed = m_closed && m_items.empty();
-  if (m_items.empty()) {
+  thread::wait_for(m_notEmpty, lock, timeout, [&] { return m_closed || m_size != 0; });
+  closed = m_closed && m_size == 0;
+  if (m_size == 0) {
     return std::nullopt;
   }
-  auto item = std::move(m_items.front());
-  m_items.pop_front();
+  auto item = std::move(m_items[m_head]);
+  m_head = (m_head + 1) % m_items.size();
+  --m_size;
   lock.unlock();
   m_notFull.notify_one();
   return item;
@@ -145,7 +147,11 @@ void BoundedQueue::close() {
 void BoundedQueue::reset() {
   {
     std::lock_guard lock{m_mutex};
-    m_items.clear();
+    for (auto& item : m_items) {
+      item = {};
+    }
+    m_head = 0;
+    m_size = 0;
     m_closed = false;
   }
   m_notFull.notify_all();
@@ -153,7 +159,7 @@ void BoundedQueue::reset() {
 
 size_t BoundedQueue::size() const {
   std::lock_guard lock{m_mutex};
-  return m_items.size();
+  return m_size;
 }
 
 FrameSlotPool::FrameSlotPool(size_t slotCount) : m_freeSlots(slotCount, true) {}
