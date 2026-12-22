@@ -902,36 +902,29 @@ static wgpu::BackendType to_wgpu_backend(AuroraBackend backend) {
 
 static uint32_t g_maxTextureDimension2D = 0;
 
-// Whether g_surface has a swapchain. Guarded by the surface lock.
-static bool g_surfaceConfigured = false;
-
 static bool release_surface_locked() noexcept {
   if (!g_surface) {
     return false;
   }
   g_surface.Unconfigure();
   g_surface = {};
-  g_surfaceConfigured = false;
   gfx::presentation::reset_vblank_pacing();
   return true;
 }
 
 // A retired swapchain is freed only after a later submission completes and the device ticks.
-// Returns false if the queue did not go idle in time.
-static bool wait_surface_retired() noexcept {
+static void wait_surface_retired() noexcept {
   if (!g_instance || !g_device || !g_queue) {
-    return true;
+    return;
   }
   const auto commands = g_device.CreateCommandEncoder().Finish();
   g_queue.Submit(1, &commands);
   const auto future =
       g_queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
-  const auto status = g_instance.WaitAny(future, 1000000000);
-  if (status != wgpu::WaitStatus::Success) {
+  if (const auto status = g_instance.WaitAny(future, 1000000000); status != wgpu::WaitStatus::Success) {
     Log.warn("Timed out waiting for queue idle on surface release: {}", magic_enum::enum_name(status));
   }
   g_device.Tick();
-  return status == wgpu::WaitStatus::Success;
 }
 
 static bool create_surface() {
@@ -945,14 +938,11 @@ static bool create_surface() {
     window::SurfaceLock surfaceLock;
     released = release_surface_locked();
   }
-  // Some Vulkan drivers fail to create a swapchain while the window's previous one is still alive,
-  // so a new surface waits for it; the caller retries on a later frame.
-  if (released && !wait_surface_retired() && g_backendType == wgpu::BackendType::Vulkan) {
-    return false;
+  if (released) {
+    wait_surface_retired();
   }
   window::SurfaceLock surfaceLock;
   g_surface = create_window_surface(g_instance, window, "Surface");
-  g_surfaceConfigured = false;
   if (!g_surface) {
     Log.error("Failed to create surface");
     return false;
@@ -1395,7 +1385,6 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
     {
       window::SurfaceLock surfaceLock;
       g_surface = {};
-      g_surfaceConfigured = false;
     }
     g_frameBuffer = {};
     g_frameBufferResolved = {};
@@ -1467,7 +1456,6 @@ void drop_surface() noexcept {
   window::SurfaceLock surfaceLock;
   if (g_surface) {
     g_surface = {};
-    g_surfaceConfigured = false;
     gfx::presentation::reset_vblank_pacing();
   }
 }
@@ -1502,22 +1490,9 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
   }
   auto surfaceConfiguration = g_graphicsConfig.surfaceConfiguration;
   surfaceConfiguration.device = g_device;
-  if (g_backendType == wgpu::BackendType::Vulkan) {
-    bool configured = false;
-    {
-      window::SurfaceLock surfaceLock;
-      configured = g_surfaceConfigured;
-    }
-    // Dawn hands an unconfigured surface's last swapchain to the next one as its old swapchain, so
-    // only a new surface gets a swapchain created after the previous one is gone.
-    if (configured && !create_surface()) {
-      return;
-    }
-  }
   {
     window::SurfaceLock surfaceLock;
     g_surface.Configure(&surfaceConfiguration);
-    g_surfaceConfigured = true;
   }
   gfx::presentation::reset_vblank_pacing();
   g_frameBuffer = create_render_texture(width, height, true);

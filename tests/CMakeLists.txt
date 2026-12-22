@@ -319,6 +319,23 @@ if (AURORA_ENABLE_GX)
   )
   aurora_copy_runtime_dlls(gfx_readback_tests)
   gtest_discover_tests(gfx_readback_tests)
+
+  add_executable(vulkan_surface_tests
+    vulkan_surface_test.cpp
+  )
+  target_include_directories(vulkan_surface_tests PRIVATE
+    ../include
+    ../lib
+  )
+  target_compile_definitions(vulkan_surface_tests PRIVATE AURORA TARGET_PC=1)
+  target_link_libraries(vulkan_surface_tests PRIVATE
+    ${aurora_test_renderer_libs}
+    absl::flat_hash_map
+    gtest
+    gtest_main
+  )
+  aurora_copy_runtime_dlls(vulkan_surface_tests)
+  gtest_discover_tests(vulkan_surface_tests PROPERTIES TIMEOUT 60)
 endif () # AURORA_ENABLE_GX
 
 # DVD API tests
