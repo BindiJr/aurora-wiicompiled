@@ -111,6 +111,14 @@ static bool upload_i8_direct(const TextureRef& ref, ArrayRef<uint8_t> data) noex
   if constexpr (!UseTextureBuffer) {
     return false;
   }
+  // Off unless AURORA_I8_DIRECT=1: no gain in loading, and the render worker was 0.56 ms slower (doc 123).
+  static const bool sOn = [] {
+    const char* v = std::getenv("AURORA_I8_DIRECT");
+    return v != nullptr && v[0] == '1';
+  }();
+  if (!sOn) {
+    return false;
+  }
   if (ref.gxFormat != GX_TF_I8 || ref.mipCount != 1 || ref.size.depthOrArrayLayers != 1 ||
       (ref.format != wgpu::TextureFormat::R8Unorm && ref.format != wgpu::TextureFormat::RGBA8Unorm)) {
     return false;
@@ -120,18 +128,8 @@ static bool upload_i8_direct(const TextureRef& ref, ArrayRef<uint8_t> data) noex
   }
   const bool rgba = ref.format == wgpu::TextureFormat::RGBA8Unorm;
   const uint32_t bytesPerRow = ref.size.width * (rgba ? 4 : 1);
-  Range range;
-  uint8_t* dst = map_texture_upload(bytesPerRow, ref.size.height, range);
-  if (dst == nullptr) {
-    return false;
-  }
+  uint8_t* dst = map_texture_upload(bytesPerRow, ref.size.height, {.texture = ref.texture}, ref.size);
   decode_i8_level(rgba, ref.size.width, ref.size.height, data.data(), dst, AURORA_ALIGN(bytesPerRow, 256));
-  const wgpu::TexelCopyBufferLayout layout{
-      .offset = range.offset,
-      .bytesPerRow = bytesPerRow,
-      .rowsPerImage = ref.size.height,
-  };
-  queue_texture_upload(TextureUpload{layout, wgpu::TexelCopyTextureInfo{.texture = ref.texture}, ref.size});
   return true;
 }
 

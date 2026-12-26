@@ -8,6 +8,7 @@
 #include <utility>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace aurora::gfx::detail {
 
@@ -20,6 +21,8 @@ struct RecordedFrame {
 };
 
 void begin_recording(FramePacket& packet, size_t frameSlot);
+// Logs the most staging of each kind a frame used since the last restart (a race loading). Between frames only.
+void log_race_staging_peaks(std::string_view when, bool restart);
 // Gives a finished frame's command lists back to recording, which reuses them with their capacity.
 void recycle_command_lists(std::deque<RenderPass>& passes);
 RecordedFrame end_recording();
@@ -96,7 +99,7 @@ Range push_indices(ArrayRef<T> data, size_t alignment) {
   return push_indices(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(T), alignment);
 }
 Range push_uniform(const uint8_t* data, size_t length);
-// Reserves uniform space to be written later in this frame.
+// Reserves contiguous uniform space, writable until the frame ends.
 std::pair<std::span<uint8_t>, Range> map_uniform(size_t length);
 // map_uniform for frame interpolation's per-slot copies: the bytes are counted apart from the frame's own draws.
 std::pair<std::span<uint8_t>, Range> map_interpolation_uniform(size_t length);
@@ -120,7 +123,6 @@ template <typename T>
 Range push_storage(const T& data) {
   return push_storage(reinterpret_cast<const uint8_t*>(&data), sizeof(T));
 }
-Range push_texture_data(const uint8_t* data, uint32_t bytesPerRow, uint32_t rowsPerImage);
 
 template <typename DrawData>
 void push_draw_command(DrawData data);

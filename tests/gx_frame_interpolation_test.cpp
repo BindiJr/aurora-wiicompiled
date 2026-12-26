@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -39,6 +40,7 @@ std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
 bool uniform_space_available(size_t, size_t, size_t) noexcept { return true; }
 // Ours (the interpolated frames' own uniform ring); the tests map both from the same place.
 std::pair<std::span<uint8_t>, Range> map_interpolation_uniform(size_t length) { return map_uniform(length); }
+uint32_t align_uniform(uint32_t value) { return AURORA_ALIGN(value, 256); }
 } // namespace aurora::gfx
 
 namespace aurora::window {
@@ -107,7 +109,7 @@ protected:
         mask |= 1u << slot;
       }
       g_gxState.currentPnMtx = 0;
-      const auto ranges = record_interpolation_draw(
+      ranges = record_interpolation_draw(
           make_interpolation_draw_identity(draw.geometry, 7, draw.texture, indexed ? 3 : 0), draw.projection, mask,
           InterpolatedUniformLayout{
               .sourceUniformData = uniform.data(),
@@ -122,6 +124,9 @@ protected:
     finalize_frame_interpolation();
     return staged;
   }
+
+  // What the last recorded draw staged.
+  std::array<gfx::Range, MaxInterpolatedFrames> ranges{};
 };
 
 Mat3x4<float> staged_position(const uint8_t* uniform, size_t slot = 0) {
@@ -141,6 +146,17 @@ TEST_F(FrameInterpolationTest, AnimatedTextureKeepsDrawHistory) {
   const auto staged = run_frame({{.texture = 11, .slots = {translation(100.f, 0.f, -500.f)}}});
   ASSERT_NE(staged[0], nullptr);
   EXPECT_NEAR(staged_position(staged[0]).m0.w(), 50.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, SamplesOfADrawShareOneBlock) {
+  // The replay finds each sample by its stride from the first.
+  set_frame_interpolation_fps(240);
+  run_frame({{.slots = {translation(0.f, 0.f, -500.f)}}});
+  run_frame({{.slots = {translation(100.f, 0.f, -500.f)}}});
+  ASSERT_EQ(g_mappedUniforms.size(), 1u);
+  ASSERT_NE(ranges[2].size, 0u);
+  EXPECT_EQ(ranges[1].offset, ranges[0].offset + gfx::align_uniform(kUniformSize));
+  EXPECT_EQ(ranges[2].offset, ranges[0].offset + 2 * gfx::align_uniform(kUniformSize));
 }
 
 TEST_F(FrameInterpolationTest, SwappedTexturesStayOnTheirOwnInstance) {
