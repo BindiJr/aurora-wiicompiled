@@ -278,6 +278,8 @@ if (AURORA_ENABLE_GX)
   )
   target_compile_definitions(render_worker_tests PRIVATE AURORA TARGET_PC=1)
   target_link_libraries(render_worker_tests PRIVATE
+    ${aurora_test_renderer_libs}
+    absl::flat_hash_map
     gtest
     gtest_main
     Tracy::TracyClient
