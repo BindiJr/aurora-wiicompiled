@@ -6,6 +6,7 @@
 #include "gfx/resources.hpp"
 #include <aurora/gfx.h>
 
+#include <cstdlib>
 #include <cstring>
 
 using namespace aurora::gx::dl;
@@ -23,6 +24,16 @@ extern size_t generationSpan;
 } // namespace aurora::gfx
 
 namespace {
+
+// Array reuse is off by default in our build (command_processor.cpp); these tests cover it, so it is on here.
+[[maybe_unused]] const bool sStagedArraysOn = [] {
+#ifdef _WIN32
+  _putenv_s("AURORA_STAGED_ARRAYS", "1");
+#else
+  setenv("AURORA_STAGED_ARRAYS", "1", 1);
+#endif
+  return true;
+}();
 
 const GXVtxDescList kPosClrDesc[] = {
     {GX_VA_POS, GX_INDEX8},

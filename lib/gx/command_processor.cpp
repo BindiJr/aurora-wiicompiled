@@ -172,14 +172,15 @@ struct DrawCache {
 };
 DrawCache sDrawCache;
 
-// AURORA_STAGED_ARRAYS (upstream 840f204): 1 reuses an array's staged copy, across frames too; 0 stages it once a
-// frame; check reuses it and compares the bytes with the ones staged (mismatches logged and counted).
+// AURORA_STAGED_ARRAYS (upstream 840f204), off by default: with our geometry cache it made the FIFO thread 0.37 ms a
+// frame slower at 12 screens (docs/8-player/120-upstream-dec22.md). 1 reuses an array's staged copy, across frames
+// too; 0 stages it once a frame; check reuses it and compares the bytes with the ones staged (mismatches logged and counted).
 int staged_arrays_mode() noexcept {
   static const int sMode = [] {
     const char* v = std::getenv("AURORA_STAGED_ARRAYS");
-    if (v != nullptr && std::strcmp(v, "0") == 0) return 0;
+    if (v != nullptr && std::strcmp(v, "1") == 0) return 1;
     if (v != nullptr && std::strcmp(v, "check") == 0) return 2;
-    return 1;
+    return 0;
   }();
   return sMode;
 }
