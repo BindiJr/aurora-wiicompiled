@@ -90,8 +90,16 @@ inline void write_f32(const float val) {
 // Overwrites an unpublished u32 previously written at the given offset.
 void patch_u32(uint32_t offset, uint32_t val);
 
-// Marks a complete draw and publishes when the configured draw batch is full.
+// Completed draws and display lists published together when batching, unless a sync point comes first.
+inline constexpr uint32_t kDrawBatchSize = 8;
+bool batching() noexcept;
+
+// Marks a complete draw; when batching, publishes once the batch or the unpublished bytes are full.
 void finish_draw() noexcept;
+
+// Marks a display list written to the FIFO. When batching, lists that may hold a sync point, draw done or
+// frame buffer transition publish at once, the rest batch like draws.
+void finish_display_list(const void* data, uint32_t size) noexcept;
 
 // Makes commands written so far available to the FIFO processor.
 void publish() noexcept;
@@ -117,3 +125,11 @@ uint32_t get_buffer_size();
 void clear_buffer();
 
 } // namespace aurora::gx::fifo
+
+extern "C" {
+// The scan finish_display_list runs on a called list, for callers that cache its answer per list.
+bool AuroraDisplayListNeedsPromptPublish(const void* data, uint32_t size);
+// Supplies that answer for the next GXCallDisplayList of exactly this data and size on the GX
+// producer thread, which then skips the scan. Any other list ignores and clears it.
+void AuroraHintDisplayListPromptPublish(const void* data, uint32_t size, bool promptPublish);
+}

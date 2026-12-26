@@ -1,4 +1,6 @@
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 #include "../gfx/frame.hpp"
 #include "../render_profile.hpp"
@@ -7,6 +9,9 @@
 #include "../thread.hpp"
 #include "command_processor.hpp"
 #include "../gfx/recording.hpp"
+#include "dolphin/gd/GDGeometry.h"
+#include "dolphin/gx/GXAurora.h"
+#include "dolphin/gx/GXCommandList.h"
 
 #include <algorithm>
 #include <atomic>
@@ -29,20 +34,37 @@ uint32_t sDlSize = 0;
 uint32_t sDlWritePos = 0;
 } // namespace detail
 
+// AURORA_FIFO_BATCH: 1 = upstream's batching, 0 = every draw and list is handed over at once.
+bool batching() noexcept {
+  static const bool sOn = [] {
+    const char* v = std::getenv("AURORA_FIFO_BATCH");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+  }();
+  return sOn;
+}
+
 namespace {
 constexpr Module Log{"aurora::gx::fifo"};
 constexpr auto kProcessingMode = ProcessingMode::Thread;
-constexpr uint32_t kDrawBatchSize = 1;
+// Completed draws and display lists are handed to the processor in batches of kDrawBatchSize, or once this many
+// bytes wait. Sync points, frame buffer transitions and drain() still publish at once (upstream ded04df, 5833d38).
+constexpr uint32_t kPublishBytes = 8 * 1024;
 
 bool sFrameActive = false;
 uint32_t sPendingDraws = 0;
 std::atomic<uint64_t> sPublished{0};
 std::atomic<uint64_t> sProcessed{0};
+// Threads blocked in drain(); when batching, the processor only notifies sProcessed while this is non-zero.
+std::atomic<uint32_t> sDrainWaiters{0};
 uint64_t sStreamBase = 0;
 std::mutex sBufferMutex;
 std::atomic<uint32_t> sWorkerWake{0};
 thread::Thread sWorkerThread;
 std::atomic<DrawDoneCallback> sDrawDoneCallback{nullptr};
+// The list the next finish_display_list is for, and whether it needs a prompt publish. Producer only.
+const void* sPromptHintData = nullptr;
+uint32_t sPromptHintSize = 0;
+bool sPromptHint = false;
 std::atomic<DrawSyncCallback> sDrawSyncCallback{nullptr};
 std::atomic<uint16_t> sDrawSyncToken{0};
 
@@ -92,8 +114,47 @@ void process_to(uint64_t target, std::memory_order order) noexcept {
       dispatch_draw_done();
     }
     processed += result.bytesProcessed;
-    sProcessed.store(processed, order);
-    sProcessed.notify_all();
+    if (!batching()) {
+      sProcessed.store(processed, order);
+      sProcessed.notify_all();
+      continue;
+    }
+    // Pairs with drain(): it registers as a waiter before reading sProcessed, so either it sees
+    // this store or this load sees the waiter.
+    sProcessed.store(processed, std::memory_order_seq_cst);
+    if (sDrainWaiters.load(std::memory_order_seq_cst) != 0) {
+      sProcessed.notify_all();
+    }
+  }
+}
+
+// Conservative byte scan for commands that must reach the processor without batching: draw sync
+// tokens, draw done, EFB copies and offscreen transitions. Vertex bytes that look like one of these
+// only cost an early publish.
+bool needs_prompt_publish(const uint8_t* data, uint32_t size) noexcept {
+  constexpr uint8_t kBpOpcode = GX_LOAD_BP_REG & GX_OPCODE_MASK;
+  constexpr uint8_t kAuroraOpcode = GX_AURORA & GX_OPCODE_MASK;
+  for (uint32_t i = 0; i + 1 < size; ++i) {
+    const uint8_t opcode = data[i] & GX_OPCODE_MASK;
+    if (opcode == kBpOpcode) {
+      const uint8_t reg = data[i + 1];
+      if (reg == GX_BP_REG_DRAWDONE || reg == 0x47 || reg == 0x48 || reg == 0x52) {
+        return true;
+      }
+    } else if (opcode == kAuroraOpcode) {
+      if (i + 2 < size && data[i + 1] == 0 &&
+          (data[i + 2] == GX_AURORA_BEGIN_OFFSCREEN || data[i + 2] == GX_AURORA_END_OFFSCREEN)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void finish_command() noexcept {
+  if (++sPendingDraws >= kDrawBatchSize ||
+      sStreamBase + detail::sBufferSize - sPublished.load(std::memory_order_relaxed) >= kPublishBytes) {
+    publish();
   }
 }
 
@@ -260,8 +321,23 @@ void finish_draw() noexcept {
   if (!sFrameActive || kProcessingMode == ProcessingMode::Drain || detail::sInDisplayList) {
     return;
   }
-  if (++sPendingDraws >= kDrawBatchSize) {
+  if (batching()) {
+    finish_command();
+  } else {
     publish();
+  }
+}
+
+void finish_display_list(const void* data, uint32_t size) noexcept {
+  const bool hinted = sPromptHintData != nullptr && sPromptHintData == data && sPromptHintSize == size;
+  sPromptHintData = nullptr;
+  if (!sFrameActive || kProcessingMode == ProcessingMode::Drain || detail::sInDisplayList) {
+    return;
+  }
+  if (!batching() || (hinted ? sPromptHint : needs_prompt_publish(static_cast<const uint8_t*>(data), size))) {
+    publish();
+  } else {
+    finish_command();
   }
 }
 
@@ -317,10 +393,13 @@ void drain() {
 
     uint64_t processed = sProcessed.load(std::memory_order_acquire);
     if (processed < target) {
-      do {
+      sDrainWaiters.fetch_add(1, std::memory_order_seq_cst);
+      processed = sProcessed.load(std::memory_order_seq_cst);
+      while (processed < target) {
         sProcessed.wait(processed, std::memory_order_acquire);
         processed = sProcessed.load(std::memory_order_acquire);
-      } while (processed < target);
+      }
+      sDrainWaiters.fetch_sub(1, std::memory_order_relaxed);
     }
     break;
   }
@@ -349,3 +428,13 @@ void clear_buffer() {
 }
 
 } // namespace aurora::gx::fifo
+
+bool AuroraDisplayListNeedsPromptPublish(const void* data, uint32_t size) {
+  return aurora::gx::fifo::needs_prompt_publish(static_cast<const uint8_t*>(data), size);
+}
+
+void AuroraHintDisplayListPromptPublish(const void* data, uint32_t size, bool promptPublish) {
+  aurora::gx::fifo::sPromptHintData = data;
+  aurora::gx::fifo::sPromptHintSize = size;
+  aurora::gx::fifo::sPromptHint = promptPublish;
+}

@@ -61,7 +61,7 @@ void GXCallDisplayList(const void* data, u32 nbytes) {
   // Write display list contents to the FIFO
   aurora::gx::fifo::write_data(data, nbytes);
   __GXInvalidateVtxState();
-  aurora::gx::fifo::publish();
+  aurora::gx::fifo::finish_display_list(data, nbytes);
 }
 
 }
