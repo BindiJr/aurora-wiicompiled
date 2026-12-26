@@ -350,6 +350,17 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     }
   }
 
+  // a texgen can consume a color even when no tev stage reads it directly
+  for (int i = 0; i < info.sampledTexCoords.size(); ++i) {
+    if (!info.sampledTexCoords.test(i)) {
+      continue;
+    }
+    const auto src = config.tcgs[i].src;
+    if (src == GX_TG_COLOR0 || src == GX_TG_COLOR1) {
+      info.sampledColorChannels.set(src - GX_TG_COLOR0);
+    }
+  }
+
   info.uniformSize += info.loadsTevReg.count() * sizeof(Vec4<float>);
   for (int i = 0; i < info.sampledColorChannels.size(); ++i) {
     if (info.sampledColorChannels.test(i)) {

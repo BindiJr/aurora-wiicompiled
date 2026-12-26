@@ -290,6 +290,8 @@ if (AURORA_ENABLE_GX)
   add_executable(gfx_recording_tests
     gfx_recording_test.cpp
     render_target_layout_test.cpp
+    shader_info_test.cpp
+    gpu_cache_test.cpp
   )
   target_include_directories(gfx_recording_tests PRIVATE
     ../include
@@ -297,11 +299,15 @@ if (AURORA_ENABLE_GX)
   )
   target_compile_definitions(gfx_recording_tests PRIVATE AURORA TARGET_PC=1)
   target_link_libraries(gfx_recording_tests PRIVATE
+    sqlite3
     ${aurora_test_renderer_libs}
     absl::flat_hash_map
     gtest
     gtest_main
   )
+  if (AURORA_CACHE_USE_ZSTD)
+    target_compile_definitions(gfx_recording_tests PRIVATE AURORA_CACHE_USE_ZSTD)
+  endif ()
   aurora_copy_runtime_dlls(gfx_recording_tests)
   gtest_discover_tests(gfx_recording_tests)
 

@@ -219,13 +219,18 @@ wgpu::TextureFormat best_surface_format() {
   if (g_surfaceCapabilities.formatCount == 0) {
     return wgpu::TextureFormat::Undefined;
   }
+  // keep the pipeline format stable if the driver reorders the list
+  auto fallback = g_surfaceCapabilities.formats[0];
   for (size_t i = 0; i < g_surfaceCapabilities.formatCount; ++i) {
     const auto format = to_linear(g_surfaceCapabilities.formats[i]);
-    if (format == wgpu::TextureFormat::RGBA8Unorm || format == wgpu::TextureFormat::BGRA8Unorm) {
+    if (format == wgpu::TextureFormat::BGRA8Unorm) {
       return format;
     }
+    if (format == wgpu::TextureFormat::RGBA8Unorm) {
+      fallback = format;
+    }
   }
-  return g_surfaceCapabilities.formats[0];
+  return fallback;
 }
 
 uint32_t sampler_mode(AuroraSampler sampler) noexcept {
