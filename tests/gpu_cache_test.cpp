@@ -51,6 +51,22 @@ protected:
     EXPECT_EQ(sqlite3_exec(db, sql, nullptr, nullptr, nullptr), SQLITE_OK);
     EXPECT_EQ(sqlite3_close(db), SQLITE_OK);
   }
+
+  void DamageSecondPage() {
+    std::fstream stream(dir / "dawn_cache.db", std::ios::in | std::ios::out | std::ios::binary);
+    stream.seekp(4096);
+    stream.put('!');
+    stream.close();
+    ASSERT_TRUE(stream);
+  }
+
+  void LoadWhileLocked() {
+    sqlite3* writer = nullptr;
+    ASSERT_EQ(sqlite3_open(file.c_str(), &writer), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(writer, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
+    EXPECT_EQ(Load(), 0u);
+    EXPECT_EQ(sqlite3_close(writer), SQLITE_OK);
+  }
 };
 
 TEST_F(GpuCacheTest, RebuildsDamagedFile) {
@@ -62,11 +78,7 @@ TEST_F(GpuCacheTest, RebuildsDamagedFile) {
 
 TEST_F(GpuCacheTest, RebuildsDamagedSchemaPage) {
   Exec("PRAGMA page_size=4096; CREATE TABLE aurora_schema(value INTEGER); INSERT INTO aurora_schema VALUES(2)");
-  std::fstream stream(dir / "dawn_cache.db", std::ios::in | std::ios::out | std::ios::binary);
-  stream.seekp(4096);
-  stream.put('!');
-  stream.close();
-  ASSERT_TRUE(stream);
+  DamageSecondPage();
   Store();
   EXPECT_EQ(Load(), sizeof(value));
 }
@@ -74,11 +86,19 @@ TEST_F(GpuCacheTest, RebuildsDamagedSchemaPage) {
 TEST_F(GpuCacheTest, RetriesWhenWriterReleasesLock) {
   Store();
   cache_shutdown();
-  sqlite3* writer = nullptr;
-  ASSERT_EQ(sqlite3_open(file.c_str(), &writer), SQLITE_OK);
-  ASSERT_EQ(sqlite3_exec(writer, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
+  LoadWhileLocked();
+  EXPECT_EQ(Load(), sizeof(value));
+}
+
+TEST_F(GpuCacheTest, RetriesDamagedCacheResetAfterWriterReleasesLock) {
+  // damage the cache table so opening succeeds but the first lookup fails
+  Exec("PRAGMA page_size=4096;"
+       "CREATE TABLE cache(key BLOB PRIMARY KEY, value BLOB, size INTEGER, compressed INTEGER) WITHOUT ROWID;"
+       "CREATE TABLE aurora_schema(value INTEGER); INSERT INTO aurora_schema VALUES(2)");
+  DamageSecondPage();
   EXPECT_EQ(Load(), 0u);
-  EXPECT_EQ(sqlite3_close(writer), SQLITE_OK);
+  LoadWhileLocked();
+  Store();
   EXPECT_EQ(Load(), sizeof(value));
 }
 

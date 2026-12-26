@@ -53,21 +53,27 @@ static bool damaged(int result) {
   return result == SQLITE_CORRUPT || result == SQLITE_NOTADB;
 }
 
+static bool locked(int result) {
+  return result == SQLITE_BUSY || result == SQLITE_LOCKED;
+}
+
 // reset through sqlite so another instance keeps its locks on the same file
-static bool reset_cache() {
-  reset_pending = false;
+static int reset_cache() {
   if (reset_attempted) {
-    return false;
+    return SQLITE_ERROR;
   }
-  reset_attempted = true;
   Log.warn("Rebuilding damaged shader cache");
   sqlite3_table_column_metadata(db, "main", "cache", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
-  if (sqlite3_db_config(db, SQLITE_DBCONFIG_RESET_DATABASE, 1, nullptr) != SQLITE_OK) {
-    return false;
+  int result = sqlite3_db_config(db, SQLITE_DBCONFIG_RESET_DATABASE, 1, nullptr);
+  if (result == SQLITE_OK) {
+    result = sqlite::exec(db, "VACUUM");
+    sqlite3_db_config(db, SQLITE_DBCONFIG_RESET_DATABASE, 0, nullptr);
   }
-  const int result = sqlite::exec(db, "VACUUM");
-  sqlite3_db_config(db, SQLITE_DBCONFIG_RESET_DATABASE, 0, nullptr);
-  return result == SQLITE_OK;
+  if (!locked(result)) {
+    reset_pending = false;
+    reset_attempted = true;
+  }
+  return result;
 }
 
 static int check(int ret) {
@@ -140,8 +146,11 @@ static int cache_init_core() {
     return ret;
   }
 
-  if (reset_pending && !reset_cache()) {
-    return SQLITE_ERROR;
+  if (reset_pending) {
+    ret = reset_cache();
+    if (ret != SQLITE_OK) {
+      return ret;
+    }
   }
 
   // WAL mode + NORMAL = no need for disk syncs, consistent but not durable is fine.
@@ -263,7 +272,7 @@ static bool cache_init() {
   }
   if (result != SQLITE_OK) {
     close_cache();
-    cache_broken = result != SQLITE_BUSY && result != SQLITE_LOCKED;
+    cache_broken = !locked(result);
     return false;
   }
 
