@@ -280,10 +280,8 @@ float shown_aspect(int nativeW, int nativeH) noexcept {
   if (g_presentSurfaceFill.load(std::memory_order_acquire)) {
     return static_cast<float>(nativeW) / static_cast<float>(nativeH);
   }
-  const int lockW = g_presentAspectWidth.load(std::memory_order_acquire);
-  const int lockH = g_presentAspectHeight.load(std::memory_order_acquire);
-  if (lockW > 0 && lockH > 0) {
-    return static_cast<float>(lockW) / static_cast<float>(lockH) * vi::present_aspect_correction();
+  if (const float lockedAspect = g_presentAspect.load(std::memory_order_acquire); lockedAspect > 0.f) {
+    return lockedAspect * vi::present_aspect_correction();
   }
   return 0.f;
 }
