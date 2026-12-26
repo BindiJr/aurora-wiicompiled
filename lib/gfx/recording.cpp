@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <new>
@@ -334,7 +335,17 @@ Range push(ByteBuffer& target, const uint8_t* data, size_t length, size_t alignm
   return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length)};
 }
 
-Range map(ByteBuffer& target, size_t length, size_t alignment) {
+// AURORA_UNIFORM_NOCLEAR=1 (upstream ded04df, off by default): uniform blocks are not zeroed before the caller,
+// which writes all of them (build_uniform clears what fill_uniform leaves).
+bool uniform_no_clear() noexcept {
+  static const bool sOn = [] {
+    const char* v = std::getenv("AURORA_UNIFORM_NOCLEAR");
+    return v != nullptr && v[0] == '1';
+  }();
+  return sOn;
+}
+
+Range map(ByteBuffer& target, size_t length, size_t alignment, bool clear = true) {
   if (alignment != 0) {
     const size_t begin = target.size();
     const size_t alignedBegin = AURORA_ALIGN(begin, alignment);
@@ -344,7 +355,11 @@ Range map(ByteBuffer& target, size_t length, size_t alignment) {
   }
   auto begin = target.size();
   if (length > 0) {
-    target.append_zeroes(length);
+    if (clear) {
+      target.append_zeroes(length);
+    } else {
+      target.append_uninitialized(length);
+    }
   }
   return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length)};
 }
@@ -1453,7 +1468,7 @@ std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
     return {std::span{s_scratch.data(), length},
             Range{0, static_cast<uint32_t>(length)}};
   }
-  const auto range = map(uniforms, length, alignment);
+  const auto range = map(uniforms, length, alignment, !uniform_no_clear());
   return {std::span{uniforms.data() + range.offset, range.size}, range};
 }
 

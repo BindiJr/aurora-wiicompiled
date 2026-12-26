@@ -564,6 +564,9 @@ gfx::Range build_uniform(const ShaderInfo& info) noexcept {
   }
   ByteBuffer buf{mapped.data(), mapped.size()};
   fill_uniform(buf, info);
+  // The mapping may not be cleared (AURORA_UNIFORM_NOCLEAR) and uniformSize is an aligned upper bound, so clear
+  // what fill_uniform left.
+  std::memset(mapped.data() + buf.size(), 0, mapped.size() - buf.size());
   range.size = static_cast<uint32_t>(buf.size());
   return range;
 }
