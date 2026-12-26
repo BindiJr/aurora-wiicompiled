@@ -335,12 +335,12 @@ Range push(ByteBuffer& target, const uint8_t* data, size_t length, size_t alignm
   return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length)};
 }
 
-// AURORA_UNIFORM_NOCLEAR=1 (upstream ded04df, off by default): uniform blocks are not zeroed before the caller,
-// which writes all of them (build_uniform clears what fill_uniform leaves).
+// Uniform blocks are not zeroed before the caller, which writes all of them (upstream ded04df; build_uniform clears
+// what fill_uniform leaves). AURORA_UNIFORM_NOCLEAR=0 zeroes them as before.
 bool uniform_no_clear() noexcept {
   static const bool sOn = [] {
     const char* v = std::getenv("AURORA_UNIFORM_NOCLEAR");
-    return v != nullptr && v[0] == '1';
+    return v == nullptr || v[0] != '0';
   }();
   return sOn;
 }
