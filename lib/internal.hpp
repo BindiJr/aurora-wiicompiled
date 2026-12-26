@@ -306,6 +306,12 @@ public:
     m_length += size;
   }
 
+  // Exposes `size` bytes the caller overwrites itself; reused capacity keeps stale contents.
+  void append_uninitialized(size_t size) {
+    resize(m_length + size, false);
+    m_length += size;
+  }
+
   void release() {
     if (m_data != nullptr && m_owned) {
       free(m_data);
