@@ -10,6 +10,8 @@
 #include "gx_fmt.hpp"
 #include "shader_info.hpp"
 
+#include <cstddef>
+#include <cstdlib>
 #include <cstring>
 
 #include <tracy/Tracy.hpp>
@@ -79,6 +81,15 @@ EncodeState sEncodeState;
 
 void reset_encode_state() noexcept { sEncodeState = {}; }
 
+// AURORA_SHORT_IMMEDIATES=1 (upstream ded04df): a draw that only moves its vertex range rewrites that word alone.
+static bool short_immediates() noexcept {
+  static const bool sOn = [] {
+    const char* v = std::getenv("AURORA_SHORT_IMMEDIATES");
+    return v != nullptr && v[0] == '1';
+  }();
+  return sOn;
+}
+
 void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   auto& state = sEncodeState;
   if (!state.pipeline.main || state.pipelineRef != data.pipeline) {
@@ -91,7 +102,17 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   const auto& pipeline = state.pipeline;
   const auto& resources = gfx::detail::resources();
   if (!state.hasImmediates || std::memcmp(&state.immediates, &data.immediateData, sizeof(data.immediateData)) != 0) {
-    pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
+    // Immediates persist through the pass.
+    static_assert(offsetof(DrawImmediateData, vtxStart) == 0 && sizeof(DrawImmediateData::vtxStart) == 4);
+    constexpr size_t Word = sizeof(DrawImmediateData::vtxStart);
+    if (short_immediates() && state.hasImmediates &&
+        std::memcmp(reinterpret_cast<const uint8_t*>(&state.immediates) + Word,
+                    reinterpret_cast<const uint8_t*>(&data.immediateData) + Word,
+                    sizeof(data.immediateData) - Word) == 0) {
+      pass.SetImmediates(0, &data.immediateData.vtxStart, Word);
+    } else {
+      pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
+    }
     state.immediates = data.immediateData;
     state.hasImmediates = true;
   }

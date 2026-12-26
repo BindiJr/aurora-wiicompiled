@@ -417,7 +417,7 @@ bool needs_staging_copy(const FramePacket& frame, const FrameOp& op) {
     return true;
   }
   if constexpr (UseTextureBuffer) {
-    return op.textureUploads.size() > frame.copied.textureUploadCount;
+    return op.textureUploadBase + op.textureUploads.size() > frame.copied.textureUploadCount;
   }
   return false;
 }
@@ -437,8 +437,9 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
                             res.storageBuffer, frame.storageBase);
 
   if constexpr (UseTextureBuffer) {
-    for (size_t i = frame.copied.textureUploadCount; i < op.textureUploads.size(); ++i) {
-      const auto& item = *op.textureUploads[i];
+    const size_t uploadEnd = op.textureUploadBase + op.textureUploads.size();
+    for (size_t i = std::max(frame.copied.textureUploadCount, op.textureUploadBase); i < uploadEnd; ++i) {
+      const auto& item = *op.textureUploads[i - op.textureUploadBase];
       const wgpu::TexelCopyBufferInfo buf{
           .layout =
               wgpu::TexelCopyBufferLayout{
@@ -451,7 +452,7 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
       cmd.CopyBufferToTexture(&buf, &item.tex, &item.size);
     }
     frame.copied.textureUpload = highWater.textureUpload;
-    frame.copied.textureUploadCount = op.textureUploads.size();
+    frame.copied.textureUploadCount = uploadEnd;
   }
 }
 } // namespace

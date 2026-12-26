@@ -20,6 +20,8 @@ struct TextureUpload {
   : layout(layout), tex(std::move(tex)), size(size), buffer(std::move(buffer)) {}
 };
 void queue_texture_upload(TextureUpload upload);
+// Upload staging the caller fills, rows at the 256-byte copy pitch; nullptr when it doesn't fit (or the switch is off).
+uint8_t* map_texture_upload(uint32_t bytesPerRow, uint32_t rowsPerImage, Range& range);
 void queue_texture_upload_data(const uint8_t* data, uint32_t bytesPerRow, uint32_t rowsPerImage,
                                wgpu::TexelCopyTextureInfo tex, wgpu::Extent3D size);
 

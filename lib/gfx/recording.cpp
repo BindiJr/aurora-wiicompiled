@@ -287,6 +287,15 @@ StagingHighWater current_high_water(const FramePacket& frame) noexcept {
   };
 }
 
+// AURORA_UPLOAD_DELTAS=1 (upstream ded04df): an op lists only the uploads queued since the op before it.
+bool upload_deltas() noexcept {
+  static const bool sOn = [] {
+    const char* v = std::getenv("AURORA_UPLOAD_DELTAS");
+    return v != nullptr && v[0] == '1';
+  }();
+  return sOn;
+}
+
 FrameOp capture_frame_op(FramePacket& frame, FrameOpType type, uint32_t index) {
   FrameOp op{
       .type = type,
@@ -302,8 +311,11 @@ FrameOp capture_frame_op(FramePacket& frame, FrameOpType type, uint32_t index) {
           type == FrameOpType::Readback && index < frame.readbackTasks.size() ? &frame.readbackTasks[index] : nullptr,
       .highWater = current_high_water(frame),
   };
-  op.textureUploads.reserve(op.highWater.textureUploadCount);
-  for (size_t i = 0; i < op.highWater.textureUploadCount; ++i) {
+  if (upload_deltas() && !frame.ops.empty()) {
+    op.textureUploadBase = frame.ops.back().highWater.textureUploadCount;
+  }
+  op.textureUploads.reserve(op.highWater.textureUploadCount - op.textureUploadBase);
+  for (size_t i = op.textureUploadBase; i < op.highWater.textureUploadCount; ++i) {
     op.textureUploads.push_back(&frame.textureUploads[i]);
   }
   return op;
@@ -345,6 +357,16 @@ bool uniform_no_clear() noexcept {
   return sOn;
 }
 
+// AURORA_I8_DIRECT=1 (upstream ded04df): texture rows aren't zeroed before they are written, only their padding, and
+// plain I8 textures are detiled straight into the staging buffer (map_texture_upload).
+bool texture_direct() noexcept {
+  static const bool sOn = [] {
+    const char* v = std::getenv("AURORA_I8_DIRECT");
+    return v != nullptr && v[0] == '1';
+  }();
+  return sOn;
+}
+
 Range map(ByteBuffer& target, size_t length, size_t alignment, bool clear = true) {
   if (alignment != 0) {
     const size_t begin = target.size();
@@ -362,6 +384,21 @@ Range map(ByteBuffer& target, size_t length, size_t alignment, bool clear = true
     }
   }
   return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length)};
+}
+
+// Upload staging for `rowsPerImage` rows at the 256-byte copy pitch; the caller writes every row.
+Range map_texture_rows(uint32_t bytesPerRow, uint32_t rowsPerImage) {
+  const auto copyBytesPerRow = AURORA_ALIGN(bytesPerRow, 256);
+  auto& staging = current_frame_packet().textureUpload;
+  const bool direct = texture_direct();
+  const auto range = map(staging, static_cast<size_t>(copyBytesPerRow) * rowsPerImage, 0, !direct);
+  if (direct && copyBytesPerRow > bytesPerRow) {
+    uint8_t* padding = staging.data() + range.offset + bytesPerRow;
+    for (uint32_t i = 0; i < rowsPerImage; ++i, padding += copyBytesPerRow) {
+      std::memset(padding, 0, copyBytesPerRow - bytesPerRow);
+    }
+  }
+  return range;
 }
 
 // For our public API, warn instead of fatal-ing when called outside an active recording frame.
@@ -613,8 +650,8 @@ void enqueue_op(FramePacket& frame, uint32_t opIndex) {
     rprof::Scope profile{rprof::RwEncode};
     rprof::count(rprof::EncodeItems);
     if (op->renderPass == nullptr && op->textureCopy == nullptr && op->encoderTask == nullptr &&
-        op->readbackTask == nullptr) {
-      return;
+        op->readbackTask == nullptr && (!upload_deltas() || op->textureUploads.empty())) {
+      return; // with deltas, no later op lists these uploads
     }
     encode_op(packet->encoder, *packet, *op);
   });
@@ -808,6 +845,16 @@ void queue_texture_upload(TextureUpload upload) {
                   "Attempted to append texture upload to sealed render pass {}", g_recorder.currentRenderPass);
   }
   current_frame_packet().textureUploads.emplace_back(std::move(upload));
+}
+
+uint8_t* map_texture_upload(uint32_t bytesPerRow, uint32_t rowsPerImage, Range& range) {
+  const auto copyBytesPerRow = AURORA_ALIGN(bytesPerRow, 256);
+  auto& frame = current_frame_packet();
+  if (!texture_direct() || frame.textureUpload.size() + copyBytesPerRow * rowsPerImage > TextureUploadSize) {
+    return nullptr;
+  }
+  range = map_texture_rows(bytesPerRow, rowsPerImage);
+  return frame.textureUpload.data() + range.offset;
 }
 
 void queue_texture_upload_data(const uint8_t* data, uint32_t bytesPerRow, uint32_t rowsPerImage,
@@ -1545,7 +1592,7 @@ Range push_storage(const uint8_t* data, size_t length) {
 Range push_texture_data(const uint8_t* data, u32 bytesPerRow, u32 rowsPerImage) {
   // For CopyBufferToTexture, we need an alignment of 256 per row (see Dawn kTextureBytesPerRowAlignment)
   const auto copyBytesPerRow = AURORA_ALIGN(bytesPerRow, 256);
-  const auto range = map(current_frame_packet().textureUpload, copyBytesPerRow * rowsPerImage, 0);
+  const auto range = map_texture_rows(bytesPerRow, rowsPerImage);
   u8* dst = current_frame_packet().textureUpload.data() + range.offset;
   for (u32 i = 0; i < rowsPerImage; ++i) {
     memcpy(dst, data, bytesPerRow);
