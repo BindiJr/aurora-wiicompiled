@@ -81,11 +81,11 @@ EncodeState sEncodeState;
 
 void reset_encode_state() noexcept { sEncodeState = {}; }
 
-// AURORA_SHORT_IMMEDIATES=1 (upstream ded04df): a draw that only moves its vertex range rewrites that word alone.
+// A draw that only moves its vertex range rewrites that word alone (upstream ded04df). AURORA_SHORT_IMMEDIATES=0: all.
 static bool short_immediates() noexcept {
   static const bool sOn = [] {
     const char* v = std::getenv("AURORA_SHORT_IMMEDIATES");
-    return v != nullptr && v[0] == '1';
+    return v == nullptr || v[0] != '0';
   }();
   return sOn;
 }
