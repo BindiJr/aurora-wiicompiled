@@ -5,8 +5,11 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <gtest/gtest.h>
+#include <random>
 #include <sqlite3.h>
+#include <vector>
 
 namespace aurora::webgpu {
 namespace {
@@ -60,6 +63,41 @@ protected:
     ASSERT_TRUE(stream);
   }
 
+  // one start as Dawn does it: every shader is looked up, and stored only when it isn't found
+  int Start() {
+    int misses = 0;
+    for (uint32_t i = 0; i < 200; ++i) {
+      std::vector<uint8_t> payload(3000), out(payload.size());
+      std::mt19937 random(i);
+      for (auto& byte : payload) byte = static_cast<uint8_t>(random());
+      if (load_from_cache(&i, sizeof(i), out.data(), out.size(), nullptr) == out.size()) {
+        EXPECT_EQ(out, payload);
+      } else {
+        ++misses;
+        store_to_cache(&i, sizeof(i), payload.data(), payload.size(), nullptr);
+      }
+    }
+    cache_shutdown();
+    return misses;
+  }
+
+  void Overwrite(std::uintmax_t offset, size_t size) {
+    std::fstream stream(dir / "dawn_cache.db", std::ios::in | std::ios::out | std::ios::binary);
+    stream.seekp(static_cast<std::streamoff>(offset));
+    stream << std::string(size, '!');
+    stream.close();
+    ASSERT_TRUE(stream);
+  }
+
+  // damage found at any point costs one slow start, never two
+  void ExpectOneSlowStart(const std::function<void(std::uintmax_t)>& damage) {
+    ASSERT_EQ(Start(), 200);
+    ASSERT_EQ(Start(), 0);
+    damage(std::filesystem::file_size(dir / "dawn_cache.db"));
+    EXPECT_GT(Start(), 0);
+    EXPECT_EQ(Start(), 0);
+  }
+
   void LoadWhileLocked() {
     sqlite3* writer = nullptr;
     ASSERT_EQ(sqlite3_open(file.c_str(), &writer), SQLITE_OK);
@@ -81,6 +119,29 @@ TEST_F(GpuCacheTest, RebuildsDamagedSchemaPage) {
   DamageSecondPage();
   Store();
   EXPECT_EQ(Load(), sizeof(value));
+}
+
+TEST_F(GpuCacheTest, DamagedHeaderCostsOneSlowStart) {
+  ExpectOneSlowStart([this](auto) { Overwrite(0, 100); });
+}
+
+TEST_F(GpuCacheTest, DamagedMiddleCostsOneSlowStart) {
+  ExpectOneSlowStart([this](auto size) { Overwrite(size / 2, 65536); });
+}
+
+TEST_F(GpuCacheTest, TruncatedFileCostsOneSlowStart) {
+  ExpectOneSlowStart([this](auto size) { std::filesystem::resize_file(dir / "dawn_cache.db", size / 2); });
+}
+
+TEST_F(GpuCacheTest, DamagedMiddleCostsOneSlowStartBesideAnotherInstance) {
+  sqlite3* other = nullptr;
+  ExpectOneSlowStart([&](auto size) {
+    Overwrite(size / 2, 65536);
+    ASSERT_EQ(sqlite3_open(file.c_str(), &other), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(other, "SELECT * FROM aurora_schema", nullptr, nullptr, nullptr), SQLITE_OK);
+  });
+  EXPECT_EQ(sqlite3_exec(other, "SELECT * FROM aurora_schema", nullptr, nullptr, nullptr), SQLITE_OK);
+  EXPECT_EQ(sqlite3_close(other), SQLITE_OK);
 }
 
 TEST_F(GpuCacheTest, RetriesWhenWriterReleasesLock) {

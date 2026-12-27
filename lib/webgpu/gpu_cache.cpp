@@ -30,6 +30,15 @@ static bool reset_pending;
 static bool reset_attempted;
 static std::mutex cache_mutex;
 static std::vector<XXH128_hash_t> cache_keys_used;
+
+struct CacheEntry {
+  XXH128_hash_t key;
+  std::vector<uint8_t> value;
+  sqlite3_int64 size;
+  int compressed;
+};
+// entries this run already used, carried over a reset: nothing would store them again
+static std::vector<CacheEntry> carried_entries;
 #if defined(AURORA_CACHE_USE_ZSTD)
 static std::vector<uint8_t> compress_buffer;
 #endif
@@ -185,6 +194,63 @@ static int cache_init_core() {
   return SQLITE_OK;
 }
 
+static int store_entry(const XXH128_hash_t& key, const void* value, sqlite3_uint64 valueSize, sqlite3_int64 size,
+                       int compressed) {
+  check(sqlite3_bind_blob64(store_stmt, 1, &key, sizeof(key), SQLITE_TRANSIENT));
+  check(sqlite3_bind_blob64(store_stmt, 2, value, valueSize, SQLITE_STATIC));
+  check(sqlite3_bind_int64(store_stmt, 3, size));
+  check(sqlite3_bind_int(store_stmt, 4, compressed));
+
+  const auto ret = sqlite3_step(store_stmt);
+
+  sqlite3_reset(store_stmt);
+  sqlite3_clear_bindings(store_stmt);
+  return ret;
+}
+
+// call before closing a damaged cache
+static void carry_used_entries() {
+  for (const auto& key : cache_keys_used) {
+    sqlite3_bind_blob(load_stmt, 1, &key, sizeof(key), SQLITE_TRANSIENT);
+    if (sqlite3_step(load_stmt) == SQLITE_ROW) {
+      const auto* data = static_cast<const uint8_t*>(sqlite3_column_blob(load_stmt, 0));
+      const auto dataSize = sqlite3_column_bytes(load_stmt, 0);
+      if (data != nullptr) {
+        carried_entries.push_back({key,
+                                   {data, data + dataSize},
+                                   sqlite3_column_int64(load_stmt, 1),
+                                   sqlite3_column_int(load_stmt, 2)});
+      }
+    }
+    sqlite3_reset(load_stmt);
+  }
+}
+
+static void store_carried_entries() {
+  if (carried_entries.empty()) {
+    return;
+  }
+
+  sqlite::Transaction tx(db, Log, true);
+  if (!tx) {
+    return;
+  }
+
+  size_t kept = 0;
+  for (const auto& entry : carried_entries) {
+    if (store_entry(entry.key, entry.value.data(), entry.value.size(), entry.size, entry.compressed) != SQLITE_DONE) {
+      Log.error("Failed to keep a shader cache entry: {}", sqlite3_errmsg(db));
+      break;
+    }
+    cache_keys_used.push_back(entry.key);
+    ++kept;
+  }
+
+  tx.commit();
+  Log.info("Kept {} shader cache entries used before the rebuild", kept);
+  carried_entries = {};
+}
+
 static std::optional<uint64_t> select_uint64(const char* sql) {
   sqlite3_stmt* stmt = nullptr;
   auto ret = sqlite3_prepare_v3(db, sql, -1, 0, &stmt, nullptr);
@@ -257,10 +323,12 @@ static bool cache_init() {
     return false;
   }
 
-  if (reset_pending) {
+  if (reset_pending && db) {
+    carry_used_entries();
     close_cache();
   }
   if (db) {
+    store_carried_entries();
     return true;
   }
 
@@ -273,10 +341,14 @@ static bool cache_init() {
   if (result != SQLITE_OK) {
     close_cache();
     cache_broken = !locked(result);
+    if (cache_broken) {
+      carried_entries = {};
+    }
     return false;
   }
 
   Log.debug("SQLite cache init succeeded");
+  store_carried_entries();
 
   return true;
 }
@@ -425,19 +497,15 @@ void store_to_cache(void const* key, size_t keySize, void const* value, size_t v
 #endif
 
   const auto keyHash = XXH128(key, keySize, 0);
-  check(sqlite3_bind_blob64(store_stmt, 1, &keyHash, sizeof(keyHash), SQLITE_TRANSIENT));
-  check(
-      sqlite3_bind_blob64(store_stmt, 2, storedValue, storedValueSize, compressed ? SQLITE_STATIC : SQLITE_TRANSIENT));
-  check(sqlite3_bind_int64(store_stmt, 3, static_cast<sqlite3_int64>(valueSize)));
-  check(sqlite3_bind_int(store_stmt, 4, compressed));
-
-  const auto ret = sqlite3_step(store_stmt);
-
-  sqlite3_reset(store_stmt);
-  sqlite3_clear_bindings(store_stmt);
+  const auto size = static_cast<sqlite3_int64>(valueSize);
+  const auto ret = store_entry(keyHash, storedValue, storedValueSize, size, compressed);
   if (ret != SQLITE_DONE) {
     Log.error("Failed to insert row: {}", sqlite3_errmsg(db));
     reset_pending = damaged(ret);
+    if (reset_pending) {
+      const auto* data = static_cast<const uint8_t*>(storedValue);
+      carried_entries.push_back({keyHash, {data, data + storedValueSize}, size, compressed});
+    }
     return;
   }
 
@@ -515,6 +583,7 @@ void cache_shutdown() {
   compress_buffer.clear();
 #endif
   close_cache();
+  carried_entries = {};
   cache_broken = false;
   reset_pending = false;
   reset_attempted = false;
