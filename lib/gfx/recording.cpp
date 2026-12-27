@@ -287,11 +287,11 @@ StagingHighWater current_high_water(const FramePacket& frame) noexcept {
   };
 }
 
-// AURORA_UPLOAD_DELTAS=1 (upstream ded04df): an op lists only the uploads queued since the op before it.
+// An op lists only the uploads queued since the op before it (upstream ded04df). AURORA_UPLOAD_DELTAS=0: all of the frame's.
 bool upload_deltas() noexcept {
   static const bool sOn = [] {
     const char* v = std::getenv("AURORA_UPLOAD_DELTAS");
-    return v != nullptr && v[0] == '1';
+    return v == nullptr || v[0] != '0';
   }();
   return sOn;
 }
