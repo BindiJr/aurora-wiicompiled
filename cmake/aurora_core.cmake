@@ -93,6 +93,7 @@ if (AURORA_ENABLE_GX)
             lib/webgpu/gpu_cache.cpp
             lib/webgpu/gpu_prof.cpp
             lib/gfx/presentation.cpp
+            lib/gfx/window_probe.cpp
             lib/mirror.cpp
             lib/dawn/BackendBinding.cpp
             lib/dawn/TracyPlatform.cpp

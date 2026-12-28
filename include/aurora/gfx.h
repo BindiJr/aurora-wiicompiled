@@ -96,6 +96,25 @@ float aurora_get_fps();
 void aurora_get_present_timing(AuroraPresentTiming* timing);
 // Copies up to `capacity` of the most recent presents, oldest first; returns how many were copied.
 uint32_t aurora_get_present_history(AuroraPresentSample* samples, uint32_t capacity);
+
+// The final picture of each window, small (glitch recorder, B36): after scaling, menus and overlay. Display 0 is the
+// player window, 1 the mirror / second display window. AURORA_WINDOW_PROBE=0: none.
+#define AURORA_WINDOW_PICTURE_WIDTH 256
+#define AURORA_WINDOW_PICTURE_HEIGHT 144
+#define AURORA_WINDOW_CELLS 12
+typedef struct {
+  uint64_t atNanos;  // steady clock: when its GPU work was submitted, just before the Present call
+  uint64_t serial;   // 1, 2, ... per window; names its picture
+  float brightness;  // mean, 0-255; -1 while not known yet
+  uint8_t generated; // an interpolated frame
+  uint8_t half;      // the window shows its half of a two-display race
+  uint8_t pad[2];
+  uint8_t cells[AURORA_WINDOW_CELLS * AURORA_WINDOW_CELLS]; // brightness in 12 rows of 12 patches of the game's picture
+} AuroraWindowSample;
+// Copies up to `capacity` of a window's most recent samples (1024 kept), oldest first; returns how many.
+uint32_t aurora_get_window_history(uint32_t display, AuroraWindowSample* samples, uint32_t capacity);
+// A sample's picture, 256x144 RGB (3 bytes a pixel, top row first); false once it has left memory (96 kept).
+bool aurora_get_window_picture(uint32_t display, uint64_t serial, uint8_t* rgb);
 // Interpolated slots dropped (late or refused by the display pacer) since startup.
 uint64_t aurora_get_skipped_interpolation_slots();
 // Of those, the slots dropped as surplus to the display rate, and those dropped as too late.

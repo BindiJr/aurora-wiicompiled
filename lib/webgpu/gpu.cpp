@@ -24,6 +24,7 @@
 #include "../gx/gx.hpp"
 #include "../gfx/frame.hpp"
 #include "../gfx/presentation.hpp"
+#include "../gfx/window_probe.hpp"
 #include "../gfx/recording.hpp"
 #include "../gfx/readback/gpu.hpp"
 #include "../gfx/render_worker.hpp"
@@ -1368,7 +1369,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
       .surfaceConfiguration =
           wgpu::SurfaceConfiguration{
               .format = surfaceFormat,
-              .usage = wgpu::TextureUsage::RenderAttachment,
+              .usage = gfx::window_probe::surface_usage(wgpu::TextureUsage::RenderAttachment, g_surfaceCapabilities),
               .width = size.native_fb_width,
               .height = size.native_fb_height,
               .presentMode = presentMode,

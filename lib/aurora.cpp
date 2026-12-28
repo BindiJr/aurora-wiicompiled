@@ -8,6 +8,7 @@
 #ifdef AURORA_ENABLE_GX
 #include "gfx/resources.hpp"
 #include "gfx/presentation.hpp"
+#include "gfx/window_probe.hpp"
 #include "gfx/pipeline_cache.hpp"
 #include <dolphin/gx.h>
 #include <aurora/texture.hpp>
@@ -482,6 +483,7 @@ void shutdown() noexcept {
     g_metalfxStatus.store(AURORA_METALFX_DISABLED);
     imgui::shutdown();
     gfx::shutdown();
+    gfx::window_probe::shutdown();
     webgpu::shutdown();
   }
 #endif
@@ -1003,6 +1005,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       }
 
       brightness_probe::test_black(encoder, presentSource);
+      gfx::window_probe::test_black_picture(encoder, presentSource);
       wgpu::Texture currentTexture;
       wgpu::TextureView currentView;
       auto surfaceStatus = wgpu::SurfaceGetCurrentTextureStatus::Error;
@@ -1124,6 +1127,20 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       } else if (show) {
         Log.info("Skipping present; window not presentable");
       }
+      // The window's final picture, small, for the glitch recorder.
+      int windowProbe = -1;
+      if (canPresent) {
+        gfx::window_probe::test_black_window(encoder, 0, currentView);
+        const auto w = static_cast<float>(webgpu::g_graphicsConfig.surfaceConfiguration.width);
+        const auto h = static_cast<float>(webgpu::g_graphicsConfig.surfaceConfiguration.height);
+        windowProbe = gfx::window_probe::record(encoder, 0, currentTexture, currentView,
+                                                {.left = viewport.left / w,
+                                                 .top = viewport.top / h,
+                                                 .right = (viewport.left + viewport.width) / w,
+                                                 .bottom = (viewport.top + viewport.height) / h,
+                                                 .half = splitSource,
+                                                 .generated = !finalPresent});
+      }
 
       if (finalPresent) {
         webgpu::gpu_prof::frame_end(encoder);
@@ -1173,6 +1190,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       }
 #endif
       brightness_probe::after_submit(probe);
+      gfx::window_probe::after_submit(windowProbe);
 
       if (g_metalfxPendingOutput) {
         if (!g_metalfxPendingOutput->end_output()) metalfx_failed(g_metalfxPendingOutput->error());

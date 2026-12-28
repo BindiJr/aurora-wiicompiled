@@ -1,6 +1,7 @@
 #include "mirror.hpp"
 
 #include "internal.hpp"
+#include "gfx/window_probe.hpp"
 #include "window.hpp"
 
 #include <aurora/webgpu.hpp>
@@ -359,7 +360,7 @@ void initialize(bool startHidden) noexcept {
       sConfig = wgpu::SurfaceConfiguration{
           .device = g_device,
           .format = format,
-          .usage = wgpu::TextureUsage::RenderAttachment,
+          .usage = gfx::window_probe::surface_usage(wgpu::TextureUsage::RenderAttachment, caps),
           .presentMode = presentMode,
       };
       if (sPipelines.opaque && sPipelines.dimmed && configure(static_cast<uint32_t>(width), static_cast<uint32_t>(height))) {
@@ -515,7 +516,21 @@ void present(const Frame& frame,
   const auto encoder = g_device.CreateCommandEncoder(&encoderDescriptor);
   const auto bindGroup =
       webgpu::create_copy_bind_group(frame.rightHalf ? half_of(encoder, frame.source, 1) : frame.source);
-  encode_pass(encoder, surfaceTexture.texture.CreateView(), width, height, frame, bindGroup);
+  const auto surfaceView = surfaceTexture.texture.CreateView();
+  encode_pass(encoder, surfaceView, width, height, frame, bindGroup);
+  gfx::window_probe::test_black_window(encoder, 1, surfaceView);
+  const auto shown = frame.aspect > 0.f
+                         ? webgpu::calculate_present_viewport_for_aspect(width, height, frame.aspect)
+                         : webgpu::calculate_present_viewport(
+                               width, height, frame.source.size.width / (frame.rightHalf ? 2u : 1u),
+                               frame.source.size.height);
+  const auto w = static_cast<float>(width), h = static_cast<float>(height);
+  const int probe = gfx::window_probe::record(encoder, 1, surfaceTexture.texture, surfaceView,
+                                              {.left = shown.left / w,
+                                               .top = shown.top / h,
+                                               .right = (shown.left + shown.width) / w,
+                                               .bottom = (shown.top + shown.height) / h,
+                                               .half = frame.rightHalf});
   if (capture) {
     const auto& target = capture_target(width, height);
     encode_pass(encoder, target.view, width, height, frame, bindGroup);
@@ -524,6 +539,7 @@ void present(const Frame& frame,
   const wgpu::CommandBufferDescriptor bufferDescriptor{.label = "Mirror command buffer"};
   const auto buffer = encoder.Finish(&bufferDescriptor);
   g_queue.Submit(1, &buffer);
+  gfx::window_probe::after_submit(probe);
   const uint64_t submitted = SDL_GetTicksNS();
   const wgpu::ConvertibleStatus status = sSurface.Present();
   const uint64_t presented = SDL_GetTicksNS();
