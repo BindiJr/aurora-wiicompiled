@@ -1,6 +1,7 @@
 #include "window_probe.hpp"
 
 #include "../logging.hpp"
+#include "../webgpu/gpu_prof.hpp"
 #include "presentation.hpp"
 
 #include <aurora/gfx.h>
@@ -30,23 +31,23 @@ constexpr uint32_t PictureBytes = RowBytes * Height;
 constexpr uint32_t Cells = AURORA_WINDOW_CELLS;
 constexpr uint32_t Displays = 2;
 constexpr uint32_t History = 1024;
-constexpr uint32_t Pictures = 96; // a second and a half at 60 presents a second (14 MB a display, made on first use)
+// A second and a half at 60 presents a second. Each picture stays in its own readback buffer, left mapped until the
+// buffer's next turn, so nothing is copied unless the recorder saves (14 MB a display, made as they are first used).
+constexpr uint32_t Pictures = 96;
 
 struct Slot {
   wgpu::Buffer buffer;
-  uint32_t display = 0;
   uint64_t serial = 0;
   Shown shown;
   bool bgra = true;
-  std::atomic_bool busy{false};
+  std::atomic_bool busy{false};     // on its way from the GPU
+  const uint8_t* mapped = nullptr;  // under the display's mutex
 };
-std::array<Slot, 12> g_slots;
 
 struct Display {
   std::mutex mutex;
   std::vector<AuroraWindowSample> samples; // History
-  std::vector<uint8_t> pictures;           // Pictures x PictureBytes, by serial
-  std::array<uint64_t, Pictures> pictureSerial{};
+  std::array<Slot, Pictures> slots;        // by serial
   uint64_t next = 1; // serials start at 1
   // Render worker only:
   wgpu::Texture target;
@@ -80,7 +81,7 @@ const wgpu::Sampler& sampler() {
   return g_sampler;
 }
 
-// Brightness of 12 x 12 patches of the game's picture in the window: every 4th pixel of every 2nd row.
+// Brightness of 12 x 12 patches of the game's picture in the window: every 8th pixel of every 2nd row.
 void measure(const uint8_t* data, const Slot& slot, AuroraWindowSample& out) {
   const auto edge = [](float a, uint32_t size) {
     return static_cast<uint32_t>(std::clamp(a, 0.f, 1.f) * static_cast<float>(size) + 0.5f);
@@ -95,7 +96,7 @@ void measure(const uint8_t* data, const Slot& slot, AuroraWindowSample& out) {
   for (uint32_t y = y0; y < y1; y += 2) {
     const uint32_t row = (y - y0) * Cells / (y1 - y0);
     const uint8_t* line = data + static_cast<size_t>(y) * RowBytes;
-    for (uint32_t x = x0; x < x1; x += 4) {
+    for (uint32_t x = x0; x < x1; x += 8) {
       const uint8_t* px = line + static_cast<size_t>(x) * 4;
       const uint32_t luma = (px[redAt] * 54u + px[1] * 183u + px[blueAt] * 19u) >> 8;
       const uint32_t cell = row * Cells + (x - x0) * Cells / (x1 - x0);
@@ -293,19 +294,20 @@ int record(const wgpu::CommandEncoder& encoder, uint32_t display, const wgpu::Te
     Log.warn("Window probe: could not be set up for window {}", display + 1);
     return -1;
   }
-  int index = -1;
-  for (size_t i = 0; i < g_slots.size(); ++i) {
-    bool expected = false;
-    if (g_slots[i].busy.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-      index = static_cast<int>(i);
-      break;
-    }
-  }
-  if (index < 0) {
+  const auto index = static_cast<uint32_t>(d.next % Pictures); // (only this thread moves `next`)
+  Slot& slot = d.slots[index];
+  if (slot.busy.load(std::memory_order_acquire)) {
     g_noSlot.fetch_add(1, std::memory_order_relaxed);
     return -1;
   }
-  Slot& slot = g_slots[index];
+  {
+    std::lock_guard lock{d.mutex};
+    if (slot.mapped != nullptr) {
+      slot.mapped = nullptr;
+      slot.buffer.Unmap();
+    }
+  }
+  slot.busy.store(true, std::memory_order_release);
   if (!slot.buffer) {
     const wgpu::BufferDescriptor descriptor{
         .label = "Window probe readback",
@@ -314,7 +316,6 @@ int record(const wgpu::CommandEncoder& encoder, uint32_t display, const wgpu::Te
     };
     slot.buffer = g_device.CreateBuffer(&descriptor);
   }
-  slot.display = display;
   slot.shown = shown;
   slot.bgra = d.targetFormat == wgpu::TextureFormat::BGRA8Unorm || d.targetFormat == wgpu::TextureFormat::BGRA8UnormSrgb;
 
@@ -332,6 +333,7 @@ int record(const wgpu::CommandEncoder& encoder, uint32_t display, const wgpu::Te
       .label = "Window probe",
       .colorAttachmentCount = attachments.size(),
       .colorAttachments = attachments.data(),
+      .timestampWrites = display == 0 ? webgpu::gpu_prof::pass_writes("Window probe") : nullptr,
   };
   const auto pass = encoder.BeginRenderPass(&passDescriptor);
   pass.SetPipeline(pipeline);
@@ -346,21 +348,20 @@ int record(const wgpu::CommandEncoder& encoder, uint32_t display, const wgpu::Te
   const wgpu::Extent3D extent{Width, Height, 1};
   encoder.CopyTextureToBuffer(&src, &dst, &extent);
   g_recordNanos.fetch_add(presentation::now_nanos() - start, std::memory_order_relaxed);
-  return index;
+  return static_cast<int>(display * Pictures + index);
 }
 
 void after_submit(int index) noexcept {
   if (index < 0) {
     return;
   }
-  Slot& slot = g_slots[index];
-  Display& d = g_displays[slot.display];
+  Display& d = g_displays[static_cast<uint32_t>(index) / Pictures];
+  Slot& slot = d.slots[static_cast<uint32_t>(index) % Pictures];
   const uint64_t start = presentation::now_nanos();
   {
     std::lock_guard lock{d.mutex};
     if (d.samples.empty()) {
       d.samples.resize(History);
-      d.pictures.resize(static_cast<size_t>(Pictures) * PictureBytes);
     }
     slot.serial = d.next++;
     AuroraWindowSample& sample = d.samples[slot.serial % History];
@@ -385,12 +386,8 @@ void after_submit(int index) noexcept {
               sample.brightness = measured.brightness;
               std::memcpy(sample.cells, measured.cells, sizeof(sample.cells));
             }
-            const size_t at = slot.serial % Pictures;
-            uint8_t* out = d.pictures.data() + at * PictureBytes;
-            std::memcpy(out, data, PictureBytes);
-            d.pictureSerial[at] = slot.serial;
+            slot.mapped = data;
           }
-          slot.buffer.Unmap();
           g_readNanos.fetch_add(presentation::now_nanos() - readStart, std::memory_order_relaxed);
         }
         slot.busy.store(false, std::memory_order_release);
@@ -405,10 +402,14 @@ void after_submit(int index) noexcept {
 }
 
 void shutdown() noexcept {
-  for (auto& slot : g_slots) {
-    slot.buffer = {};
-  }
   for (auto& d : g_displays) {
+    for (auto& slot : d.slots) {
+      {
+        std::lock_guard lock{d.mutex};
+        slot.mapped = nullptr;
+      }
+      slot.buffer = {}; // (not under the lock: a read still on its way is called back here)
+    }
     d.target = {};
     d.targetView = {};
   }
@@ -437,12 +438,12 @@ bool copy_picture(uint32_t display, uint64_t serial, uint8_t* rgb) {
   }
   Display& d = g_displays[display];
   std::lock_guard lock{d.mutex};
-  const size_t at = serial % Pictures;
-  if (d.pictures.empty() || d.pictureSerial[at] != serial) {
+  const Slot& slot = d.slots[serial % Pictures];
+  if (slot.mapped == nullptr || slot.serial != serial) {
     return false;
   }
-  const bool bgra = d.targetFormat == wgpu::TextureFormat::BGRA8Unorm || d.targetFormat == wgpu::TextureFormat::BGRA8UnormSrgb;
-  const uint8_t* in = d.pictures.data() + at * PictureBytes;
+  const bool bgra = slot.bgra;
+  const uint8_t* in = slot.mapped;
   for (uint32_t i = 0; i < Width * Height; ++i, in += 4, rgb += 3) {
     rgb[0] = in[bgra ? 2 : 0];
     rgb[1] = in[1];
