@@ -3,8 +3,10 @@
 #include "gx_fmt.hpp"
 #include "texture.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
+#include <span>
 
 namespace aurora::gx::fifo {
 namespace {
@@ -1066,45 +1068,57 @@ void handle_cp(u8 addr, u32 value) noexcept {
   } while (0)
 
 // XF memory is linear: a load may start anywhere inside a matrix and run across matrices.
-static bool store_xf_matrix_word(u32 addr, u32 bits, bool& changed) noexcept {
+// returns the words from `addr` to the end of its matrix (or normal matrix row), empty outside matrix memory.
+static std::span<f32> xf_matrix_words(u32 addr) noexcept {
+  const auto rest = [](auto& matrix, u32 word) {
+    return std::span<f32>{reinterpret_cast<f32*>(&matrix) + word, 12 - word};
+  };
   if (addr < 0x078) {
-    f32* flat = reinterpret_cast<f32*>(&g_gxState.pnMtx[addr / 12].pos);
-    changed |= store_xf_f32(flat[addr % 12], bits);
-    return true;
+    return rest(g_gxState.pnMtx[addr / 12].pos, addr % 12);
   }
   if (addr < 0x0F0) {
     const u32 offs = addr - 0x078;
-    f32* flat = reinterpret_cast<f32*>(&g_gxState.texMtxs[offs / 12]);
-    changed |= store_xf_f32(flat[offs % 12], bits);
-    return true;
+    return rest(g_gxState.texMtxs[offs / 12], offs % 12);
   }
   if (addr >= 0x400 && addr < 0x45A) {
     // 3x3 source packed into 3x4 storage
     const u32 offs = addr - 0x400;
     const u32 elem = offs % 9;
-    f32* flat = reinterpret_cast<f32*>(&g_gxState.pnMtx[offs / 9].nrm);
-    changed |= store_xf_f32(flat[(elem / 3) * 4 + elem % 3], bits);
-    return true;
+    return rest(g_gxState.pnMtx[offs / 9].nrm, (elem / 3) * 4 + elem % 3).first(3 - elem % 3);
   }
   if (addr >= 0x500 && addr < 0x5F0) {
     const u32 offs = addr - 0x500;
-    f32* flat = reinterpret_cast<f32*>(&g_gxState.ptTexMtxs[offs / 12]);
-    changed |= store_xf_f32(flat[offs % 12], bits);
-    return true;
+    return rest(g_gxState.ptTexMtxs[offs / 12], offs % 12);
   }
-  return false;
+  return {};
 }
 
-static bool is_xf_matrix_addr(u32 addr) noexcept {
-  return addr < 0x0F0 || (addr >= 0x400 && addr < 0x45A) || (addr >= 0x500 && addr < 0x5F0);
+// like store_xf_f32 for a run of words, without a branch per word.
+static bool store_xf_words(std::span<f32> dst, const u8* data, std::endian e) noexcept {
+  u32 diff = 0;
+  for (f32& word : dst) {
+    const u32 bits = read_bits<u32>(data, e);
+    diff |= std::bit_cast<u32>(word) ^ bits;
+    word = std::bit_cast<f32>(bits);
+    data += sizeof(u32);
+  }
+  return diff != 0;
 }
 
 bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
-  if (is_xf_matrix_addr(addr)) {
+  if (!xf_matrix_words(addr).empty()) {
     bool changed = false;
     bool stored = true;
-    for (u32 i = 0; i < len; i++) {
-      stored &= store_xf_matrix_word(addr + i, read_bits<u32>(data + i * 4, e), changed);
+    for (u32 i = 0; i < len;) {
+      auto words = xf_matrix_words(addr + i);
+      if (words.empty()) {
+        stored = false;
+        ++i;
+        continue;
+      }
+      words = words.first(std::min<size_t>(words.size(), len - i));
+      changed |= store_xf_words(words, data + i * 4, e);
+      i += static_cast<u32>(words.size());
     }
     if (changed) {
       g_gxState.dirty |= DirtyUniform;

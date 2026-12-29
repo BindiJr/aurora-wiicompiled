@@ -2449,6 +2449,74 @@ TEST_F(GXFifoTest, LoadPTIdentity_RejectsCustomMatrixAndWrongLength) {
   EXPECT_FALSE(aurora::gx::fifo::copy_xf_data(0x5F4, bytes.data() + 5, 8, std::endian::big));
 }
 
+// where XF keeps a matrix word, or null outside matrix memory.
+static f32* xf_matrix_word(u32 addr) {
+  auto& state = g_gxState;
+  const auto word = [](auto& matrix, u32 row, u32 column) { return reinterpret_cast<f32*>(&matrix) + row * 4 + column; };
+  if (addr < 0x078) {
+    return word(state.pnMtx[addr / 12].pos, addr % 12 / 4, addr % 4);
+  }
+  if (addr < 0x0F0) {
+    return word(state.texMtxs[addr / 12 - 10], addr % 12 / 4, addr % 4);
+  }
+  if (addr >= 0x400 && addr < 0x45A) {
+    const u32 offs = addr - 0x400;
+    return word(state.pnMtx[offs / 9].nrm, offs % 9 / 3, offs % 3);
+  }
+  if (addr >= 0x500 && addr < 0x5F0) {
+    const u32 offs = addr - 0x500;
+    return word(state.ptTexMtxs[offs / 12], offs % 12 / 4, offs % 4);
+  }
+  return nullptr;
+}
+
+TEST_F(GXFifoTest, XfMatrixLoadsStartAndEndAnywhere) {
+  struct Load {
+    u32 addr, words;
+  };
+  // the last ones run out of matrix memory, one of them into the next matrices
+  for (const auto [addr, words] : {Load{0x000, 12}, Load{0x005, 31}, Load{0x070, 32}, Load{0x0EF, 1}, Load{0x400, 9},
+                                   Load{0x401, 20}, Load{0x44F, 11}, Load{0x507, 33}, Load{0x5EC, 4}, Load{0x0E8, 20},
+                                   Load{0x458, 3}, Load{0x0EA, 0x400}}) {
+    for (const auto endian : {std::endian::big, std::endian::little}) {
+      SCOPED_TRACE(testing::Message() << std::hex << addr << " + " << words << (endian == std::endian::big));
+      reset_gx_state();
+      std::vector<u8> data(words * sizeof(u32));
+      bool inside = true;
+      for (u32 i = 0; i < words; ++i) {
+        const u32 value = 0x3F010200u + i;
+        const u32 bits = read_bits<u32>(&value, endian);
+        std::memcpy(data.data() + i * sizeof(u32), &bits, sizeof(bits));
+        inside &= xf_matrix_word(addr + i) != nullptr;
+      }
+      EXPECT_EQ(aurora::gx::fifo::copy_xf_data(addr, data.data(), words, endian), inside);
+      for (u32 i = 0; i < 0x600; ++i) {
+        if (const f32* word = xf_matrix_word(i)) {
+          const u32 expected = i >= addr && i < addr + words ? 0x3F010200u + (i - addr) : 0u;
+          ASSERT_EQ(std::bit_cast<u32>(*word), expected) << std::hex << i;
+        }
+      }
+    }
+  }
+}
+
+TEST_F(GXFifoTest, XfMatrixLoadsOnlyDirtyTheUniformsWhenABitChanges) {
+  auto& dirty = g_gxState.dirty;
+  for (const u32 addr : {0x00Cu, 0x078u, 0x409u, 0x50Cu}) {
+    for (u32 changed = 0; changed < 9; ++changed) {
+      std::array<u8, 9 * sizeof(u32)> data{};
+      aurora::gx::fifo::copy_xf_data(addr, data.data(), 9, std::endian::big);
+      dirty = 0;
+      aurora::gx::fifo::copy_xf_data(addr, data.data(), 9, std::endian::big);
+      EXPECT_EQ(dirty, 0u);
+      // 0 and -0 compare equal as floats
+      data[changed * sizeof(u32)] = 0x80;
+      aurora::gx::fifo::copy_xf_data(addr, data.data(), 9, std::endian::big);
+      EXPECT_EQ(dirty, aurora::gx::DirtyUniform);
+    }
+  }
+}
+
 TEST_F(GXFifoTest, LoadNrmMtxIndx3x3_RoundTripWithFullIndexAndFollowingCommand) {
   std::array<std::array<f32, 9>, 257> matrices{};
   matrices[0x100] = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f};
