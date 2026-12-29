@@ -23,6 +23,7 @@
 #include <Windows.h>
 #elif defined(__APPLE__)
 #include <pthread.h>
+#include <pthread/qos.h>
 #endif
 
 namespace aurora::thread {
@@ -289,7 +290,16 @@ void set_current(const Options& options) noexcept {
 #endif
   }
 
-  SDL_SetCurrentThreadPriority(to_sdl_priority(options.priority));
+#if defined(__APPLE__)
+  // The game thread, render worker and FIFO processor: macOS picks fast or slow cores by this class. SDL's call sets
+  // a plain scheduler priority instead, which takes a thread out of the classes for good.
+  if (options.priority != Priority::Low) {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+  } else
+#endif
+  {
+    SDL_SetCurrentThreadPriority(to_sdl_priority(options.priority));
+  }
   if (options.affinity == Affinity::SharedCache) {
     pin_shared_cache();
   }

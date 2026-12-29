@@ -843,6 +843,15 @@ void aurora_pad_cache_start(void) {
   if (env != nullptr && std::strcmp(env, "0") == 0) {
     return;
   }
+#if defined(__APPLE__)
+  // Off on a Mac unless AURORA_INPUT_THREAD=1. SDL's IOKit driver hangs its plug and unplug notices on the run loop
+  // of the thread that started SDL (SDL_iokitjoystick.c, CreateHIDManager), so updating from another thread would
+  // miss every pad that driver has when it comes or goes. SDL_PumpEvents updates the pads on that thread instead, as
+  // upstream does, and every aurora_* call here asks SDL itself.
+  if (env == nullptr || env[0] == '\0') {
+    return;
+  }
+#endif
   // From here SDL_PumpEvents leaves controllers alone; this thread updates them.
   SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");
   for (size_t i = 0; i < std::size(kUnusedEventTypes); ++i) {
