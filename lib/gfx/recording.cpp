@@ -16,6 +16,7 @@
 #include "tex_palette_conv.hpp"
 #include "texture.hpp"
 #include "../gx/fifo.hpp"
+#include "../gx/frame_interpolation.hpp"
 #include "../gx/gx.hpp"
 #include "../gx/pipeline.hpp"
 #ifdef AURORA_ENABLE_RMLUI
@@ -276,28 +277,8 @@ FramePacket& current_frame_packet() { return g_recorder.frame(); }
 
 RenderPassList& current_render_passes() { return g_recorder.passes(); }
 
-StagingHighWater current_high_water(const FramePacket& frame) noexcept {
-  return {
-      .verts = static_cast<uint32_t>(frame.verts.size()),
-      .uniforms = static_cast<uint32_t>(frame.uniforms.size()),
-      .indices = static_cast<uint32_t>(frame.indices.size()),
-      .storage = static_cast<uint32_t>(frame.storage.size()),
-      .textureUpload = static_cast<uint32_t>(frame.textureUpload.size()),
-      .textureUploadCount = frame.textureUploads.size(),
-  };
-}
-
-// An op lists only the uploads queued since the op before it (upstream ded04df). AURORA_UPLOAD_DELTAS=0: all of the frame's.
-bool upload_deltas() noexcept {
-  static const bool sOn = [] {
-    const char* v = std::getenv("AURORA_UPLOAD_DELTAS");
-    return v == nullptr || v[0] != '0';
-  }();
-  return sOn;
-}
-
 FrameOp capture_frame_op(FramePacket& frame, FrameOpType type, uint32_t index) {
-  FrameOp op{
+  return {
       .type = type,
       .index = index,
       .renderPass =
@@ -309,16 +290,9 @@ FrameOp capture_frame_op(FramePacket& frame, FrameOpType type, uint32_t index) {
           type == FrameOpType::EncoderTask && index < frame.encoderTasks.size() ? &frame.encoderTasks[index] : nullptr,
       .readbackTask =
           type == FrameOpType::Readback && index < frame.readbackTasks.size() ? &frame.readbackTasks[index] : nullptr,
-      .highWater = current_high_water(frame),
+      // Ops encode in order, so each copies just the uploads queued since the previous one.
+      .textureUploads = std::exchange(frame.textureUploads, {}),
   };
-  if (upload_deltas() && !frame.ops.empty()) {
-    op.textureUploadBase = frame.ops.back().highWater.textureUploadCount;
-  }
-  op.textureUploads.reserve(op.highWater.textureUploadCount - op.textureUploadBase);
-  for (size_t i = op.textureUploadBase; i < op.highWater.textureUploadCount; ++i) {
-    op.textureUploads.push_back(&frame.textureUploads[i]);
-  }
-  return op;
 }
 
 void seal_pass(FramePacket& frame, uint32_t passIndex) {
@@ -332,73 +306,50 @@ void seal_pass(FramePacket& frame, uint32_t passIndex) {
   pass.sealed = true;
 }
 
-Range push(ByteBuffer& target, const uint8_t* data, size_t length, size_t alignment) {
-  if (alignment != 0) {
-    const size_t begin = target.size();
-    const size_t alignedBegin = AURORA_ALIGN(begin, alignment);
-    if (alignedBegin > begin) {
-      target.append_zeroes(alignedBegin - begin);
-    }
+const StagingBuffer& add_staging_buffer(std::vector<StagingBuffer>& buffers, size_t size) {
+  const auto& staging = buffers.emplace_back(acquire_staging_buffer(size));
+  AURORA_ASSERT(staging.data != nullptr, "Failed to map {} bytes of staging", size);
+  return staging;
+}
+
+// Mapped memory behind logical offset `at`, good up to the end of its chunk.
+uint8_t* region_data(StagingRegion& region, size_t at) {
+  const size_t index = at / StagingChunkSize;
+  if (index == region.chunks.size()) {
+    add_staging_buffer(region.chunks, StagingChunkSize);
   }
-  const auto begin = target.size();
-  if (length > 0) {
-    target.append(data, length);
+  return region.chunks[index].data + at % StagingChunkSize;
+}
+
+Range push(StagingRegion& region, const uint8_t* data, size_t length, size_t alignment) {
+  const size_t begin = alignment != 0 ? AURORA_ALIGN(region.size, alignment) : region.size;
+  const size_t end = begin + length;
+  AURORA_ASSERT(end <= region.capacity, "Staging region overflow: {} of {} bytes", end, region.capacity);
+  for (size_t at = begin; at < end;) {
+    const size_t bytes = std::min(end - at, StagingChunkSize - at % StagingChunkSize);
+    std::memcpy(region_data(region, at), data, bytes);
+    data += bytes;
+    at += bytes;
   }
+  region.size = end;
   return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length)};
 }
 
-// Uniform blocks are not zeroed before the caller, which writes all of them (upstream ded04df; build_uniform clears
-// what fill_uniform leaves). AURORA_UNIFORM_NOCLEAR=0 zeroes them as before.
-bool uniform_no_clear() noexcept {
-  static const bool sOn = [] {
-    const char* v = std::getenv("AURORA_UNIFORM_NOCLEAR");
-    return v == nullptr || v[0] != '0';
-  }();
-  return sOn;
+// Where `length` contiguous mapped bytes begin: at the next chunk when they would straddle the edge of this one.
+size_t contiguous_begin(const StagingRegion& region, size_t length, size_t alignment) noexcept {
+  const size_t begin = AURORA_ALIGN(region.size, alignment);
+  return begin % StagingChunkSize + length <= StagingChunkSize ? begin : AURORA_ALIGN(begin, StagingChunkSize);
 }
 
-// AURORA_I8_DIRECT=1 (upstream ded04df): texture rows aren't zeroed before they are written, only their padding, and
-// plain I8 textures are detiled straight into the staging buffer (map_texture_upload).
-bool texture_direct() noexcept {
-  static const bool sOn = [] {
-    const char* v = std::getenv("AURORA_I8_DIRECT");
-    return v != nullptr && v[0] == '1';
-  }();
-  return sOn;
-}
-
-Range map(ByteBuffer& target, size_t length, size_t alignment, bool clear = true) {
-  if (alignment != 0) {
-    const size_t begin = target.size();
-    const size_t alignedBegin = AURORA_ALIGN(begin, alignment);
-    if (alignedBegin > begin) {
-      target.append_zeroes(alignedBegin - begin);
-    }
-  }
-  auto begin = target.size();
-  if (length > 0) {
-    if (clear) {
-      target.append_zeroes(length);
-    } else {
-      target.append_uninitialized(length);
-    }
-  }
-  return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length)};
-}
-
-// Upload staging for `rowsPerImage` rows at the 256-byte copy pitch; the caller writes every row.
-Range map_texture_rows(uint32_t bytesPerRow, uint32_t rowsPerImage) {
-  const auto copyBytesPerRow = AURORA_ALIGN(bytesPerRow, 256);
-  auto& staging = current_frame_packet().textureUpload;
-  const bool direct = texture_direct();
-  const auto range = map(staging, static_cast<size_t>(copyBytesPerRow) * rowsPerImage, 0, !direct);
-  if (direct && copyBytesPerRow > bytesPerRow) {
-    uint8_t* padding = staging.data() + range.offset + bytesPerRow;
-    for (uint32_t i = 0; i < rowsPerImage; ++i, padding += copyBytesPerRow) {
-      std::memset(padding, 0, copyBytesPerRow - bytesPerRow);
-    }
-  }
-  return range;
+// `length` contiguous mapped uniform bytes. They hold whatever the chunk held last, so the caller writes all of them.
+std::pair<std::span<uint8_t>, Range> map_contiguous(StagingRegion& uniforms, size_t length) {
+  const size_t begin = contiguous_begin(uniforms, length, resources().limits.minUniformBufferOffsetAlignment);
+  const size_t end = begin + length;
+  AURORA_ASSERT(length <= StagingChunkSize && end <= uniforms.capacity, "Uniform staging overflow: {} of {} bytes", end,
+                uniforms.capacity);
+  uniforms.size = end;
+  return {std::span{region_data(uniforms, begin), length},
+          Range{static_cast<uint32_t>(begin), static_cast<uint32_t>(length)}};
 }
 
 // For our public API, warn instead of fatal-ing when called outside an active recording frame.
@@ -650,8 +601,8 @@ void enqueue_op(FramePacket& frame, uint32_t opIndex) {
     rprof::Scope profile{rprof::RwEncode};
     rprof::count(rprof::EncodeItems);
     if (op->renderPass == nullptr && op->textureCopy == nullptr && op->encoderTask == nullptr &&
-        op->readbackTask == nullptr && (!upload_deltas() || op->textureUploads.empty())) {
-      return; // with deltas, no later op lists these uploads
+        op->readbackTask == nullptr && op->textureUploads.empty()) {
+      return; // an op with uploads always runs: no later op lists them
     }
     encode_op(packet->encoder, *packet, *op);
   });
@@ -709,39 +660,76 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
 // Uniform bytes the last frame's own draws used (everything but interpolation's copies).
 static size_t g_lastOwnUniformBytes = 0;
 
-// The most each per-frame staging range held in one frame this run, logged whenever one grows by 1 MiB
-// (so the true peak is at most 1 MiB above the last line): the headroom check for more screens or interpolated slots (B15, doc 59).
-static void log_staging_peaks(const FramePacket& frame) {
-  static std::array<size_t, 5> s_peak{};
-  static std::array<size_t, 5> s_logged{};
-  static size_t s_peakOwnUniforms = 0;
-  static size_t s_peakCopies = 0;
-  s_peakOwnUniforms = std::max(s_peakOwnUniforms, frame.uniforms.size() - frame.interpolationUniformBytes);
-  s_peakCopies = std::max(s_peakCopies, frame.interpolationUniformBytes);
-  const std::array<const ByteBuffer*, 5> buffers{&frame.uniforms, &frame.verts, &frame.indices, &frame.storage,
-                                                 &frame.textureUpload};
-  bool grew = false;
-  for (size_t i = 0; i < buffers.size(); ++i) {
-    const size_t used = buffers[i]->size();
-    if (used <= s_peak[i]) {
-      continue;
-    }
-    s_peak[i] = used;
-    constexpr size_t step = 1u << 20;
-    if (used >= s_logged[i] + step) {
-      s_logged[i] = used;
-      grew = true;
-    }
+static constexpr double mib(size_t bytes) noexcept { return static_cast<double>(bytes) / (1024.0 * 1024.0); }
+
+// The most each kind of staging held in one frame. Texture uploads have no limit of their own.
+struct StagingPeaks {
+  size_t uniforms = 0;
+  size_t ownUniforms = 0;
+  size_t copies = 0;
+  size_t verts = 0;
+  size_t indices = 0;
+  size_t storage = 0;
+  size_t textureUpload = 0;
+
+  void add(const FramePacket& frame) noexcept {
+    uniforms = std::max(uniforms, frame.uniforms.size);
+    ownUniforms = std::max(ownUniforms, frame.uniforms.size - frame.interpolationUniformBytes);
+    copies = std::max(copies, frame.interpolationUniformBytes);
+    verts = std::max(verts, frame.verts.size);
+    indices = std::max(indices, frame.indices.size);
+    storage = std::max(storage, frame.storage.size);
+    textureUpload = std::max<size_t>(textureUpload, frame.stats.lastTextureUploadSize);
   }
-  if (!grew) {
-    return;
+
+  [[nodiscard]] std::string text(uint64_t uniformCapacity) const {
+    return fmt::format("uniforms {:.2f}/{:.0f} (own draws {:.2f}, interpolation copies {:.2f}), verts {:.2f}/{:.0f}, "
+                       "indices {:.2f}/{:.0f}, storage {:.2f}/{:.0f}, texture upload {:.2f}",
+                       mib(uniforms), mib(uniformCapacity), mib(ownUniforms), mib(copies), mib(verts),
+                       mib(VertexBufferSize), mib(indices), mib(IndexBufferSize), mib(storage), mib(StorageBufferSize),
+                       mib(textureUpload));
   }
-  constexpr auto mib = [](size_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); };
-  Log.info("staging peak (MiB used of capacity): uniforms {:.2f}/{:.0f} (own draws {:.2f}, interpolation copies {:.2f}), verts {:.2f}/{:.0f}, indices {:.2f}/{:.0f}, "
-           "storage {:.2f}/{:.0f}, texture upload {:.2f}/{:.0f}",
-           mib(s_peak[0]), mib(frame.uniforms.capacity()), mib(s_peakOwnUniforms), mib(s_peakCopies), mib(s_peak[1]), mib(frame.verts.capacity()), mib(s_peak[2]),
-           mib(frame.indices.capacity()), mib(s_peak[3]), mib(frame.storage.capacity()), mib(s_peak[4]),
-           mib(frame.textureUpload.capacity()));
+};
+
+// Since the last race loaded (log_race_staging_peaks), on the recording thread like the rest of the session.
+struct RaceStaging {
+  StagingPeaks peaks;
+  uint32_t frames = 0;
+  uint32_t overflowFrames = 0;
+  uint32_t droppedCopyFrames = 0;
+};
+static RaceStaging g_raceStaging;
+
+// The peaks of the whole run, logged whenever one grows by 1 MiB (so the true peak is at most 1 MiB above the last
+// line): the headroom check for more screens or interpolated slots (B15, doc 59).
+static void note_staging_peaks(const FramePacket& frame) {
+  ++g_raceStaging.frames;
+  g_raceStaging.overflowFrames += frame.uniformOverflowBytes != 0 ? 1 : 0;
+  g_raceStaging.droppedCopyFrames += frame.interpolationUniformsDropped ? 1 : 0;
+  g_raceStaging.peaks.add(frame);
+
+  static StagingPeaks s_peak;
+  static StagingPeaks s_logged;
+  s_peak.add(frame);
+  constexpr auto grew = [](size_t peak, size_t logged) { return peak >= logged + (1u << 20); };
+  if (grew(s_peak.uniforms, s_logged.uniforms) || grew(s_peak.verts, s_logged.verts) ||
+      grew(s_peak.indices, s_logged.indices) || grew(s_peak.storage, s_logged.storage) ||
+      grew(s_peak.textureUpload, s_logged.textureUpload)) {
+    s_logged = s_peak;
+    Log.info("staging peak (MiB used of capacity): {}", s_peak.text(frame.uniforms.capacity));
+  }
+}
+
+void log_race_staging_peaks(std::string_view when, bool restart) {
+  if (g_raceStaging.frames != 0) {
+    Log.info("staging use, {} ({} frames; most in one frame, MiB used of capacity): {}; uniform range full in {} "
+             "frames, interpolation copies dropped in {}",
+             when, g_raceStaging.frames, g_raceStaging.peaks.text(uniform_buffer_size()), g_raceStaging.overflowFrames,
+             g_raceStaging.droppedCopyFrames);
+  }
+  if (restart) {
+    g_raceStaging = {};
+  }
 }
 
 RecordedFrame end_recording() {
@@ -752,19 +740,17 @@ RecordedFrame end_recording() {
   auto& frame = g_recorder.frame();
   frame.stats.drawCallCount = g_recorder.drawCallCount;
   frame.stats.mergedDrawCallCount = g_recorder.mergedDrawCallCount;
-  frame.stats.lastVertSize = frame.verts.size();
-  frame.stats.lastUniformSize = frame.uniforms.size();
-  frame.stats.lastIndexSize = frame.indices.size();
-  frame.stats.lastStorageSize = frame.storage.size();
-  frame.stats.lastTextureUploadSize = frame.textureUpload.size();
-  g_lastOwnUniformBytes = frame.uniforms.size() - frame.interpolationUniformBytes;
-  log_staging_peaks(frame);
+  frame.stats.lastVertSize = frame.verts.size;
+  frame.stats.lastUniformSize = frame.uniforms.size;
+  frame.stats.lastIndexSize = frame.indices.size;
+  frame.stats.lastStorageSize = frame.storage.size;
+  g_lastOwnUniformBytes = frame.uniforms.size - frame.interpolationUniformBytes;
+  note_staging_peaks(frame);
   // Safety net (B15): the range is sized for the race while it loads (presize_uniform_range); grow it from the next
   // frame on only when copies were dropped anyway or a frame used over 7/8 of it.
-  if (!frame.uniforms.owned() &&
-      (frame.interpolationUniformsDropped || frame.uniformOverflowBytes != 0 ||
-       frame.uniforms.size() > frame.uniforms.capacity() / 8 * 7)) {
-    request_uniform_growth((frame.uniforms.size() + frame.uniformOverflowBytes) / 7 * 8);
+  if (frame.interpolationUniformsDropped || frame.uniformOverflowBytes != 0 ||
+      frame.uniforms.size > frame.uniforms.capacity / 8 * 7) {
+    request_uniform_growth((frame.uniforms.size + frame.uniformOverflowBytes) / 7 * 8);
   }
   if (frame.interpolationUniformBytes != 0) {
     note_frame_interpolated();
@@ -839,61 +825,44 @@ void increment_merged_draw_count() noexcept {
 
 } // namespace detail
 
-void queue_texture_upload(TextureUpload upload) {
+uint8_t* map_texture_upload(uint32_t bytesPerRow, uint32_t rowsPerImage, wgpu::TexelCopyTextureInfo tex,
+                            wgpu::Extent3D size) {
   if (g_recorder.currentRenderPass != UINT32_MAX) {
     AURORA_ASSERT(!current_render_passes()[g_recorder.currentRenderPass].sealed,
                   "Attempted to append texture upload to sealed render pass {}", g_recorder.currentRenderPass);
   }
-  current_frame_packet().textureUploads.emplace_back(std::move(upload));
-}
-
-uint8_t* map_texture_upload(uint32_t bytesPerRow, uint32_t rowsPerImage, Range& range) {
-  const auto copyBytesPerRow = AURORA_ALIGN(bytesPerRow, 256);
   auto& frame = current_frame_packet();
-  if (!texture_direct() || frame.textureUpload.size() + copyBytesPerRow * rowsPerImage > TextureUploadSize) {
-    return nullptr;
+  // For CopyBufferToTexture, we need an alignment of 256 per row (see Dawn kTextureBytesPerRowAlignment)
+  const uint32_t copyBytesPerRow = AURORA_ALIGN(bytesPerRow, 256);
+  const size_t bytes = static_cast<size_t>(copyBytesPerRow) * rowsPerImage;
+  if (frame.textureStaging.empty() || frame.textureStagingUsed + bytes > frame.textureStaging.back().size) {
+    add_staging_buffer(frame.textureStaging, bytes);
+    frame.textureStagingUsed = 0;
   }
-  range = map_texture_rows(bytesPerRow, rowsPerImage);
-  return frame.textureUpload.data() + range.offset;
+  const auto& staging = frame.textureStaging.back();
+  const size_t offset = frame.textureStagingUsed;
+  frame.textureStagingUsed += bytes;
+  frame.stats.lastTextureUploadSize += static_cast<uint32_t>(bytes);
+  frame.textureUploads.push_back({
+      .src =
+          {
+              .layout = {.offset = offset, .bytesPerRow = copyBytesPerRow, .rowsPerImage = rowsPerImage},
+              .buffer = staging.buffer,
+          },
+      .dst = std::move(tex),
+      .size = size,
+  });
+  return staging.data + offset;
 }
 
 void queue_texture_upload_data(const uint8_t* data, uint32_t bytesPerRow, uint32_t rowsPerImage,
                                wgpu::TexelCopyTextureInfo tex, wgpu::Extent3D size) {
-  const auto copyBytesPerRow = AURORA_ALIGN(bytesPerRow, 256);
-  auto& frame = current_frame_packet();
-  if (frame.textureUpload.size() + copyBytesPerRow * rowsPerImage <= TextureUploadSize) {
-    const auto range = push_texture_data(data, bytesPerRow, rowsPerImage);
-    const wgpu::TexelCopyBufferLayout layout{
-        .offset = range.offset,
-        .bytesPerRow = bytesPerRow,
-        .rowsPerImage = rowsPerImage,
-    };
-    queue_texture_upload(TextureUpload{layout, std::move(tex), size});
-    return;
-  }
-
-  const uint64_t uploadSize = copyBytesPerRow * rowsPerImage;
-  const wgpu::BufferDescriptor descriptor{
-      .label = "Overflow Texture Upload Buffer",
-      .usage = wgpu::BufferUsage::MapWrite | wgpu::BufferUsage::CopySrc,
-      .size = uploadSize,
-      .mappedAtCreation = true,
-  };
-  auto buffer = webgpu::g_device.CreateBuffer(&descriptor);
-  auto* dst = static_cast<uint8_t*>(buffer.GetMappedRange(0, uploadSize));
+  uint8_t* dst = map_texture_upload(bytesPerRow, rowsPerImage, std::move(tex), size);
   for (uint32_t row = 0; row < rowsPerImage; ++row) {
-    memcpy(dst, data, bytesPerRow);
+    std::memcpy(dst, data, bytesPerRow);
     data += bytesPerRow;
-    dst += copyBytesPerRow;
+    dst += AURORA_ALIGN(bytesPerRow, 256);
   }
-  buffer.Unmap();
-
-  const wgpu::TexelCopyBufferLayout layout{
-      .offset = 0,
-      .bytesPerRow = bytesPerRow,
-      .rowsPerImage = rowsPerImage,
-  };
-  queue_texture_upload(TextureUpload{layout, std::move(tex), size, std::move(buffer)});
 }
 
 void queue_texture_copy(wgpu::TexelCopyTextureInfo src, wgpu::TexelCopyTextureInfo dst, wgpu::Extent3D size) {
@@ -1434,11 +1403,13 @@ void finish() {
   AURORA_ASSERT(!g_recorder.inOffscreen, "finish called while offscreen rendering is active");
   if (g_recorder.currentRenderPass != UINT32_MAX) {
     auto& frame = current_frame_packet();
-    // uniform_fits keeps this much free; the clamp is a backstop so a full mapped range never aborts here (B34).
-    const size_t pad = frame.uniforms.owned()
-                           ? gx::MaxUniformSize
-                           : std::min<size_t>(gx::MaxUniformSize, frame.uniforms.capacity() - frame.uniforms.size());
-    frame.uniforms.append_zeroes(pad);
+    // A draw's binding reads up to MaxUniformSize bytes from its offset, so the frame ends with that many zeroes.
+    // uniform_fits keeps the room; without it they are left out, as the device buffer is there either way (B34).
+    if (contiguous_begin(frame.uniforms, gx::MaxUniformSize, resources().limits.minUniformBufferOffsetAlignment) +
+            gx::MaxUniformSize <=
+        frame.uniforms.capacity) {
+      std::ranges::fill(map_contiguous(frame.uniforms, gx::MaxUniformSize).first, uint8_t{0});
+    }
     frame.renderPasses[g_recorder.currentRenderPass].captureDepthSnapshot = true;
     enqueue_pass(frame, g_recorder.currentRenderPass);
     g_recorder.currentRenderPass = UINT32_MAX;
@@ -1461,15 +1432,14 @@ Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
   return push(current_frame_packet().indices, data, length, alignment);
 }
 
-// B34: whether `length` more aligned bytes fit the frame's mapped uniform range. When they don't, the bytes are
-// counted for the growth before the next frame and the caller hands back the first block instead (a mapped
-// ByteBuffer aborts on overflow: 12 screens on GBA Bowser Castle 3 needed just over 24 MiB in one frame).
-bool uniform_fits(FramePacket& frame, size_t length, size_t alignment) {
+// B34: whether `length` more bytes at `begin` fit the frame's uniform range. When they don't, the bytes are counted
+// for the growth before the next frame and the caller hands back the first block instead (a full range would abort:
+// 12 screens on GBA Bowser Castle 3 needed just over 24 MiB in one frame).
+static bool uniform_fits(FramePacket& frame, size_t begin, size_t length) {
   const auto& uniforms = frame.uniforms;
   // finish() pads the frame with gx::MaxUniformSize bytes (a draw's binding reads that much from its offset), so
   // that much stays free.
-  if (uniforms.owned() ||
-      AURORA_ALIGN(uniforms.size(), alignment) + length + gx::MaxUniformSize <= uniforms.capacity()) {
+  if (begin + length + gx::MaxUniformSize <= uniforms.capacity) {
     return true;
   }
   if (frame.uniformOverflowBytes == 0) {
@@ -1477,12 +1447,12 @@ bool uniform_fits(FramePacket& frame, size_t length, size_t alignment) {
     if (s_logged++ < 8) {
       Log.warn("uniform range full ({} MiB) in frame {}: the rest of this frame's draws reuse its first block; "
                "the range grows before the next frame",
-               uniforms.capacity() >> 20, current_frame());
+               uniforms.capacity >> 20, current_frame());
     }
     presentation::note_gfx_event(fmt::format("uniform range full ({} MiB): rest of frame {} drawn from its first block",
-                                             uniforms.capacity() >> 20, current_frame()));
+                                             uniforms.capacity >> 20, current_frame()));
   }
-  frame.uniformOverflowBytes += AURORA_ALIGN(length, alignment);
+  frame.uniformOverflowBytes += AURORA_ALIGN(length, resources().limits.minUniformBufferOffsetAlignment);
   return false;
 }
 
@@ -1493,7 +1463,7 @@ Range push_uniform(const uint8_t* data, size_t length) {
   }
   auto& frame = current_frame_packet();
   const size_t alignment = resources().limits.minUniformBufferOffsetAlignment;
-  if (!uniform_fits(frame, length, alignment)) UNLIKELY {
+  if (!uniform_fits(frame, AURORA_ALIGN(frame.uniforms.size, alignment), length)) UNLIKELY {
     return {0, static_cast<uint32_t>(length)};
   }
   return push(frame.uniforms, data, length, alignment);
@@ -1503,10 +1473,11 @@ std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
   if (!check_recording("map_uniform")) {
     return {};
   }
+  static_assert(gx::MaxInterpolatedFrames * gx::MaxUniformSize <= StagingChunkSize);
   auto& frame = current_frame_packet();
   auto& uniforms = frame.uniforms;
   const size_t alignment = resources().limits.minUniformBufferOffsetAlignment;
-  if (!uniform_fits(frame, length, alignment)) UNLIKELY {
+  if (!uniform_fits(frame, contiguous_begin(uniforms, length, alignment), length)) UNLIKELY {
     // The caller writes into scratch memory that is thrown away; its draws read the frame's first block.
     static std::vector<uint8_t> s_scratch;
     if (s_scratch.size() < length) {
@@ -1515,8 +1486,7 @@ std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
     return {std::span{s_scratch.data(), length},
             Range{0, static_cast<uint32_t>(length)}};
   }
-  const auto range = map(uniforms, length, alignment, !uniform_no_clear());
-  return {std::span{uniforms.data() + range.offset, range.size}, range};
+  return map_contiguous(uniforms, length);
 }
 
 std::pair<std::span<uint8_t>, Range> map_interpolation_uniform(size_t length) {
@@ -1524,9 +1494,9 @@ std::pair<std::span<uint8_t>, Range> map_interpolation_uniform(size_t length) {
     return {};
   }
   auto& frame = current_frame_packet();
-  const size_t before = frame.uniforms.size();
+  const size_t before = frame.uniforms.size;
   auto mapped = map_uniform(length);
-  frame.interpolationUniformBytes += frame.uniforms.size() - before;
+  frame.interpolationUniformBytes += frame.uniforms.size - before;
   return mapped;
 }
 
@@ -1536,33 +1506,25 @@ bool uniform_space_available(size_t length, size_t count, size_t reserve) noexce
   }
   auto& frame = current_frame_packet();
   const auto& uniforms = frame.uniforms;
-  if (uniforms.owned()) {
-    return true;
-  }
   // Copies may only fill what the frame's own later draws will not need. With the fixed reserve alone, copies
   // early in an 8-screen frame at 240 left the last draws too little room and the mapped range overflowed (B15).
-  const size_t ownSoFar = uniforms.size() - frame.interpolationUniformBytes;
+  const size_t ownSoFar = uniforms.size - frame.interpolationUniformBytes;
   const size_t ownStillExpected = g_lastOwnUniformBytes > ownSoFar ? g_lastOwnUniformBytes - ownSoFar : 0;
   const size_t alignment = resources().limits.minUniformBufferOffsetAlignment;
-  const size_t needed = count * AURORA_ALIGN(length, alignment) + alignment + reserve + ownStillExpected;
-  if (uniforms.size() + needed <= uniforms.capacity()) {
+  // One contiguous block for all of them (the replay steps through it), so a skipped chunk tail counts too.
+  const size_t needed = count * AURORA_ALIGN(length, alignment);
+  if (contiguous_begin(uniforms, needed, alignment) + needed + reserve + ownStillExpected <= uniforms.capacity) {
     return true;
   }
   frame.interpolationUniformsDropped = true;
   return false;
 }
 
-namespace {
-// Whether `length` bytes fit after padding the region to `alignment`. A mapped staging region cannot grow,
-// so filling it past capacity would abort the process.
-bool region_fits(const ByteBuffer& region, size_t length, size_t alignment) noexcept {
-  if (region.owned()) {
-    return true;
-  }
-  const size_t begin = alignment != 0 ? AURORA_ALIGN(region.size(), alignment) : region.size();
-  return begin <= region.capacity() && length <= region.capacity() - begin;
+// Whether `length` bytes fit after padding the region to `alignment`. A region is as big as its device buffer and
+// cannot grow, so filling it past capacity would abort the process.
+static bool region_fits(const StagingRegion& region, size_t length, size_t alignment) noexcept {
+  return AURORA_ALIGN(region.size, alignment) + length <= region.capacity;
 }
-} // namespace
 
 bool draw_space_available(size_t vertBytes, size_t indexBytes, size_t storageBytes, size_t storageAllocations,
                           size_t uniformBytes) noexcept {
@@ -1573,9 +1535,10 @@ bool draw_space_available(size_t vertBytes, size_t indexBytes, size_t storageByt
   const auto& frame = current_frame_packet();
   const auto& limits = resources().limits;
   const size_t storageAlignment = limits.minStorageBufferOffsetAlignment;
+  const size_t uniformBegin = contiguous_begin(frame.uniforms, uniformBytes, limits.minUniformBufferOffsetAlignment);
   return region_fits(frame.verts, vertBytes, 4) && region_fits(frame.indices, indexBytes, 4) &&
          region_fits(frame.storage, storageBytes + storageAllocations * storageAlignment, storageAlignment) &&
-         region_fits(frame.uniforms, uniformBytes, limits.minUniformBufferOffsetAlignment);
+         uniformBegin + uniformBytes <= frame.uniforms.capacity;
 }
 
 Range push_storage(const uint8_t* data, size_t length) {
@@ -1586,19 +1549,6 @@ Range push_storage(const uint8_t* data, size_t length) {
   auto& frame = current_frame_packet();
   auto range = push(frame.storage, data, length, resources().limits.minStorageBufferOffsetAlignment);
   range.offset += frame.storageBase;
-  return range;
-}
-
-Range push_texture_data(const uint8_t* data, u32 bytesPerRow, u32 rowsPerImage) {
-  // For CopyBufferToTexture, we need an alignment of 256 per row (see Dawn kTextureBytesPerRowAlignment)
-  const auto copyBytesPerRow = AURORA_ALIGN(bytesPerRow, 256);
-  const auto range = map_texture_rows(bytesPerRow, rowsPerImage);
-  u8* dst = current_frame_packet().textureUpload.data() + range.offset;
-  for (u32 i = 0; i < rowsPerImage; ++i) {
-    memcpy(dst, data, bytesPerRow);
-    data += bytesPerRow;
-    dst += copyBytesPerRow;
-  }
   return range;
 }
 

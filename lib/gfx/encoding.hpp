@@ -9,7 +9,7 @@ void bind_pipeline(const wgpu::RenderPipeline& pipeline, const wgpu::RenderPassE
 
 namespace detail {
 void encode_op(wgpu::CommandEncoder& encoder, FramePacket& frame, const FrameOp& op);
-void encode_full_staging_copy(wgpu::CommandEncoder& cmd, FramePacket& frame);
+void encode_texture_uploads(wgpu::CommandEncoder& cmd, const FrameOp& op);
 void encode_replay_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op);
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pipeline_cache.hpp"
+#include "resources.hpp"
 #include "types.hpp"
 #include "tex_palette_conv.hpp"
 #include "texture.hpp"
@@ -19,13 +20,17 @@ struct Job;
 
 namespace aurora::gfx::detail {
 
-struct StagingHighWater {
-  uint32_t verts = 0;
-  uint32_t uniforms = 0;
-  uint32_t indices = 0;
-  uint32_t storage = 0;
-  uint32_t textureUpload = 0;
-  size_t textureUploadCount = 0;
+struct StagingBuffer {
+  wgpu::Buffer buffer;
+  uint8_t* data = nullptr;
+  size_t size = 0;
+};
+
+// What a frame appends to one of the shared device buffers. Logical byte N lives in chunk N / StagingChunkSize.
+struct StagingRegion {
+  size_t capacity = 0;
+  size_t size = 0;
+  std::vector<StagingBuffer> chunks;
 };
 
 struct CustomDrawCommand {
@@ -190,6 +195,12 @@ struct TextureCopy {
   wgpu::Extent3D size;
 };
 
+struct TextureUpload {
+  wgpu::TexelCopyBufferInfo src;
+  wgpu::TexelCopyTextureInfo dst;
+  wgpu::Extent3D size;
+};
+
 struct EncoderTask {
   EncoderTaskId type = InvalidEncoderTask;
   std::array<uint8_t, InlineDrawPayloadSize> payload{};
@@ -214,9 +225,8 @@ struct FrameOp {
   TextureCopy* textureCopy = nullptr;
   EncoderTask* encoderTask = nullptr;
   ReadbackTask* readbackTask = nullptr;
-  StagingHighWater highWater;
-  size_t textureUploadBase = 0; // the frame's upload that textureUploads[0] is
-  std::vector<const TextureUpload*> textureUploads;
+  // Uploads queued since the previous op.
+  std::vector<TextureUpload> textureUploads;
 };
 
 using RenderPassList = std::deque<RenderPass>;
@@ -227,22 +237,25 @@ struct FramePacket {
   std::deque<EncoderTask> encoderTasks;
   std::deque<ReadbackTask> readbackTasks;
   std::deque<FrameOp> ops;
-  std::deque<TextureUpload> textureUploads;
+  // Moved into the next op.
+  std::vector<TextureUpload> textureUploads;
 #ifdef AURORA_GFX_DEBUG_GROUPS
   std::vector<std::string> debugMarkers;
 #endif
-  ByteBuffer verts;
-  ByteBuffer uniforms;
-  ByteBuffer indices;
-  ByteBuffer storage;
+  StagingRegion verts{.capacity = VertexBufferSize};
+  StagingRegion uniforms{.capacity = UniformBufferSize};
+  StagingRegion indices{.capacity = IndexBufferSize};
+  StagingRegion storage{.capacity = StorageBufferSize};
   uint32_t storageBase = 0;
-  ByteBuffer textureUpload;
+  // Texture uploads are cut from the last buffer.
+  std::vector<StagingBuffer> textureStaging;
+  size_t textureStagingUsed = 0;
+  // Shared with the pending maps of this frame's staging buffers; frees its staging slot when the last one is done.
+  std::shared_ptr<void> stagingToken;
   wgpu::CommandEncoder encoder;
   std::vector<AfterSubmitCallback> afterSubmitCallbacks;
   uint64_t frameId = 0;
   uint32_t frameIndex = 0;
-  size_t stagingBuffer = 0;
-  StagingHighWater copied;
   // Uniform bytes (alignment included) taken by frame interpolation's per-slot copies this frame.
   size_t interpolationUniformBytes = 0;
   // A draw's interpolation copies did not fit this frame (they present uninterpolated); the range grows next frame.

@@ -2470,8 +2470,9 @@ fn sample_sharp(t: texture_2d<f32>, s: sampler, uv: vec2f, bias: f32) -> vec4f {
 }
 
 namespace {
-// Retain recent blend/depth variants without keeping every course's modules alive.
-constexpr size_t MaxCachedShaderModules = 1024;
+// dawn keeps over 1 MB of parsed shader alive for as long as we hold a module, and pipelines don't need it once
+// they're built. variants of one shader are mostly built back to back, so a couple per pipeline worker is enough.
+constexpr size_t MaxCachedShaderModules = 8;
 ShaderModuleCache<wgpu::ShaderModule> shaderModules{MaxCachedShaderModules};
 } // namespace
 
