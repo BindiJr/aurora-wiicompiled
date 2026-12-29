@@ -383,6 +383,9 @@ typedef struct {
   GXBool found; // Set to GX_TRUE when found & written
 } AuroraReadbackDest;
 
+/** GXGetVtxDesc for every attribute in one call: attribute `attr` has its type in bits 2 * attr and up. */
+u64 AuroraGetVtxDescTypes();
+
 /** Creates a stream for one consumer of readback results. */
 AuroraReadbackStream AuroraReadbackCreateStream();
 void AuroraReadbackDestroyStream(AuroraReadbackStream stream);

@@ -94,6 +94,23 @@ void GXGetVtxDesc(GXAttr attr, GXAttrType* type) {
   *type = static_cast<GXAttrType>(cpType);
 }
 
+u64 AuroraGetVtxDescTypes() {
+  u64 types = 0;
+  // a matrix index only has one bit in the register.
+  for (u32 attr = GX_VA_PNMTXIDX; attr < GX_VA_POS; ++attr) {
+    types |= static_cast<u64>(GET_REG_FIELD(__gx->vcdLo, 1, attr)) << (2 * attr);
+  }
+  types |= static_cast<u64>(GET_REG_FIELD(__gx->vcdLo, 8, 9)) << (2 * GX_VA_POS);
+  types |= static_cast<u64>(GET_REG_FIELD(__gx->vcdHi, 16, 0)) << (2 * GX_VA_TEX0);
+  if (!__gx->hasNrms) {
+    types &= ~(u64{3} << (2 * GX_VA_NRM));
+  }
+  if (__gx->hasBiNrms) {
+    types |= static_cast<u64>(GET_REG_FIELD(__gx->vcdLo, 2, 11)) << (2 * GX_VA_NBT);
+  }
+  return types;
+}
+
 void GXGetVtxDescv(GXVtxDescList* vcd) {
   CHECK(vcd != nullptr, "null vtx desc list");
 

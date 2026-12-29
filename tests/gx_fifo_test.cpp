@@ -1443,6 +1443,32 @@ TEST_F(GXFifoTest, GetVtxDesc_UsesShadowState) {
   EXPECT_EQ(vcd[GX_VA_TEX7 + 2].attr, GX_VA_NULL);
 }
 
+TEST_F(GXFifoTest, GetVtxDescTypes_MatchesGetVtxDesc) {
+  const auto check = [] {
+    const u64 types = AuroraGetVtxDescTypes();
+    for (u32 attr = GX_VA_PNMTXIDX; attr < GX_VA_MAX_ATTR; ++attr) {
+      GXAttrType type = GX_NONE;
+      GXGetVtxDesc(static_cast<GXAttr>(attr), &type);
+      EXPECT_EQ((types >> (2 * attr)) & 3u, static_cast<u64>(type)) << attr;
+    }
+  };
+  GXClearVtxDesc();
+  check();
+  for (u32 attr = GX_VA_PNMTXIDX; attr <= GX_VA_TEX7; ++attr) {
+    GXSetVtxDesc(static_cast<GXAttr>(attr), attr < GX_VA_POS ? GX_DIRECT : static_cast<GXAttrType>(1 + attr % 3));
+    check();
+  }
+  // both normal selectors share one register field.
+  for (const auto type : {GX_DIRECT, GX_INDEX16, GX_NONE}) {
+    GXSetVtxDesc(GX_VA_NBT, type);
+    check();
+    GXSetVtxDesc(GX_VA_NRM, type);
+    check();
+  }
+  GXClearVtxDesc();
+  check();
+}
+
 // --- GXSetVtxAttrFmt ---
 
 TEST_F(GXFifoTest, VtxState_UnchangedProducerStateSkipsPublicationBeforeDecode) {
