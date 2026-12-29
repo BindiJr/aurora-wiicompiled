@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace aurora::gx::testing {
@@ -212,6 +213,24 @@ TEST_F(GxTextureCacheTest, StaticClearReresolvesBoundTextureButRetainsContent) {
   EXPECT_EQ(g_gxState.textures[0].ref, first);
   EXPECT_EQ(testing::texture_allocations(), 1);
   EXPECT_EQ(texture_stats().contentHits, 1);
+}
+
+TEST_F(GxTextureCacheTest, EveryPendingInvalidationMovesTheBindGenerationOnce) {
+  auto generation = texture::current_bind_generation();
+  EXPECT_NE(generation, 0u);
+  EXPECT_EQ(texture::current_bind_generation(), generation);
+  // each of the two counters alone, both together, and several of each
+  for (const auto [bindings, clears] : {std::pair{1, 0}, std::pair{0, 1}, std::pair{1, 1}, std::pair{3, 2}}) {
+    for (int i = 0; i < bindings; ++i) {
+      texture::invalidate_bindings();
+    }
+    for (int i = 0; i < clears; ++i) {
+      clear_static_texture_cache();
+    }
+    generation += bindings + clears;
+    EXPECT_EQ(texture::current_bind_generation(), generation);
+    EXPECT_EQ(texture::current_bind_generation(), generation);
+  }
 }
 
 TEST_F(GxTextureCacheTest, ReplacementAppearsOnAlreadyBoundTexture) {

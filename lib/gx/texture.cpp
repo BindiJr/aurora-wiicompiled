@@ -199,9 +199,17 @@ void do_clear_static_texture_cache() noexcept {
   }
 }
 
+// Runs for every texture of every draw, so the usual zero is only read: an exchange locks the cache line.
+uint64_t take_pending(std::atomic<uint64_t>& pending) noexcept {
+  return pending.load(std::memory_order_acquire) != 0 ? pending.exchange(0, std::memory_order_acq_rel) : 0;
+}
+
 void apply_pending_invalidations() noexcept {
-  const uint64_t pendingCacheClears = s_pendingCacheClears.exchange(0, std::memory_order_acq_rel);
-  const uint64_t pendingInvalidations = s_pendingInvalidations.exchange(0, std::memory_order_acq_rel);
+  const uint64_t pendingCacheClears = take_pending(s_pendingCacheClears);
+  const uint64_t pendingInvalidations = take_pending(s_pendingInvalidations);
+  if (pendingCacheClears == 0 && pendingInvalidations == 0) {
+    return;
+  }
   if (pendingCacheClears != 0) {
     do_clear_static_texture_cache();
   }
