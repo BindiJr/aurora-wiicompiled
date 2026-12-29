@@ -26,27 +26,29 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
+#include <iterator>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
-#include <tracy/Tracy.hpp>
 #include <magic_enum.hpp>
+#include <tracy/Tracy.hpp>
 
 namespace aurora::gfx {
 using namespace detail;
 using webgpu::g_device;
 using webgpu::g_instance;
 using webgpu::g_queue;
-
-bool wait_for_staging_buffer(size_t slot);
 
 namespace {
 constexpr Module Log{"aurora::gfx"};
@@ -65,16 +67,14 @@ void notify_gpu_progress() {
   g_progressChanged.notify_all();
 }
 
-enum class BufferMapState {
-  Unmapped,
-  Mapping,
-  Mapped,
+struct FreeStagingBuffer {
+  wgpu::Buffer buffer;
+  size_t size = 0;
+  uint64_t freedFrame = 0;
 };
 
-std::array<wgpu::Buffer, StagingBufferCount> g_stagingBuffers;
-std::array<std::atomic<BufferMapState>, StagingBufferCount> g_mappingStates;
 // Uniform range size now, and the size a frame asked for (B15). Written by the game thread between frames;
-// the render worker reads the size only for MapAsync, never while the size changes (it is idle then).
+// the render worker is idle while it changes.
 std::atomic<uint64_t> g_uniformBufferSize{UniformBufferSize};
 std::atomic<uint64_t> g_uniformGrowTarget{0};
 // Whether the pending resize comes from presize_uniform_range (screens x slots, set while a race loads) or from a
@@ -97,16 +97,48 @@ std::string g_frameWatchList;
 std::vector<float> g_frameWatchMs;
 std::chrono::steady_clock::time_point g_lastBeginFrame{};
 
-uint64_t staging_buffer_size() noexcept {
-  return UniformStagingOffset + g_uniformBufferSize.load(std::memory_order_acquire);
-}
+// Pending maps share ownership, so one that completes after a shutdown never reaches the next session's pool.
+struct StagingPool {
+  // Never held while calling into Dawn, which may run map callbacks on any thread and inside any call.
+  std::mutex mutex;
+  // Mapped buffers, the most recently used last.
+  std::deque<FreeStagingBuffer> free;
+  // Size of every buffer, the ones in use included.
+  size_t totalBytes = 0;
+  // Of those, the ones in `free`.
+  size_t freeBytes = 0;
+  // trim_staging_pool keeps at least this much: what a race's uniform range had made for it stays (B15).
+  size_t keepBytes = StagingWarmChunks * StagingChunkSize;
+  // Since the last race loaded, for the log (log_staging_use).
+  size_t peakUsedBytes = 0;
+  uint32_t made = 0;
+  uint32_t trimmed = 0;
+  uint64_t frame = 0;
+  // The request time of the last slow map reported, so a slow frame is one event rather than one a buffer.
+  std::atomic<uint64_t> slowMapNoted{0};
+  render_worker::FrameSlotPool frameSlots{StagingFrameCount};
+};
+
+std::shared_ptr<StagingPool> g_stagingPool;
+
+// Since the last race loaded, for the log (log_staging_use). Maps are counted on the render worker, the rest between
+// frames on the thread that begins them.
+std::atomic<uint64_t> g_raceMapCalls{0};
+std::atomic<uint32_t> g_raceMostMapCalls{0};
+std::atomic<bool> g_raceStagingRestart{false};
+uint32_t g_raceStagingFrames = 0;
+constexpr uint32_t StagingUseLogFrames = 1800; // 30-60 s: in the race, should the game not reach the next load or quit
+uint32_t g_raceUniformResizes = 0;
+uint32_t g_raceLongestMapUs = 0;
+uint32_t g_raceLongestWaitUs = 0;
+size_t g_raceMostFramesInFlight = 0;
+
 uint32_t g_frameIndex = UINT32_MAX;
 uint32_t g_nextStorageBase = 0;
 
 std::array<FramePacket, FrameSlotCount> g_framePackets;
 uint64_t g_nextFrameId = 1;
 render_worker::FrameSlotPool g_frameSlots{FrameSlotCount};
-render_worker::FrameSlotPool g_stagingSlots{StagingBufferCount};
 
 struct RuntimeDrawType {
   std::string label;
@@ -295,10 +327,9 @@ void pace_frame_start() {
   }
 }
 
-// Glitch recorder (B36 freeze): when each staging buffer's map was asked for, and the longest map (request to
-// callback) and the longest wait of the frame-producing thread for a frame slot / mapped staging buffer since the
-// last frame began. A wait over WaitEventMs is also a graphics event.
-std::array<std::atomic<uint64_t>, StagingBufferCount> g_mapRequestNs{};
+// Glitch recorder (B36 freeze): the longest staging map (request to callback, so the GPU's time with the frame is in
+// it) and the longest wait of the frame-producing thread for a frame slot / staging slot since the last frame began.
+// A wait over WaitEventMs is also a graphics event.
 std::atomic<uint32_t> g_longestMapUs{0};
 std::atomic<uint32_t> g_longestProducerWaitUs{0};
 constexpr double WaitEventMs = 50.0;
@@ -318,50 +349,168 @@ void note_producer_wait(const char* what, size_t slot, PresentClock::time_point 
   }
 }
 
-void map_staging_buffer(size_t slot, bool releaseSlotOnCompletion = false) {
-  auto expected = BufferMapState::Unmapped;
+wgpu::Buffer create_staging_buffer(size_t size) {
+  const wgpu::BufferDescriptor descriptor{
+      .label = "Staging Buffer",
+      .usage = wgpu::BufferUsage::MapWrite | wgpu::BufferUsage::CopySrc,
+      .size = size,
+      .mappedAtCreation = true,
+  };
+  return g_device.CreateBuffer(&descriptor);
+}
 
-  if (!g_mappingStates[slot].compare_exchange_strong(expected, BufferMapState::Mapping, std::memory_order_acq_rel,
-                                                     std::memory_order_acquire)) {
-    return;
+void unmap_staging(const std::vector<StagingBuffer>& buffers) {
+  for (const auto& staging : buffers) {
+    staging.buffer.Unmap();
   }
+}
 
-  g_mapRequestNs[slot].store(presentation::now_nanos(), std::memory_order_relaxed);
-  g_stagingBuffers[slot].MapAsync(
-      wgpu::MapMode::Write, 0, staging_buffer_size(), wgpu::CallbackMode::AllowSpontaneous,
-      [slot, releaseSlotOnCompletion](wgpu::MapAsyncStatus status, wgpu::StringView message) {
-        {
-          const uint64_t asked = g_mapRequestNs[slot].load(std::memory_order_relaxed);
-          const double ms = asked != 0 ? static_cast<double>(presentation::now_nanos() - asked) / 1e6 : 0.0;
+// Maps submitted buffers again. Each map completes once the GPU is done with the buffer, which returns it to the pool.
+void recycle_staging(const std::vector<StagingBuffer>& buffers, const std::shared_ptr<void>& frameToken) {
+  const uint64_t asked = presentation::now_nanos();
+  for (const auto& staging : buffers) {
+    staging.buffer.MapAsync(
+        wgpu::MapMode::Write, 0, staging.size, wgpu::CallbackMode::AllowSpontaneous,
+        [pool = g_stagingPool, buffer = staging.buffer, size = staging.size, asked,
+         frameToken](wgpu::MapAsyncStatus status, wgpu::StringView message) {
+          AURORA_ASSERT(status != wgpu::MapAsyncStatus::Error, "Buffer mapping failed: {}", message);
+          const double ms = static_cast<double>(presentation::now_nanos() - asked) / 1e6;
           note_max(g_longestMapUs, static_cast<uint32_t>(ms * 1000.0));
-          if (ms >= WaitEventMs) {
-            presentation::note_gfx_event(fmt::format("staging buffer {} ({} MiB) mapped {:.1f} ms after it was asked "
-                                                     "for ({})",
-                                                     slot, staging_buffer_size() >> 20, ms,
+          if (ms >= WaitEventMs && pool->slowMapNoted.exchange(asked, std::memory_order_relaxed) != asked) {
+            presentation::note_gfx_event(fmt::format("staging mapped {:.1f} ms after it was asked for ({})", ms,
                                                      magic_enum::enum_name(status)));
           }
-        }
-        if (status == wgpu::MapAsyncStatus::CallbackCancelled || status == wgpu::MapAsyncStatus::Aborted) {
-          Log.warn("Buffer mapping {}: {}", magic_enum::enum_name(status), message);
-          g_mappingStates[slot].store(BufferMapState::Unmapped, std::memory_order_release);
-
-          if (releaseSlotOnCompletion) {
-            g_stagingSlots.release(slot);
+          std::lock_guard lock{pool->mutex};
+          if (status == wgpu::MapAsyncStatus::Success) {
+            pool->free.push_back({buffer, size, pool->frame});
+            pool->freeBytes += size;
+          } else {
+            // The device is going away and the buffer with it.
+            pool->totalBytes -= size;
           }
-          notify_gpu_progress();
-          return;
-        }
-
-        AURORA_ASSERT(status == wgpu::MapAsyncStatus::Success, "Buffer mapping failed: {} {}",
-                      magic_enum::enum_name(status), message);
-        g_mappingStates[slot].store(BufferMapState::Mapped, std::memory_order_release);
-
-        if (releaseSlotOnCompletion) {
-          g_stagingSlots.release(slot);
-        }
-        notify_gpu_progress();
-      });
+        });
+  }
 }
+
+// Copies everything the frame recorded into the device buffers in one submit, which has to precede every submit that
+// draws the frame. The chunks are done after it, however long the frame's presents are paced.
+void submit_staging(const FramePacket& frame) {
+  struct Upload {
+    const StagingRegion& region;
+    const wgpu::Buffer& dst;
+    uint64_t dstBase;
+  };
+  const std::array uploads{
+      Upload{frame.verts, g_resources.vertexBuffer, 0},
+      Upload{frame.uniforms, g_resources.uniformBuffer, 0},
+      Upload{frame.indices, g_resources.indexBuffer, 0},
+      Upload{frame.storage, g_resources.storageBuffer, frame.storageBase},
+  };
+  constexpr wgpu::CommandEncoderDescriptor EncoderDescriptor{.label = "Staging upload encoder"};
+  const auto encoder = g_device.CreateCommandEncoder(&EncoderDescriptor);
+  for (const auto& [region, dst, dstBase] : uploads) {
+    unmap_staging(region.chunks);
+    for (size_t at = 0; at < region.size; at += StagingChunkSize) {
+      encoder.CopyBufferToBuffer(region.chunks[at / StagingChunkSize].buffer, 0, dst, dstBase + at,
+                                 std::min(AURORA_ALIGN(region.size - at, 4), StagingChunkSize));
+    }
+  }
+  const auto commands = encoder.Finish();
+  g_queue.Submit(1, &commands);
+  for (const auto& upload : uploads) {
+    recycle_staging(upload.region.chunks, frame.stagingToken);
+  }
+  const size_t mapCalls = frame.verts.chunks.size() + frame.uniforms.chunks.size() + frame.indices.chunks.size() +
+                          frame.storage.chunks.size() + frame.textureStaging.size();
+  g_raceMapCalls.fetch_add(mapCalls, std::memory_order_relaxed);
+  note_max(g_raceMostMapCalls, static_cast<uint32_t>(mapCalls));
+}
+
+// Frees what a load burst left behind, one buffer per frame. The list is ordered by last use, so a steady load never
+// reaches the front.
+void trim_staging_pool() {
+  FreeStagingBuffer expired; // declared first, so it is released after the unlock
+  auto& pool = *g_stagingPool;
+  std::lock_guard lock{pool.mutex};
+  ++pool.frame;
+  if (!pool.free.empty() && pool.totalBytes > pool.keepBytes &&
+      pool.frame - pool.free.front().freedFrame > StagingIdleFrames) {
+    pool.totalBytes -= pool.free.front().size;
+    pool.freeBytes -= pool.free.front().size;
+    ++pool.trimmed;
+    expired = std::move(pool.free.front());
+    pool.free.pop_front();
+  }
+}
+
+// Makes free chunks until the pool holds `bytes` in all, and keeps that much from then on: buffers made while a race
+// loads are not made during it.
+void fill_staging_pool(size_t bytes) {
+  auto& pool = *g_stagingPool;
+  size_t missing = 0;
+  {
+    std::lock_guard lock{pool.mutex};
+    pool.keepBytes = bytes;
+    missing = bytes > pool.totalBytes ? (bytes - pool.totalBytes + StagingChunkSize - 1) / StagingChunkSize : 0;
+  }
+  for (size_t i = 0; i < missing; ++i) {
+    auto buffer = create_staging_buffer(StagingChunkSize);
+    if (!buffer) {
+      return;
+    }
+    std::lock_guard lock{pool.mutex};
+    // At the old end of the list, as nothing has used it yet.
+    pool.free.push_front({std::move(buffer), StagingChunkSize, pool.frame});
+    pool.totalBytes += StagingChunkSize;
+    pool.freeBytes += StagingChunkSize;
+    ++pool.made;
+  }
+}
+
+// What the staging needed since the last race loaded: each kind's peak against its limit (recording), and the pool.
+void log_staging_use(std::string_view when, bool restart) {
+  log_race_staging_peaks(when, restart);
+  if (g_stagingPool != nullptr && g_raceStagingFrames != 0) {
+    auto& pool = *g_stagingPool;
+    size_t total = 0;
+    size_t free = 0;
+    size_t used = 0;
+    uint32_t made = 0;
+    uint32_t trimmed = 0;
+    {
+      std::lock_guard lock{pool.mutex};
+      total = pool.totalBytes;
+      free = pool.freeBytes;
+      used = pool.peakUsedBytes;
+      made = pool.made;
+      trimmed = pool.trimmed;
+    }
+    Log.info("staging pool, {}: {} MiB now ({} free), most in use {} MiB; {} buffers made, {} freed, {} uniform resizes; "
+             "most frames in flight {} of {}; {:.0f} map calls a frame (most {}); longest map {:.1f} ms, longest wait "
+             "for a slot {:.1f} ms",
+             when, total >> 20, free >> 20, used >> 20, made, trimmed, g_raceUniformResizes, g_raceMostFramesInFlight,
+             StagingFrameCount, static_cast<double>(g_raceMapCalls.load()) / g_raceStagingFrames,
+             g_raceMostMapCalls.load(), g_raceLongestMapUs / 1000.0, g_raceLongestWaitUs / 1000.0);
+  }
+  if (!restart) {
+    return;
+  }
+  if (g_stagingPool != nullptr) {
+    auto& pool = *g_stagingPool;
+    std::lock_guard lock{pool.mutex};
+    pool.peakUsedBytes = pool.totalBytes - pool.freeBytes;
+    pool.made = 0;
+    pool.trimmed = 0;
+  }
+  g_raceMapCalls.store(0);
+  g_raceMostMapCalls.store(0);
+  g_raceStagingFrames = 0;
+  g_raceUniformResizes = 0;
+  g_raceLongestMapUs = 0;
+  g_raceLongestWaitUs = 0;
+  g_raceMostFramesInFlight = 0;
+}
+
 void create_uniform_bind_group() {
   const std::array entries{
       wgpu::BindGroupEntry{
@@ -381,11 +530,10 @@ void create_uniform_bind_group() {
   g_resources.uniformBindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
 }
 
-// Grows the uniform range between frames (B15): every staging buffer and the GPU uniform buffer are made anew at
-// the larger size. Safe only with nothing in flight, so it first drains the render worker (every frame slot is
-// released at the end of its frame's work) and waits until each staging buffer is mapped again (all staging slots
-// free). Bind groups made from the old buffer elsewhere are cached by descriptor, so the new buffer gets new ones
-// and the old ones expire. One stall of a few milliseconds per step.
+// Grows the uniform range between frames (B15): only the GPU uniform buffer is made anew at the larger size, the staging
+// is chunks of one size whatever the range. The render worker is drained first, as frames it still holds bind and copy
+// into the old buffer; what is already submitted keeps it alive by itself. Bind groups made from the old buffer
+// elsewhere are cached by descriptor, so the new buffer gets new ones and the old ones expire.
 void grow_uniform_buffers() {
   const uint64_t from = g_uniformBufferSize.load(std::memory_order_acquire);
   const uint64_t to = g_uniformGrowTarget.exchange(0, std::memory_order_acq_rel);
@@ -393,31 +541,15 @@ void grow_uniform_buffers() {
   if (to == 0 || to == from) {
     return;
   }
+  ++g_raceUniformResizes;
   if (g_frameWatchFrames >= 0) {
     ++g_frameWatchResizes;
   }
   const auto start = PresentClock::now();
   render_worker::synchronize();
-  for (size_t slot = 0; slot < g_stagingBuffers.size(); ++slot) {
-    while (g_mappingStates[slot].load(std::memory_order_acquire) == BufferMapState::Mapping) {
-      wait_for_gpu_progress(std::chrono::milliseconds{1});
-    }
-  }
-  render_worker::synchronize();
   const auto drained = PresentClock::now();
 
   g_uniformBufferSize.store(to, std::memory_order_release);
-  for (size_t slot = 0; slot < g_stagingBuffers.size(); ++slot) {
-    g_stagingBuffers[slot].Destroy();
-    const auto label = fmt::format("Staging Buffer {}", slot);
-    const wgpu::BufferDescriptor descriptor{
-        .label = label.c_str(),
-        .usage = wgpu::BufferUsage::MapWrite | wgpu::BufferUsage::CopySrc,
-        .size = staging_buffer_size(),
-    };
-    g_stagingBuffers[slot] = g_device.CreateBuffer(&descriptor);
-    g_mappingStates[slot].store(BufferMapState::Unmapped, std::memory_order_release);
-  }
   g_resources.uniformBuffer.Destroy();
   const wgpu::BufferDescriptor uniformDescriptor{
       .label = "Shared Uniform Buffer",
@@ -426,20 +558,21 @@ void grow_uniform_buffers() {
   };
   g_resources.uniformBuffer = g_device.CreateBuffer(&uniformDescriptor);
   create_uniform_bind_group();
-  for (size_t slot = 0; slot < g_stagingBuffers.size(); ++slot) {
-    map_staging_buffer(slot);
-  }
   const auto made = PresentClock::now();
-  for (size_t slot = 0; slot < g_stagingBuffers.size(); ++slot) {
-    wait_for_staging_buffer(slot);
-  }
+  // Chunks for a whole frame's uniforms on top of the warm ones, so the race doesn't make them on its first frames.
+  const size_t warm = StagingWarmChunks * StagingChunkSize;
+  fill_staging_pool(to > UniformBufferSize ? warm + to : warm);
   const auto end = PresentClock::now();
   constexpr auto ms = [](auto d) { return std::chrono::duration<double, std::milli>{d}.count(); };
-  Log.info("uniform staging {} {} -> {} MiB before frame {}: stall {:.1f} ms (drain {:.1f}, make {:.1f}, map {:.1f}); "
-           "whole staging buffer {} MiB x {}",
+  size_t poolBytes = 0;
+  {
+    std::lock_guard lock{g_stagingPool->mutex};
+    poolBytes = g_stagingPool->totalBytes;
+  }
+  Log.info("uniform staging {} {} -> {} MiB before frame {}: stall {:.1f} ms (drain {:.1f}, make {:.1f}, chunks {:.1f}); "
+           "staging pool {} MiB",
            presize ? "sized for the race" : "grown on demand", from >> 20, to >> 20, g_frameIndex, ms(end - start),
-           ms(drained - start), ms(made - drained), ms(end - made), staging_buffer_size() >> 20,
-           g_stagingBuffers.size());
+           ms(drained - start), ms(made - drained), ms(end - made), poolBytes >> 20);
   presentation::note_gfx_event(fmt::format("uniform staging {} {} -> {} MiB: stall {:.1f} ms",
                                            presize ? "sized for the race" : "grown on demand", from >> 20, to >> 20,
                                            ms(end - start)));
@@ -546,6 +679,7 @@ void presize_uniform_range(bool allowShrink) noexcept {
 
 void set_expected_views(uint32_t views) noexcept {
   g_expectedViews.store(std::max<uint32_t>(views, 1), std::memory_order_release);
+  g_raceStagingRestart.store(true, std::memory_order_release);
   presize_uniform_range(true);
 }
 
@@ -568,7 +702,30 @@ void note_frame_interpolated() noexcept {
   }
 }
 
-const wgpu::Buffer& staging_buffer(size_t slot) { return g_stagingBuffers[slot]; }
+StagingBuffer acquire_staging_buffer(size_t size) {
+  const size_t bucket = std::bit_ceil(std::max(size, StagingChunkSize));
+  auto& pool = *g_stagingPool;
+  wgpu::Buffer buffer;
+  {
+    std::lock_guard lock{pool.mutex};
+    const auto it = std::find_if(pool.free.rbegin(), pool.free.rend(),
+                                 [bucket](const auto& entry) { return entry.size == bucket; });
+    if (it != pool.free.rend()) {
+      buffer = std::move(it->buffer);
+      pool.free.erase(std::next(it).base());
+      pool.freeBytes -= bucket;
+    } else {
+      pool.totalBytes += bucket;
+      ++pool.made;
+    }
+    pool.peakUsedBytes = std::max(pool.peakUsedBytes, pool.totalBytes - pool.freeBytes);
+  }
+  if (!buffer) {
+    buffer = create_staging_buffer(bucket);
+  }
+  auto* data = buffer ? static_cast<uint8_t*>(buffer.GetMappedRange(0, bucket)) : nullptr;
+  return {.buffer = std::move(buffer), .data = data, .size = bucket};
+}
 
 std::optional<RegisteredDrawType> find_runtime_draw_type(DrawTypeId id) {
   std::lock_guard lock{g_runtimeTypeMutex};
@@ -785,18 +942,11 @@ void initialize() {
   createBuffer(g_resources.storageBuffer, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst, DeviceStorageSize,
                "Shared Storage Buffer");
 
-  for (size_t i = 0; i < g_stagingBuffers.size(); ++i) {
-    const auto label = fmt::format("Staging Buffer {}", i);
-    createBuffer(g_stagingBuffers[i], wgpu::BufferUsage::MapWrite | wgpu::BufferUsage::CopySrc, staging_buffer_size(),
-                 label.c_str());
-  }
-
-  for (auto& state : g_mappingStates) {
-    state.store(BufferMapState::Unmapped, std::memory_order_release);
-  }
-
-  for (size_t slot = 0; slot < g_stagingBuffers.size(); ++slot) {
-    map_staging_buffer(slot);
+  g_stagingPool = std::make_shared<StagingPool>();
+  for (size_t i = 0; i < StagingWarmChunks; ++i) {
+    g_stagingPool->free.push_back({create_staging_buffer(StagingChunkSize), StagingChunkSize});
+    g_stagingPool->totalBytes += StagingChunkSize;
+    g_stagingPool->freeBytes += StagingChunkSize;
   }
 
   {
@@ -885,6 +1035,7 @@ void initialize() {
 
 void shutdown() {
   render_worker::synchronize();
+  log_staging_use("until the game closed", true);
   render_worker::shutdown();
   g_processEventsQueued.store(false, std::memory_order_release);
   g_lastPresentNs.store(0, std::memory_order_release);
@@ -922,11 +1073,11 @@ void shutdown() {
   g_resources.indexBuffer = {};
   gx::fifo::clear_staged_arrays();
   g_resources.storageBuffer = {};
-  g_stagingBuffers.fill({});
 
   for (auto& packet : g_framePackets) {
     packet = {};
   }
+  g_stagingPool.reset();
 
   shutdown_recording();
   g_resources.staticBindGroup = {};
@@ -935,30 +1086,6 @@ void shutdown() {
   g_resources.uniformBindGroupLayout = {};
   g_frameIndex = UINT32_MAX;
   g_frameSlots.reset();
-  g_stagingSlots.reset();
-
-  for (auto& state : g_mappingStates) {
-    state.store(BufferMapState::Unmapped, std::memory_order_release);
-  }
-}
-
-bool wait_for_staging_buffer(size_t slot) {
-  ZoneScopedN("Wait for buffer map");
-  map_staging_buffer(slot);
-
-  while (true) {
-    const auto mappingState = g_mappingStates[slot].load(std::memory_order_acquire);
-
-    if (mappingState == BufferMapState::Mapped) {
-      return true;
-    }
-
-    if (mappingState == BufferMapState::Unmapped) {
-      return false;
-    }
-
-    wait_for_gpu_progress(std::chrono::milliseconds{1});
-  }
 }
 
 size_t acquire_frame_slot() {
@@ -978,21 +1105,19 @@ size_t acquire_frame_slot() {
   }
 }
 
-std::optional<size_t> acquire_mapped_staging_buffer() {
-  ZoneScopedN("Acquire mapped staging buffer");
+std::shared_ptr<void> acquire_staging_token() {
+  ZoneScopedN("Acquire staging slot");
   const auto waitStart = PresentClock::now();
 
   while (true) {
-    if (auto slot = g_stagingSlots.try_acquire()) {
-      const auto mapStart = PresentClock::now();
-      if (wait_for_staging_buffer(*slot)) {
-        note_producer_wait("a free staging slot", *slot, waitStart);
-        note_producer_wait("that staging buffer to map", *slot, mapStart);
-        return *slot;
-      }
-
-      g_stagingSlots.release(*slot);
-      return std::nullopt;
+    if (const auto slot = g_stagingPool->frameSlots.try_acquire()) {
+      note_producer_wait("a free staging slot (the GPU still had 6 frames)", *slot, waitStart);
+      g_raceMostFramesInFlight =
+          std::max(g_raceMostFramesInFlight, StagingFrameCount - g_stagingPool->frameSlots.free_count());
+      return std::shared_ptr<void>{nullptr, [pool = g_stagingPool, slot = *slot](void*) {
+                                     pool->frameSlots.release(slot);
+                                     notify_gpu_progress();
+                                   }};
     }
 
     wait_for_gpu_progress(std::chrono::microseconds{100});
@@ -1034,51 +1159,47 @@ bool begin_frame() {
                  stalls != 0 ? ":" : "", g_frameWatchList, g_frameWatchResizes);
         // GPU memory at that point (B36 freeze): staging buffers live in GPU-visible system memory.
         const auto& st = g_resources.stats;
-        Log.info("race memory: video {} of {} MiB, GPU-visible system {} of {} MiB; staging {} MiB x {} = {} MiB, "
+        size_t poolBytes = 0;
+        {
+          std::lock_guard lock{g_stagingPool->mutex};
+          poolBytes = g_stagingPool->totalBytes;
+        }
+        Log.info("race memory: video {} of {} MiB, GPU-visible system {} of {} MiB; staging pool {} MiB, "
                  "GPU uniform buffer {} MiB",
                  st.videoMemoryUsageMiB, st.videoMemoryBudgetMiB, st.systemMemoryUsageMiB, st.systemMemoryBudgetMiB,
-                 staging_buffer_size() >> 20, g_stagingBuffers.size(),
-                 (staging_buffer_size() * g_stagingBuffers.size()) >> 20, g_uniformBufferSize.load() >> 20);
+                 poolBytes >> 20, g_uniformBufferSize.load() >> 20);
         g_frameWatchFrames = -1;
       }
     }
     g_lastBeginFrame = now;
   }
+  if (g_raceStagingRestart.exchange(false, std::memory_order_acq_rel)) {
+    log_staging_use("until this race load", true);
+  }
+  g_raceLongestMapUs = std::max(g_raceLongestMapUs, g_resources.stats.longestMapUs);
+  g_raceLongestWaitUs = std::max(g_raceLongestWaitUs, g_resources.stats.longestProducerWaitUs);
+  if (g_raceStagingFrames == StagingUseLogFrames) {
+    log_staging_use("since the last race load or start", false);
+  }
   if (g_uniformGrowTarget.load(std::memory_order_acquire) != 0) {
     grow_uniform_buffers();
   }
   const size_t frameSlot = acquire_frame_slot();
-  const auto stagingSlot = acquire_mapped_staging_buffer();
-  if (!stagingSlot) {
+  auto& frame = g_framePackets[frameSlot];
+  frame.stagingToken = acquire_staging_token();
+  // Every frame writes uniforms, so taking their first chunk here tells whether staging can be mapped at all.
+  if (frame.uniforms.chunks.emplace_back(acquire_staging_buffer(StagingChunkSize)).data == nullptr) {
+    frame = {};
     g_frameSlots.release(frameSlot);
     return false;
   }
-
-  auto& frame = g_framePackets[frameSlot];
   frame.storageBase = g_nextStorageBase;
   frame.frameId = g_nextFrameId++;
   frame.frameIndex = g_frameIndex;
-  frame.stagingBuffer = *stagingSlot;
-  size_t bufferOffset = 0;
-  const auto& stagingBuf = g_stagingBuffers[*stagingSlot];
-  const auto mapBuffer = [&](ByteBuffer& buf, uint64_t size) {
-    if (size <= 0) {
-      return;
-    }
+  // The packet is made anew every frame with the 24 MiB start, while the uniform range may have grown (B15).
+  frame.uniforms.capacity = uniform_buffer_size();
 
-    buf = ByteBuffer{static_cast<u8*>(stagingBuf.GetMappedRange(bufferOffset, size)), static_cast<size_t>(size)};
-    bufferOffset += size;
-  };
-
-  // Same order as the staging offsets in encoding.cpp; uniforms last (UniformStagingOffset).
-  mapBuffer(frame.verts, VertexBufferSize);
-  mapBuffer(frame.indices, IndexBufferSize);
-  mapBuffer(frame.storage, StorageBufferSize);
-  if constexpr (UseTextureBuffer) {
-    mapBuffer(frame.textureUpload, TextureUploadSize);
-  }
-  mapBuffer(frame.uniforms, uniform_buffer_size());
-
+  ++g_raceStagingFrames;
   begin_recording(frame, frameSlot);
   begin_pipeline_frame();
   gx::begin_frame_interpolation();
@@ -1107,7 +1228,7 @@ void end_frame(EndFrameCallback callback) {
   const uint64_t frameId = frame.frameId;
   // Frames submit in order, including their replays. Only wrap between frames, leaving
   // room for the entire next staging region before accepting any cached array offsets.
-  g_nextStorageBase = callback ? next_storage_base(frame.storageBase, static_cast<uint32_t>(frame.storage.size()),
+  g_nextStorageBase = callback ? next_storage_base(frame.storageBase, static_cast<uint32_t>(frame.storage.size),
                                                    g_resources.limits.minStorageBufferOffsetAlignment)
                                : 0;
   if (g_nextStorageBase == 0) {
@@ -1115,30 +1236,30 @@ void end_frame(EndFrameCallback callback) {
   }
   end_pipeline_frame();
   ++g_frameIndex;
-  // Interpolated copies are written into the mapped staging buffer, so this precedes the unmap.
+  // Interpolated copies are written into the mapped staging buffers, so this precedes the unmap.
   gx::finalize_frame_interpolation();
   const uint32_t interpolationSlots =
       gx::has_interpolated_frame() && gx::frame_interpolation_replay_safe() ? gx::interpolated_frame_count() : 0;
 
-  const size_t stagingSlot = frame.stagingBuffer;
-  render_worker::enqueue_end_frame(frameId, [frameSlot, stagingSlot, interpolationSlots,
-                                             callback = std::move(callback)]() mutable {
+  render_worker::enqueue_end_frame(frameId, [frameSlot, interpolationSlots, callback = std::move(callback)]() mutable {
     rprof::Scope profile{rprof::RwEnd}; // items can also run inline on the worker, so the scopes sit in the work itself
     auto& packet = g_framePackets[frameSlot];
-    g_stagingBuffers[stagingSlot].Unmap();
-    g_mappingStates[stagingSlot].store(BufferMapState::Unmapped, std::memory_order_release);
+    submit_staging(packet);
+    unmap_staging(packet.textureStaging);
     auto encoder = std::move(packet.encoder);
     const auto stats = packet.stats;
     auto afterSubmitCallbacks = std::move(packet.afterSubmitCallbacks);
-    // Slots may be skipped, so the first one actually encoded uploads the staging data.
-    bool stagingCopied = false;
+    // Slots may be skipped, so the first one actually encoded uploads the textures.
+    bool texturesUploaded = false;
     const InterpolationReplay replay{
         .slots = interpolationSlots,
         .encode =
-            [&packet, &stagingCopied](wgpu::CommandEncoder& cmd, uint32_t slot) {
-              if (!stagingCopied) {
-                detail::encode_full_staging_copy(cmd, packet);
-                stagingCopied = true;
+            [&packet, &texturesUploaded](wgpu::CommandEncoder& cmd, uint32_t slot) {
+              if (!texturesUploaded) {
+                for (const auto& op : packet.ops) {
+                  detail::encode_texture_uploads(cmd, op);
+                }
+                texturesUploaded = true;
               }
               gx::g_interpolationEncodeSlot = static_cast<int>(slot);
               for (const auto& op : packet.ops) {
@@ -1159,12 +1280,13 @@ void end_frame(EndFrameCallback callback) {
       callback(encoder, std::move(afterSubmitCallbacks), replay);
     }
     recycle_command_lists(packet.renderPasses); // their capacity is reused by the next frames' passes
+    recycle_staging(packet.textureStaging, packet.stagingToken);
     packet = {};
 
     g_frameSlots.release(frameSlot);
     notify_gpu_progress();
     expire_cached_bind_groups();
-    map_staging_buffer(stagingSlot, true);
+    trim_staging_pool();
     process_events();
     rprof::frame_done();
   });

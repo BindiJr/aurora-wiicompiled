@@ -149,6 +149,13 @@ wgpu::PresentMode choose_present_mode(const wgpu::SurfaceCapabilities& caps, con
   if (std::strcmp(value, "fifo") == 0) {
     return want(wgpu::PresentMode::Fifo);
   }
+#if defined(__APPLE__)
+  // Dawn keeps the display's sync on for every mode but Immediate on Metal (see webgpu::select_present_mode), so
+  // Mailbox could hold the render worker there.
+  if (supports(caps, wgpu::PresentMode::Immediate)) {
+    return wgpu::PresentMode::Immediate;
+  }
+#endif
   if (supports(caps, wgpu::PresentMode::Mailbox)) {
     return wgpu::PresentMode::Mailbox;
   }

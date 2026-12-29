@@ -1989,13 +1989,18 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
     }
   }
   if (copiesFit) {
+    // One block for all samples: the replay finds sample k at k strides past the first.
+    const auto uniformSize = static_cast<uint32_t>(uniformLayout.uniformSize);
+    const uint32_t stride = gfx::align_uniform(uniformSize);
+    const auto [mapped, range] =
+        gfx::map_interpolation_uniform(static_cast<size_t>(stride) * sampleCount);
     for (uint32_t sample = 0; sample < sampleCount; ++sample) {
-      auto [interpolatedBuffer, interpolatedRange] = gfx::map_interpolation_uniform(uniformLayout.uniformSize);
+      uint8_t* const uniformData = mapped.data() + sample * stride;
       // Seeded now, from memory that is cheap to read; the seal only rewrites the transforms.
-      std::memcpy(interpolatedBuffer.data(), uniformLayout.sourceUniformData, uniformLayout.uniformSize);
+      std::memcpy(uniformData, uniformLayout.sourceUniformData, uniformSize);
       s_pendingUniformInterpolations.push_back({
           .currentTransformIndex = currentTransformIndex,
-          .uniformData = interpolatedBuffer.data(),
+          .uniformData = uniformData,
           .projectionOffset = uniformLayout.projectionOffset,
           .positionOffset = uniformLayout.positionOffset,
           .normalOffset = uniformLayout.normalOffset,
@@ -2004,7 +2009,7 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
           .denominator = sampleCount + 1,
           .indexedMatrices = uniformLayout.indexedMatrices,
       });
-      interpolatedRanges[sample] = interpolatedRange;
+      interpolatedRanges[sample] = {range.offset + sample * stride, uniformSize};
     }
   }
   return interpolatedRanges;

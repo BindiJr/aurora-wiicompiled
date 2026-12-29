@@ -10,15 +10,18 @@ namespace aurora::gfx::detail {
 
 // 3 frame slots (was 2): with frame interpolation the render worker holds a frame until its real
 // frame is presented, a retrace after the inserted one, so a third slot lets the next frame start
-// recording meanwhile. Slots are command lists; the large staging buffers stay at 5, what FrameSlotCount + 3
-// gave with 2 slots (newer upstream has 3 + 3 = 6). 5 against 6 at 8 screens is not measured yet (audit C4).
+// recording meanwhile. Slots are command lists; the staging itself comes from the chunk pool below.
 inline constexpr size_t FrameSlotCount = 3;
-inline constexpr size_t StagingBufferCount = 5;
-// Each staging buffer: verts, indices, storage, texture upload, then uniforms last, so only the uniform range's
-// size changes when it grows (B15).
-inline constexpr uint64_t UniformStagingOffset =
-    VertexBufferSize + IndexBufferSize + StorageBufferSize + (UseTextureBuffer ? TextureUploadSize : 0);
-static_assert(UniformStagingOffset + MaxUniformBufferSize <= 268435456, "staging buffer over WebGPU's default limit");
+// Frames whose staging may be in use at once, the ones the GPU has yet to finish included. The producer waits past
+// this, which bounds the staging pool.
+inline constexpr size_t StagingFrameCount = FrameSlotCount + 3;
+// Frame staging is paged into pooled mapped buffers of this size (a power of two).
+inline constexpr size_t StagingChunkSize = 512 * 1024;
+// Chunks created up front. The pool never shrinks below their total size, nor below what a larger uniform range
+// had made for it (grow_uniform_buffers).
+inline constexpr size_t StagingWarmChunks = 48;
+// Surplus buffers are freed once this many frames went by without needing them.
+inline constexpr uint64_t StagingIdleFrames = 300;
 
 // The uniform range's current size; it only changes between frames, with the render worker idle.
 uint64_t uniform_buffer_size() noexcept;
@@ -37,7 +40,9 @@ void presize_uniform_range(bool allowShrink = false) noexcept;
 // A frame staged interpolation copies (starts the race frame-time watch, if armed).
 void note_frame_interpolated() noexcept;
 
-const wgpu::Buffer& staging_buffer(size_t slot);
+// Takes a mapped buffer of at least `size` bytes from the pool, creating one when none is free. `data` is null if it
+// could not be mapped.
+StagingBuffer acquire_staging_buffer(size_t size);
 
 struct RegisteredDrawType {
   DrawCallback draw = nullptr;
