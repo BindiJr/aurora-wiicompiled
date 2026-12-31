@@ -673,11 +673,12 @@ u8 line_mode_for_prim(GXPrimitive prim) noexcept {
 }
 } // namespace
 
-static void handle_draw(u8 cmd, ByteReader& reader) noexcept;
-static void handle_aurora(ByteReader& reader) noexcept;
+// These return the reader past the command, so the decode loop can keep its own in registers.
+static ByteReader handle_draw(u8 cmd, ByteReader reader) noexcept;
+static ByteReader handle_aurora(ByteReader reader) noexcept;
 
 static void flush_pending_indices() noexcept;
-static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept;
+static ByteReader handle_draw_run(u8 cmd, ByteReader reader) noexcept;
 
 ProcessResult process(const u8* data, u32 size) noexcept {
   ZoneScoped;
@@ -779,7 +780,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
 
     case GX_AURORA: {
       flush_pending_indices();
-      handle_aurora(reader);
+      reader = handle_aurora(reader);
       break;
     }
 
@@ -791,20 +792,28 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     case GX_DRAW_LINES:
     case GX_DRAW_LINE_STRIP:
     case GX_DRAW_POINTS: {
-      if (geometry_reuse_mode() != 0 && handle_draw_run(cmd, reader)) {
-        break;
+      if (geometry_reuse_mode() != 0) {
+        const ByteReader next = handle_draw_run(cmd, reader);
+        if (next.offset() != reader.offset()) {
+          reader = next;
+          break;
+        }
       }
-      handle_draw(cmd, reader);
+      reader = handle_draw(cmd, reader);
       break;
     }
 
     default:
       // Check if it's a draw command (0x80-0xBF range)
       if (cmd >= 0x80) {
-        if (geometry_reuse_mode() != 0 && handle_draw_run(cmd, reader)) {
-          break;
+        if (geometry_reuse_mode() != 0) {
+          const ByteReader next = handle_draw_run(cmd, reader);
+          if (next.offset() != reader.offset()) {
+            reader = next;
+            break;
+          }
         }
-        handle_draw(cmd, reader);
+        reader = handle_draw(cmd, reader);
       } else {
         flush_pending_indices();
         // Hex dump surrounding bytes for debugging
@@ -1745,7 +1754,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   handle_draw_unmerged(prim, fmt, vtxCount, vertexData.data(), vertRange);
 }
 
-static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
+static ByteReader handle_draw(u8 cmd, ByteReader reader) noexcept {
   const auto fmt = static_cast<GXVtxFmt>(cmd & CP_VAT_MASK);
   auto prim = static_cast<GXPrimitive>(cmd & CP_OPCODE_MASK);
   // 0x88 is the hardware alias of the quad opcode.
@@ -1753,11 +1762,12 @@ static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
     prim = GX_QUADS;
   }
   draw_prim(prim, fmt, reader.read<u16>(), reader);
+  return reader;
 }
 
-// AURORA_GEOMETRY_REUSE: `cmd` (already read) starts a run of draw commands. True: the whole run was handled
-// here (from the cache, or as usual and remembered). False: nothing was consumed, the usual path runs.
-static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept {
+// AURORA_GEOMETRY_REUSE: `cmd` (already read) starts a run of draw commands. The reader comes back past
+// the run when it was handled here (from the cache, or as usual and remembered), or where it was: the usual path runs.
+static ByteReader handle_draw_run(u8 cmd, ByteReader reader) noexcept {
   auto& geo = sGeometry;
   const int mode = geometry_reuse_mode();
   const auto fmt = static_cast<GXVtxFmt>(cmd & CP_VAT_MASK);
@@ -1771,12 +1781,12 @@ static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept {
   const GXPrimitive firstPrim = primOf(cmd);
   if (!cacheable(firstPrim) || g_gxState.cullMode == GX_CULL_ALL) {
     ++geo.skippedOther;
-    return false;
+    return reader;
   }
   const u32 vtxSize = g_gxState.lastVtxFmt == fmt ? g_gxState.lastVtxSize : calc_vtx_size(fmt);
   if (vtxSize == 0) {
     ++geo.skippedOther;
-    return false;
+    return reader;
   }
 
   // The run: consecutive draw commands of this format, whole primitives only, inside this buffer.
@@ -1810,7 +1820,7 @@ static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept {
   }
   if (prims == 0) {
     ++geo.skippedOther;
-    return false;
+    return reader;
   }
 
   // A run whose first primitive would join the draw before it is not a draw of its own.
@@ -1820,7 +1830,7 @@ static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept {
     const auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
     if (lastDraw != nullptr && lastDraw->instanceCount == 1 && u32(lastDraw->vtxCount) + firstCount <= 0xffff) {
       ++geo.wouldMerge;
-      return false;
+      return reader;
     }
   }
 
@@ -1913,7 +1923,7 @@ static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept {
     ++geo.hits;
     geo.hitPrims += prims;
     geo.hitBytes += pos;
-    return true;
+    return reader;
   }
 
   // As usual, primitive by primitive, then see what it made.
@@ -1921,9 +1931,10 @@ static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept {
   geo.lastBuilt.clear();
   {
     const size_t end = reader.offset() - 1 + pos;
-    handle_draw(cmd, reader);
+    reader = handle_draw(cmd, reader);
     while (reader.offset() < end) {
-      handle_draw(reader.read<u8>(), reader);
+      const u8 next = reader.read<u8>();
+      reader = handle_draw(next, reader);
     }
   }
   flush_pending_indices();
@@ -1932,7 +1943,7 @@ static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept {
                        draw->vertRange.size == totalVerts * vtxSize && draw->instanceCount == 1;
   if (!oneDraw) {
     ++geo.notOneDraw;
-    return true;
+    return reader;
   }
   if (found != geo.entries.end()) {
     // Check mode: what the cache would have used against what the usual path just made.
@@ -1962,7 +1973,7 @@ static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept {
     ++geo.hits;
     geo.hitPrims += prims;
     geo.hitBytes += pos;
-    return true;
+    return reader;
   }
   GeometryEntry entry;
   entry.vertRange = draw->vertRange;
@@ -1983,10 +1994,10 @@ static bool handle_draw_run(u8 cmd, ByteReader& reader) noexcept {
   }
   geo.entries.emplace(key, std::move(entry));
   ++geo.stored;
-  return true;
+  return reader;
 }
 
-void handle_aurora(ByteReader& reader) noexcept {
+ByteReader handle_aurora(ByteReader reader) noexcept {
   ZoneScoped;
   const u16 subCmd = reader.read<u16>();
 
@@ -2239,7 +2250,7 @@ void handle_aurora(ByteReader& reader) noexcept {
     if (!draw_fits_staging(totalVtxBytes, idxBytes)) {
       reader.skip(idxBytes);
       reader.skip(totalVtxBytes);
-      return;
+      return reader;
     }
     // Index data is always host-endian; push it to the GPU buffer as-is
     const auto indexData = reader.take(idxBytes);
@@ -2262,6 +2273,7 @@ void handle_aurora(ByteReader& reader) noexcept {
   else {
     Log.error("Unknown Aurora subcommand: {:04X}", subCmd);
   }
+  return reader;
 }
 
 } // namespace aurora::gx::fifo

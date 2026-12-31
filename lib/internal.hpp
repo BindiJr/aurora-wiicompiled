@@ -396,8 +396,8 @@ public:
   }
 
   std::span<const uint8_t> take(size_t count) noexcept {
-    AURORA_ASSERT(can_read(count), "Reader overrun: need {} bytes at offset {}, have {}", count, mPosition,
-                  remaining());
+    if (!can_read(count))
+      UNLIKELY { overrun(count, mPosition, remaining()); }
     const std::span bytes{mData + mPosition, count};
     mPosition += count;
     return bytes;
@@ -413,8 +413,8 @@ public:
   }
 
   void skip(size_t count) noexcept {
-    AURORA_ASSERT(can_read(count), "Reader overrun: need {} bytes at offset {}, have {}", count, mPosition,
-                  remaining());
+    if (!can_read(count))
+      UNLIKELY { overrun(count, mPosition, remaining()); }
     mPosition += count;
   }
 
@@ -427,7 +427,12 @@ public:
 private:
   static constexpr aurora::Module Log{"aurora::reader"};
 
-  [[nodiscard]] bool can_read(size_t count) const noexcept { return mPosition <= mSize && count <= mSize - mPosition; }
+  [[nodiscard]] bool can_read(size_t count) const noexcept { return count <= remaining(); }
+
+  // Takes values: logging a member would pass its address on and keep every local reader in memory.
+  [[noreturn]] static void overrun(size_t count, size_t offset, size_t remaining) noexcept {
+    Log.fatal("Reader overrun: need {} bytes at offset {}, have {}", count, offset, remaining);
+  }
 
   const uint8_t* mData;
   size_t mSize;
