@@ -1446,7 +1446,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       sUniformBuilt.clear();
       sUniformBuilt.append(sFresh.data(), sFresh.size());
     }
-    if (sChecks % 500000 == 0) {
+    if (sChecks % 50000 == 0) {
       Log.info("uniform keep check: {} kept blocks compared, {} mismatches", sChecks, sMismatches);
     }
   }
