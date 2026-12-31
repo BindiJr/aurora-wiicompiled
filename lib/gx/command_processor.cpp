@@ -161,6 +161,7 @@ struct DrawCache {
   uint32_t identIds[3] = {};
   u8 identStale = PipeAll;
   gfx::Range uniformRange{};
+  bool texturesResolved = false; // since the uniform block was built
   gfx::Range fogRange{};
   FogRangeLutKey fogRangeKey{};
   bool hasFogRange = false;
@@ -171,6 +172,21 @@ struct DrawCache {
   bool interpRecorded = false;
 };
 DrawCache sDrawCache;
+
+// AURORA_UNIFORM_KEEP (upstream de1f021): a draw that only changes the pipeline keeps the uniform block when the
+// new pipeline reads the same state. Unset or 1 = on; 0 = every pipeline change builds a block, as before;
+// check = builds it anyway, compares it byte for byte with the one that would have been kept and uses the new one
+// (mismatches logged and counted).
+int uniform_keep_mode() noexcept {
+  static const int sMode = [] {
+    const char* v = std::getenv("AURORA_UNIFORM_KEEP");
+    if (v != nullptr && std::strcmp(v, "0") == 0) return 0;
+    if (v != nullptr && std::strcmp(v, "check") == 0) return 2;
+    return 1;
+  }();
+  return sMode;
+}
+ByteBuffer sUniformBuilt; // check mode: the bytes of the block in DrawCache::uniformRange
 
 // AURORA_STAGED_ARRAYS (upstream 840f204), off by default: with our geometry cache it made the FIFO thread 0.37 ms a
 // frame slower at 12 screens (docs/8-player/120-upstream-dec22.md). 1 reuses an array's staged copy, across frames
@@ -1041,6 +1057,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   // which skips hashing the config, the pipeline lookup and build_shader_info. The config is built
   // on top of the cached one, exactly as before, so fields it leaves alone compare equal.
   bool pipelineReused = false;
+  bool uniformReadsSame = false; // the pipeline changed, and the new one reads the state the block was built from
   if (!pipelineValid && cache.hasPipeline && cache.targetLayoutKey == targetLayoutKey) {
     static PipelineConfig sScratchConfig;
     // AURORA_PIPE_INCREMENTAL: 1 = rebuild only the parts of the config whose registers changed
@@ -1093,9 +1110,10 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
         (cache.pipelineBlocking || !state.drawsBlocking)) {
       cache.fmt = fmt;
       cache.lineMode = lineMode;
-      state.dirty = (state.dirty & ~DirtyPipeline) | DirtyUniform;
+      state.dirty &= ~DirtyPipeline;
       state.pipeSections = 0;
       pipelineReused = true;
+      uniformReadsSame = cache.shaderInfo.lineMode == 0;
     } else {
       cache.config = sScratchConfig;
       cache.identStale |= rebuilt;
@@ -1103,8 +1121,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   }
   if (!pipelineValid && !pipelineReused) {
     const bool hadPipeline = cache.hasPipeline;
-    const auto prevSampledTextures = cache.shaderInfo.sampledTextures;
-    const auto prevSampledIndTextures = cache.shaderInfo.sampledIndTextures;
+    const ShaderInfo prevInfo = cache.shaderInfo;
     if (!(cache.hasPipeline && cache.targetLayoutKey == targetLayoutKey)) {
       populate_pipeline_config(cache.config, prim, fmt);
       cache.identStale = PipeAll;
@@ -1303,10 +1320,11 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     cache.lineMode = lineMode;
     cache.hasPipeline = true;
     cache.pipelineBlocking = state.drawsBlocking;
-    state.dirty = (state.dirty & ~DirtyPipeline) | DirtyUniform;
+    state.dirty &= ~DirtyPipeline;
     state.pipeSections = 0;
-    if (!hadPipeline || prevSampledTextures != cache.shaderInfo.sampledTextures ||
-        prevSampledIndTextures != cache.shaderInfo.sampledIndTextures) {
+    uniformReadsSame = hadPipeline && same_uniform_block(prevInfo, cache.shaderInfo);
+    if (!hadPipeline || prevInfo.sampledTextures != cache.shaderInfo.sampledTextures ||
+        prevInfo.sampledIndTextures != cache.shaderInfo.sampledIndTextures) {
       cache.bindGeneration = 0;
     }
   }
@@ -1325,6 +1343,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     rprof::Scope profile{rprof::BindGroups};
     cache.bindGroups = build_bind_groups(cache.shaderInfo);
     cache.bindGeneration = texture::current_bind_generation();
+    cache.texturesResolved = true;
     state.dirty &= ~DirtyTextures;
     // For texture_size_bias uniform
     if (cache.bindGroups.textureBindGroup != prevBindGroup) {
@@ -1333,6 +1352,13 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   }
 
   const bool interpolate = frame_interpolation_active() && state.projType == GX_PERSPECTIVE;
+  // Texture sizes and LOD biases can change without a new bind group, and an interpolated block belongs to the
+  // pipeline it was recorded with, so those draws build a block of their own.
+  const bool uniformKept = !pipelineValid && uniform_keep_mode() != 0 && uniformReadsSame && !cache.texturesResolved &&
+                           !interpolate && !cache.interpRecorded;
+  if (!pipelineValid && !uniformKept) {
+    state.dirty |= DirtyUniform;
+  }
   const bool indexedMatrices = state.vtxDesc[GX_VA_PNMTXIDX] != GX_NONE;
   bool uniformValid = (state.dirty & DirtyUniform) == 0 && cache.uniformRange.size != 0;
   // A block holds one interpolated live matrix, so each live matrix gets its own block.
@@ -1353,11 +1379,13 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     {
       rprof::Scope profile{rprof::Uniform};
       cache.uniformRange = recordInterpolation ? build_uniform(cache.shaderInfo, sInterpolationUniform)
-                                               : build_uniform(cache.shaderInfo);
+                                 : uniform_keep_mode() == 2 ? build_uniform(cache.shaderInfo, sUniformBuilt)
+                                                            : build_uniform(cache.shaderInfo);
       rprof::count(rprof::UniformBuilds);
       rprof::count(rprof::UniformBytes, cache.uniformRange.size);
     }
     state.dirty &= ~DirtyUniform;
+    cache.texturesResolved = false;
     cache.interpUniformBase = UINT32_MAX;
     cache.interpRecorded = false;
     if (recordInterpolation) {
@@ -1393,6 +1421,25 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     }
   } else if (interpolate && cache.interpRecorded && vertices != nullptr) {
     extend_interpolation_draw(usage.mask);
+  }
+  if (uniformKept && uniformValid && uniform_keep_mode() == 2) {
+    static ByteBuffer sFresh;
+    static uint64_t sChecks = 0, sMismatches = 0;
+    cache.uniformRange = build_uniform(cache.shaderInfo, sFresh);
+    ++sChecks;
+    if (sFresh.size() != sUniformBuilt.size() ||
+        std::memcmp(sFresh.data(), sUniformBuilt.data(), sFresh.size()) != 0) {
+      if (++sMismatches <= 20) {
+        size_t at = 0;
+        while (at < sFresh.size() && at < sUniformBuilt.size() && sFresh.data()[at] == sUniformBuilt.data()[at]) ++at;
+        Log.warn("uniform keep check: MISMATCH at byte {} ({} bytes, {} kept)", at, sFresh.size(), sUniformBuilt.size());
+      }
+      sUniformBuilt.clear();
+      sUniformBuilt.append(sFresh.data(), sFresh.size());
+    }
+    if (sChecks % 500000 == 0) {
+      Log.info("uniform keep check: {} kept blocks compared, {} mismatches", sChecks, sMismatches);
+    }
   }
   if (cache.config.shaderConfig.fogRangeEnabled) {
     const auto key = fog_range_lut_key();
