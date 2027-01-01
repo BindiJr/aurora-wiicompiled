@@ -1051,7 +1051,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           presentBindGroup = rmlBindGroup;
         } else {
           const webgpu::TextureWithSampler shownSource =
-              splitSource ? mirror::half_of(encoder, presentSource, 0) : presentSource;
+              splitSource ? mirror::half_of(encoder, presentSource, std::max(window::shown_canvas_half(), 0)) : presentSource;
           presentBindGroup = upscale_presentation(encoder, shownSource, viewport, metalfxEnabled);
           if (!presentBindGroup) {
             const auto& resampledSource = webgpu::resample_present_source(encoder, viewport, shownSource);
@@ -1157,7 +1157,9 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           !thisCapturePath.empty() && presentSource.texture &&
           frame_capture::record(encoder,
                                 sCapturePresented ? webgpu::resample_present_source(encoder, viewport, presentSource)
-                                                  : presentSource,
+                                : splitSource && window::shown_canvas_half() >= 0
+                                    ? mirror::half_of(encoder, presentSource, window::shown_canvas_half())
+                                    : presentSource,
                                 thisCapturePath, capture);
 #if AURORA_ENABLE_RMLUI
       frame_capture::Readback rmlCapture;

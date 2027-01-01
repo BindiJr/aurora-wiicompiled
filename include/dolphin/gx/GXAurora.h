@@ -219,6 +219,12 @@ void AuroraGetSurfaceSize(u32* width, u32* height);
 void AuroraSetDualCanvas(bool on);
 
 /**
+ * The player window shows one half of the double-wide image (0 left, 1 right) and nobody the other: no mirror window.
+ * Each of two linked games shows its own players so (runtime doc 130). -1, the default: as above.
+ */
+void AuroraSetShownCanvasHalf(s32 half);
+
+/**
  * Doc 92, stage 2: the dual canvas on (AuroraSetDualCanvas) while the game keeps seeing a single-wide surface
  * (AuroraGetSurfaceSize), for a frame drawn twice, once into each half (GXSetDrawHalf). Off turns the canvas off too.
  */

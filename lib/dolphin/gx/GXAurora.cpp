@@ -77,6 +77,8 @@ void AuroraGetRenderSize(u32* width, u32* height) {
 
 void AuroraSetDualCanvas(bool on) { aurora::window::set_dual_canvas(on); }
 
+void AuroraSetShownCanvasHalf(s32 half) { aurora::window::set_shown_canvas_half(half); }
+
 void AuroraSetCanvasHalves(bool on) {
   aurora::gx::draw_half::gCanvasHalves.store(on, std::memory_order_release);
   aurora::window::set_dual_canvas(on);

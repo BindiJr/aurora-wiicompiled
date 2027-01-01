@@ -583,7 +583,7 @@ void request_dual_display(bool on) noexcept {
 bool is_split_source(const webgpu::TextureWithSampler& source, float windowAspect) noexcept {
   // Without MKW_DUAL_DISPLAY there is no mirror for the right half: the runtime's one-display preview of the
   // two-display flow (doc 92) shows the double-wide frame whole (window.cpp, get_present_aspect_ratio).
-  if (!dual_display_requested() || !window::dual_canvas() || source.size.width == 0 || source.size.height == 0) {
+  if ((!dual_display_requested() && window::shown_canvas_half() < 0) || !window::dual_canvas() || source.size.width == 0 || source.size.height == 0) {
     return false;
   }
   const float aspect = windowAspect > 0.f ? windowAspect : 16.f / 9.f;

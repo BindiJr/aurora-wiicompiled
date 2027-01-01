@@ -87,6 +87,9 @@ void set_display_copy_source(uint32_t width, uint32_t height) noexcept;
 // Any thread; takes effect at the next frame boundary (frame buffer resize).
 void set_dual_canvas(bool on) noexcept;
 bool dual_canvas() noexcept;
+// The half of it the player window shows with no mirror window for the other (AuroraSetShownCanvasHalf), or -1.
+void set_shown_canvas_half(int half) noexcept;
+int shown_canvas_half() noexcept;
 // The number of displays connected now (SDL_GetDisplays), at least 1.
 uint32_t display_count() noexcept;
 void set_background_input(bool value);

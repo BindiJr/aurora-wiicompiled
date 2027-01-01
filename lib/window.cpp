@@ -74,6 +74,7 @@ std::atomic_uint64_t g_displayCopySource{0};
 // Dual display (doc 91, L5): while on, the game renders a double-wide image (two window-shaped halves side
 // by side); the player window shows the left half and the mirror window the right half.
 std::atomic_bool g_dualCanvas{false};
+std::atomic_int g_shownCanvasHalf{-1};
 AuroraWindowSize g_windowSize;
 std::vector<AuroraEvent> g_events;
 std::deque<std::string> g_eventStrings;
@@ -1287,6 +1288,9 @@ void set_dual_canvas(bool on) noexcept {
 
 bool dual_canvas() noexcept { return g_dualCanvas.load(std::memory_order_acquire); }
 
+void set_shown_canvas_half(int half) noexcept { g_shownCanvasHalf.store(half, std::memory_order_release); }
+int shown_canvas_half() noexcept { return g_shownCanvasHalf.load(std::memory_order_acquire); }
+
 uint32_t display_count() noexcept {
   int count = 0;
   if (SDL_DisplayID* displays = SDL_GetDisplays(&count)) {
@@ -1341,7 +1345,7 @@ AuroraRenderSize render_size_for_scale(float scale) noexcept {
 namespace {
 // The runtime's one-display preview of the two-display flow (doc 92): a double-wide frame with no mirror window
 // is shown whole, two window-shaped halves side by side, so its picture is twice as wide as the window's.
-bool preview_double_wide() noexcept { return dual_canvas() && !mirror::dual_display_requested(); }
+bool preview_double_wide() noexcept { return dual_canvas() && !mirror::dual_display_requested() && shown_canvas_half() < 0; }
 } // namespace
 
 bool get_present_aspect_ratio(float& aspect) noexcept {
