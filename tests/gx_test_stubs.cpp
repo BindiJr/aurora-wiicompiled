@@ -393,6 +393,7 @@ AuroraWindowSize get_window_size() { return {640, 480, 640, 480, 640, 480, 1.0f}
 void set_frame_buffer_aspect_fit(bool) {}
 void set_display_copy_source(uint32_t, uint32_t) noexcept {}
 void set_dual_canvas(bool) noexcept {}
+void set_shown_canvas_half(int) noexcept {}
 bool dual_canvas() noexcept { return false; }
 uint32_t display_count() noexcept { return 1; }
 } // namespace aurora::window
