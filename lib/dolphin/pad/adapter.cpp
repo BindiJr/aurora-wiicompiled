@@ -476,21 +476,76 @@ struct PortState {
   }
 
   void read(PADStatus& status) const {
+    fill(status, [this](ControlId control) { return gameplay.value(control); });
+  }
+
+  // The same from the input thread's newest snapshot, before the event pump has taken those changes.
+  // Changes nothing here. False where there is none to look at (a keyboard, a virtual status).
+  bool look(u32 port, PADStatus& status) const {
+    if (!built || set == nullptr || g_blocked || inputs.keyboardActive || virtualStatus ||
+        inputs.controller == kInvalidSourceId || !aurora_pad_cache_active()) {
+      return false;
+    }
+    const auto* controller = gamepad::get_controller_for_player(port);
+    if (controller == nullptr || controller->m_controller == nullptr) {
+      return false;
+    }
+    auto* pad = controller->m_controller;
+    const auto raw = [&](const PhysicalInput& input) {
+      if (input.source != inputs.controller) {
+        return 0.f;
+      }
+      return input.control.match(
+          [&](const PhysicalInput::GamepadButton& button) {
+            return aurora_GetGamepadButton(pad, button.button) ? 1.f : 0.f;
+          },
+          [&](const PhysicalInput::GamepadAxis& axis) {
+            return axis.select(
+                std::clamp(static_cast<float>(aurora_GetGamepadAxis(pad, axis.axis)) / 32767.f, -1.f, 1.f));
+          },
+          [](const auto&) { return 0.f; });
+    };
+    // (As binding::State: a button is any of its inputs, an axis their sum.)
+    fill(status, [&](ControlId control) {
+      const auto* descriptor = binding::describe_control(control);
+      const bool button = descriptor != nullptr && descriptor->kind == binding::ControlKind::Button;
+      float sum = 0.f;
+      for (const auto& binding : set->bindings) {
+        if (binding.target != control || std::ranges::any_of(binding.held, [&](const auto& held) {
+              return raw(held.input) < held.threshold;
+            })) {
+          continue;
+        }
+        float value = raw(binding.input);
+        value = std::abs(value) <= binding.deadZone ? 0.f : value;
+        if (!button) {
+          sum += std::clamp(value * binding.scale, -1.f, 1.f);
+        } else if (value >= binding.threshold && value != 0.f) {
+          return 1.f;
+        }
+      }
+      return std::clamp(sum, -1.f, 1.f);
+    });
+    return true;
+  }
+
+  template <typename Value>
+  void fill(PADStatus& status, Value&& value) const {
     const auto& c = controls();
     for (const auto& [bit, member] : kButtons) {
-      if (gameplay.value(c.*member) >= 0.5f) {
+      if (value(c.*member) >= 0.5f) {
         status.button |= bit;
       }
     }
     for (size_t i = 0; i < c.ext.size(); ++i) {
-      if (gameplay.value(c.ext[i]) >= 0.5f) {
+      if (value(c.ext[i]) >= 0.5f) {
         status.extButton |= kExtButtons[i].second;
       }
     }
-    float leftX = gameplay.value(c.leftX);
-    float leftY = gameplay.value(c.leftY);
-    float rightX = gameplay.value(c.rightX);
-    float rightY = gameplay.value(c.rightY);
+    float leftX = value(c.leftX);
+    float leftY = value(c.leftY);
+    float rightX = value(c.rightX);
+    float rightY = value(c.rightY);
     // A virtual status (test pads, scripts) is already the stick the game should see.
     if (inputs.deadZones.useDeadzones && !virtualStatus) {
       apply_radial_dead_zone(leftX, leftY, inputs.deadZones.stickDeadZone / 32767.f);
@@ -500,8 +555,8 @@ struct PortState {
     status.stickY = to_stick(leftY);
     status.substickX = to_stick(rightX);
     status.substickY = to_stick(rightY);
-    status.triggerLeft = to_trigger(gameplay.value(c.triggerL));
-    status.triggerRight = to_trigger(gameplay.value(c.triggerR));
+    status.triggerLeft = to_trigger(value(c.triggerL));
+    status.triggerRight = to_trigger(value(c.triggerR));
 
     // A button bound to L/R on a pad without native trigger travel drives the analog value.
     if (!inputs.nativeTriggers) {
@@ -628,6 +683,8 @@ void set_virtual_status(uint32_t port, const PADStatus* status) {
     g_ports[port].virtualStatus.reset();
   }
 }
+
+bool look(uint32_t port, PADStatus& status) { return port < g_ports.size() && g_ports[port].look(port, status); }
 
 bool is_blocked() {
   return g_blocked;

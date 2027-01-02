@@ -19,6 +19,7 @@ namespace aurora::pad::detail {
 
 void initialize();
 bool read(uint32_t port, PADStatus& status);
+bool look(uint32_t port, PADStatus& status);
 void set_virtual_status(uint32_t port, const PADStatus* status);
 void set_blocked(bool blocked);
 bool is_blocked();

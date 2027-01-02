@@ -838,6 +838,14 @@ void PADReadSlots(const u32 first, const u32 count, PADStatus* status) {
 }
 
 
+BOOL PADLookSlot(const u32 slot, PADStatus* status) {
+  if (!g_initialized || status == nullptr) {
+    return FALSE;
+  }
+  memset(status, 0, sizeof(PADStatus));
+  return aurora::pad::detail::look(slot, *status) ? TRUE : FALSE;
+}
+
 void PADSetVirtualStatus(const u32 port, const PADStatus* virtualStatus) {
   if (port < PAD_CHANMAX && virtualStatus != nullptr) {
     aurora::pad::detail::set_virtual_status(port, virtualStatus);

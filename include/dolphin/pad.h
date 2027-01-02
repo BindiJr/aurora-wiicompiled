@@ -130,6 +130,9 @@ BOOL PADInit();
 u32 PADRead(PADStatus* status);
 // Statuses of player slots first..first+count-1 (slots past PAD_CHANMAX too), as PADRead builds them.
 void PADReadSlots(u32 first, u32 count, PADStatus* status);
+// A player slot's controller as it is this moment, between two reads: what the next event pump and read will find, as far as
+// the input thread knows. Changes nothing. FALSE without a controller (or with a keyboard on the slot), or without that thread.
+BOOL PADLookSlot(u32 slot, PADStatus* status);
 BOOL PADReset(u32 mask);
 BOOL PADRecalibrate(u32 mask);
 void PADClamp(PADStatus* status);
